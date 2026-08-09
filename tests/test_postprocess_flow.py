@@ -991,7 +991,7 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(len(tasks), 1)
 
-    def test_active_media_version_completes_pending_subscription_without_mteam(self) -> None:
+    def test_active_media_version_waits_for_jellyfin_without_mteam(self) -> None:
         service = self.main.get_subscription_service()
         post = self.main.get_postprocess_service()
         av_id = "ABF-390"
@@ -1014,13 +1014,14 @@ class PostprocessFlowTest(unittest.TestCase):
             result = self.main.download_av_from_mteam({"id": av_id, "title": "existing"})
 
         subscription = next(item for item in service.get_subscribed_av() if item["id"] == av_id)
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(subscription["status"], "done")
-        self.assertEqual(subscription["library_status"], "in_library")
-        self.assertEqual(subscription["download_status"], "completed")
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(subscription["status"], "pending")
+        self.assertNotEqual(subscription["library_status"], "in_library")
+        self.assertEqual(subscription["download_status"], "downloaded")
         self.assertEqual(subscription["jellyfin_path"], str(output_path))
+        self.assertEqual(self.main.subscription_display_status(subscription), "subscribing")
 
-    def test_managed_output_file_completes_subscription_without_version_record(self) -> None:
+    def test_managed_output_file_waits_for_jellyfin_without_version_record(self) -> None:
         service = self.main.get_subscription_service()
         post = self.main.get_postprocess_service()
         av_id = "ABF-395"
@@ -1035,8 +1036,8 @@ class PostprocessFlowTest(unittest.TestCase):
             result = self.main.download_av_from_mteam({"id": av_id, "title": "legacy output"})
 
         subscription = next(item for item in service.get_subscribed_av() if item["id"] == av_id)
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(subscription["status"], "done")
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(subscription["status"], "pending")
         self.assertEqual(subscription["jellyfin_path"], str(output_path))
 
     def test_local_subscription_reconciliation_counts_in_place_updates(self) -> None:
@@ -1062,9 +1063,10 @@ class PostprocessFlowTest(unittest.TestCase):
 
         subscription = next(item for item in service.get_subscribed_av() if item["id"] == av_id)
         self.assertEqual(changed, 1)
-        self.assertEqual(subscription["status"], "done")
+        self.assertEqual(subscription["status"], "pending")
+        self.assertEqual(subscription["download_status"], "downloaded")
 
-    def test_downloaded_media_completes_subscription_while_worker_waits(self) -> None:
+    def test_downloaded_media_stays_subscribing_while_worker_waits(self) -> None:
         service = self.main.get_subscription_service()
         post = self.main.get_postprocess_service()
         av_id = "ABF-397"
@@ -1079,8 +1081,8 @@ class PostprocessFlowTest(unittest.TestCase):
 
         subscription = next(item for item in service.get_subscribed_av() if item["id"] == av_id)
         self.assertEqual(changed, 1)
-        self.assertEqual(subscription["status"], "done")
-        self.assertEqual(subscription["library_status"], "in_library")
+        self.assertEqual(subscription["status"], "pending")
+        self.assertNotEqual(subscription["library_status"], "in_library")
         self.assertEqual(subscription["download_status"], "waiting_worker")
         self.assertEqual(subscription["jellyfin_path"], str(input_path))
         self.assertEqual(post.get_task(task["id"])["status"], "waiting_worker")
@@ -1145,13 +1147,44 @@ class PostprocessFlowTest(unittest.TestCase):
                 "find_jellyfin_match",
                 return_value={"id": "jf-item", "name": av_id, "path": f"/media/study_h265/{av_id}/{av_id}.mp4"},
             ), \
-            patch.object(self.main, "send_notification_event"):
-            updated = self.main.refresh_subscription_library_status(av)
+            patch.object(self.main, "send_notification_event") as sender:
+            updated = self.main.refresh_subscription_library_status(av, transition_source="baseline")
 
         self.assertEqual(updated["status"], "done")
         self.assertEqual(updated["library_status"], "in_library")
         self.assertEqual(updated["download_status"], "completed")
         self.assertEqual(updated["jellyfin_item_id"], "jf-item")
+        self.assertEqual(self.main.subscription_display_status(updated), "completed")
+        sender.assert_not_called()
+
+    def test_jellyfin_transition_notifies_completion_once(self) -> None:
+        service = self.main.get_subscription_service()
+        av_id = "ABF-399"
+        av = service.subscribe_av({"id": av_id, "title": "later in Jellyfin", "status": "pending"})
+        match = {"id": "jf-later", "name": av_id, "path": f"/media/study_h265/{av_id}/{av_id}.mp4"}
+
+        class Settings:
+            def get(self) -> dict[str, object]:
+                return {"jellyfin": {"dedupe_enabled": True, "url": "http://jellyfin", "api_key": "secret"}}
+
+        with patch.object(self.main, "get_system_settings_service", return_value=Settings()), \
+            patch.object(self.main, "find_jellyfin_match", side_effect=[None, match, match]), \
+            patch.object(self.main, "send_notification_event") as sender:
+            pending = self.main.refresh_subscription_library_status(av, include_existing=False, transition_source="baseline")
+            completed = self.main.refresh_subscription_library_status(pending, include_existing=False, transition_source="poll")
+            repeated = self.main.refresh_subscription_library_status(completed, include_existing=False, transition_source="poll")
+
+        self.assertTrue(pending["completion_notification_armed"])
+        self.assertEqual(self.main.subscription_display_status(completed), "completed")
+        self.assertEqual(repeated["completion_notification_key"], "jf-later")
+        sender.assert_called_once()
+        self.assertEqual(sender.call_args.args[0], "subscription_completed")
+
+    def test_unconfirmed_legacy_done_status_is_not_complete(self) -> None:
+        legacy = {"id": "ABF-400", "status": "done", "library_status": "in_library"}
+
+        self.assertFalse(self.main.subscription_is_complete(legacy))
+        self.assertEqual(self.main.subscription_display_status(legacy), "subscribing")
 
     def test_same_av_qb_hash_reuses_existing_task(self) -> None:
         post = self.main.get_postprocess_service()
