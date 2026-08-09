@@ -1562,8 +1562,8 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertTrue(active_path.exists())
         self.assertTrue(str(active_path).startswith(str(self.root / "out-subtitle")))
         self.assertTrue(active["has_chinese_subtitle"])
-        self.assertTrue(active_path.with_suffix(".srt").exists())
-        self.assertFalse(active_path.with_name(f"{active_path.stem}.zh.srt").exists())
+        self.assertTrue(active_path.with_name(f"{active_path.stem}.zh-CN.srt").exists())
+        self.assertFalse(active_path.with_suffix(".srt").exists())
 
     def test_subtitle_artifacts_cleanup_keeps_video_named_srt_and_vtt(self) -> None:
         product_path = self.root / "out-clean" / "ABF-359.av1.mp4"
@@ -1572,6 +1572,8 @@ class PostprocessFlowTest(unittest.TestCase):
         translated_srt = product_path.with_suffix(".srt")
         translated_vtt = product_path.with_suffix(".vtt")
         legacy_zh = product_path.with_name(f"{product_path.stem}.zh.srt")
+        managed_srt = product_path.with_name(f"{product_path.stem}.zh-CN.srt")
+        managed_vtt = product_path.with_name(f"{product_path.stem}.zh-CN.vtt")
         make_sample_video(product_path)
         for path, content in [
             (original_srt, "1\n00:00:00,000 --> 00:00:01,000\noriginal\n\n"),
@@ -1618,14 +1620,18 @@ class PostprocessFlowTest(unittest.TestCase):
 
         self.assertEqual(result["status"], "completed")
         self.assertTrue(product_path.exists())
-        self.assertTrue(translated_srt.exists())
-        self.assertTrue(translated_vtt.exists())
+        self.assertTrue(managed_srt.exists())
+        self.assertTrue(managed_vtt.exists())
+        self.assertFalse(translated_srt.exists())
+        self.assertFalse(translated_vtt.exists())
         self.assertFalse(original_srt.exists())
         self.assertFalse(original_vtt.exists())
         self.assertFalse(legacy_zh.exists())
         trash_files = [path.name for path in (self.root / "trash").rglob("*") if path.is_file()]
         self.assertIn("ABF-359.srt", trash_files)
         self.assertIn("ABF-359.vtt", trash_files)
+        self.assertIn("ABF-359.av1.srt", trash_files)
+        self.assertIn("ABF-359.av1.vtt", trash_files)
         self.assertIn("ABF-359.av1.zh.srt", trash_files)
 
     def test_subtitle_validation_failure_keeps_video_version_active(self) -> None:

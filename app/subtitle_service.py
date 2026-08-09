@@ -2,6 +2,7 @@
 
 import gc
 import json
+import math
 import os
 import queue
 import re
@@ -15,6 +16,10 @@ from typing import Any
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".mov", ".avi", ".m4v", ".ts", ".webm"}
 COMPUTE_SETTINGS_FILE = "compute_settings.json"
+SUBTITLE_END_PADDING_SECONDS = 0.2
+SUBTITLE_MIN_DURATION_SECONDS = 0.6
+SUBTITLE_MAX_DURATION_SECONDS = 12.0
+SUBTITLE_INTER_CUE_GAP_SECONDS = 0.08
 
 
 @dataclass
@@ -52,6 +57,7 @@ class SubtitleSegment:
     end: float
     text: str
     translated_text: str = ""
+    timing_from_words: bool = False
 
 
 @dataclass
@@ -269,6 +275,115 @@ def parse_subtitle_timestamp(value: str) -> float:
         + int(seconds)
         + int(milliseconds[:3].ljust(3, "0")) / 1000
     )
+
+
+def normalize_subtitle_language_tag(language: str | None, default: str = "und") -> str:
+    raw = str(language or "").strip().replace("_", "-")
+    if not raw or raw.lower() == "auto":
+        return default
+    aliases = {
+        "zh": "zh-CN",
+        "zh-cn": "zh-CN",
+        "chi": "zh-CN",
+        "zho": "zh-CN",
+        "ja": "ja",
+        "jp": "ja",
+        "jpn": "ja",
+        "japanese": "ja",
+        "en": "en",
+        "eng": "en",
+        "ko": "ko",
+        "kor": "ko",
+    }
+    normalized = aliases.get(raw.lower())
+    if normalized:
+        return normalized
+    if not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", raw):
+        return default
+    parts = raw.split("-")
+    return "-".join(
+        part.lower() if index == 0 else (part.upper() if len(part) == 2 and part.isalpha() else part)
+        for index, part in enumerate(parts)
+    )
+
+
+def subtitle_output_paths(
+    output_dir: Path,
+    video_path: Path,
+    source_language: str | None,
+    target_language: str | None,
+) -> dict[str, Path]:
+    source_tag = normalize_subtitle_language_tag(source_language)
+    target_tag = normalize_subtitle_language_tag(target_language, default="zh-CN")
+    source_suffix = source_tag if source_tag != target_tag else f"source.{source_tag}"
+    stem = video_path.stem
+    return {
+        "original_srt": output_dir / f"{stem}.{source_suffix}.srt",
+        "original_vtt": output_dir / f"{stem}.{source_suffix}.vtt",
+        "translated_srt": output_dir / f"{stem}.{target_tag}.srt",
+        "translated_vtt": output_dir / f"{stem}.{target_tag}.vtt",
+        "bilingual_srt": output_dir / f"{stem}.bilingual.{target_tag}.srt",
+    }
+
+
+def subtitle_word_bounds(raw_segment: Any) -> tuple[float, float] | None:
+    words = list(getattr(raw_segment, "words", None) or [])
+    starts: list[float] = []
+    ends: list[float] = []
+    for word in words:
+        try:
+            start = float(word.start)
+            end = float(word.end)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if math.isfinite(start):
+            starts.append(start)
+        if math.isfinite(end):
+            ends.append(end)
+    if not starts or not ends:
+        return None
+    start = min(starts)
+    end = max(ends)
+    if end <= start:
+        return None
+    return start, end
+
+
+def fallback_subtitle_duration(text: str) -> float:
+    visible_characters = len(re.sub(r"\s+", "", str(text or "")))
+    return min(8.0, max(2.0, 1.2 + visible_characters / 5.0))
+
+
+def normalize_subtitle_timing(segments: list[SubtitleSegment]) -> list[SubtitleSegment]:
+    normalized: list[SubtitleSegment] = []
+    for segment in segments:
+        try:
+            start = max(0.0, float(segment.start))
+            end = float(segment.end)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end):
+            continue
+        if segment.timing_from_words:
+            end += SUBTITLE_END_PADDING_SECONDS
+            maximum_duration = SUBTITLE_MAX_DURATION_SECONDS
+        else:
+            maximum_duration = min(SUBTITLE_MAX_DURATION_SECONDS, fallback_subtitle_duration(segment.text))
+        end = min(end, start + maximum_duration)
+        normalized.append(replace(segment, start=start, end=max(start, end)))
+
+    for index, segment in enumerate(normalized):
+        next_start = normalized[index + 1].start if index + 1 < len(normalized) else None
+        latest_end = segment.start + SUBTITLE_MAX_DURATION_SECONDS
+        if next_start is not None and next_start > segment.start:
+            latest_end = min(latest_end, max(segment.start, next_start - SUBTITLE_INTER_CUE_GAP_SECONDS))
+        end = min(segment.end, latest_end)
+        minimum_end = segment.start + SUBTITLE_MIN_DURATION_SECONDS
+        if next_start is not None and next_start > segment.start:
+            minimum_end = min(minimum_end, max(segment.start, next_start - SUBTITLE_INTER_CUE_GAP_SECONDS))
+        end = max(end, minimum_end)
+        normalized[index] = replace(segment, end=end)
+    return normalized
 
 
 def read_srt(path: Path) -> list[SubtitleSegment]:
@@ -581,6 +696,13 @@ class SubtitleService:
         candidates: list[Path] = []
         if job.original_srt:
             candidates.append(Path(job.original_srt))
+        output_paths = subtitle_output_paths(
+            Path(job.output_dir),
+            Path(job.video_path),
+            job.detected_language or job.source_language,
+            job.target_language,
+        )
+        candidates.append(output_paths["original_srt"])
         candidates.append(Path(job.output_dir) / f"{Path(job.video_path).stem}.srt")
         for path in candidates:
             if path.exists() and path.is_file():
@@ -591,6 +713,13 @@ class SubtitleService:
         candidates: list[Path] = []
         if job.original_vtt:
             candidates.append(Path(job.original_vtt))
+        output_paths = subtitle_output_paths(
+            Path(job.output_dir),
+            Path(job.video_path),
+            job.detected_language or job.source_language,
+            job.target_language,
+        )
+        candidates.append(output_paths["original_vtt"])
         candidates.append(Path(job.output_dir) / f"{Path(job.video_path).stem}.vtt")
         for path in candidates:
             if path.exists() and path.is_file():
@@ -678,7 +807,6 @@ class SubtitleService:
                 return
             video_path = Path(job.video_path)
             output_dir = Path(job.output_dir)
-            output_stem = output_dir / video_path.stem
             model = self._get_model(job.model)
 
             if self._is_cancelled(job_id):
@@ -688,7 +816,14 @@ class SubtitleService:
                 str(video_path),
                 language=job.source_language,
                 vad_filter=True,
+                vad_parameters={
+                    "min_silence_duration_ms": 500,
+                    "speech_pad_ms": 200,
+                },
                 beam_size=5,
+                word_timestamps=True,
+                condition_on_previous_text=False,
+                hallucination_silence_threshold=2.0,
             )
             segments: list[SubtitleSegment] = []
             duration = float(getattr(info, "duration", 0.0) or 0.0)
@@ -698,14 +833,30 @@ class SubtitleService:
                     return
                 text = " ".join(str(raw_segment.text).split())
                 if text:
-                    segments.append(SubtitleSegment(start=float(raw_segment.start), end=float(raw_segment.end), text=text))
+                    word_bounds = subtitle_word_bounds(raw_segment)
+                    start, end = word_bounds or (float(raw_segment.start), float(raw_segment.end))
+                    segments.append(
+                        SubtitleSegment(
+                            start=start,
+                            end=end,
+                            text=text,
+                            timing_from_words=word_bounds is not None,
+                        )
+                    )
                 if duration:
                     self._update(job_id, progress=min(0.78, 0.10 + (float(raw_segment.end) / duration) * 0.68))
 
             if self._is_cancelled(job_id):
                 return
-            original_srt = output_stem.with_suffix(".srt")
-            original_vtt = output_stem.with_suffix(".vtt")
+            segments = normalize_subtitle_timing(segments)
+            output_paths = subtitle_output_paths(
+                output_dir,
+                video_path,
+                detected_language or job.source_language,
+                job.target_language,
+            )
+            original_srt = output_paths["original_srt"]
+            original_vtt = output_paths["original_vtt"]
             write_srt(original_srt, segments)
             write_vtt(original_vtt, segments)
             self._update(
@@ -760,7 +911,6 @@ class SubtitleService:
 
             video_path = Path(job.video_path)
             output_dir = Path(job.output_dir)
-            output_stem = output_dir / video_path.stem
             if self._is_cancelled(job_id):
                 return
             self._update(
@@ -782,9 +932,15 @@ class SubtitleService:
             )
             if self._is_cancelled(job_id):
                 return
-            translated_srt = output_stem.with_name(f"{output_stem.name}.{job.target_language}").with_suffix(".srt")
-            translated_vtt = output_stem.with_name(f"{output_stem.name}.{job.target_language}").with_suffix(".vtt")
-            bilingual_srt = output_stem.with_name(f"{output_stem.name}.bilingual").with_suffix(".srt")
+            output_paths = subtitle_output_paths(
+                output_dir,
+                video_path,
+                job.detected_language or job.source_language,
+                job.target_language,
+            )
+            translated_srt = output_paths["translated_srt"]
+            translated_vtt = output_paths["translated_vtt"]
+            bilingual_srt = output_paths["bilingual_srt"]
             write_srt(translated_srt, segments, translated=True)
             write_vtt(translated_vtt, segments, translated=True)
             write_srt(bilingual_srt, segments, bilingual=True)

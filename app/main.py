@@ -8894,12 +8894,17 @@ def ensure_managed_original_product(task: dict[str, Any], settings_payload: dict
     return str(target)
 
 
-def ensure_managed_subtitle_product(subtitle_path: str, product_path: str) -> str:
+def ensure_managed_subtitle_product(
+    subtitle_path: str,
+    product_path: str,
+    language_tag: str = "zh-CN",
+) -> str:
     subtitle = Path(subtitle_path)
     product = Path(product_path)
     if not subtitle.exists() or not product.exists():
         return subtitle_path
-    target = product.with_suffix(subtitle.suffix or ".srt")
+    suffix = subtitle.suffix.lower() or ".srt"
+    target = product.parent / f"{product.stem}.{language_tag}{suffix}"
     try:
         if subtitle.resolve() == target.resolve():
             return str(subtitle)
@@ -9406,6 +9411,7 @@ def cleanup_postprocess_subtitle_artifacts(
             keep.add(str(Path(item)))
     candidates: list[Path] = []
     candidates.extend(subtitle_artifact_candidates(worker_result))
+    candidates.extend(product.parent.glob(f"{product.stem}.zh-CN.*"))
     candidates.extend(product.parent.glob(f"{product.stem}.zh.*"))
     candidates.extend(product.parent.glob(f"{product.stem}.bilingual.*"))
     unique_candidates = list(dict.fromkeys(candidates))
