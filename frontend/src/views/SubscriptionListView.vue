@@ -56,7 +56,7 @@
           </template>
 
           <template #actions>
-            <template v-if="itemDisplayStatus(item) === 'completed'">
+            <template v-if="itemDisplayStatus(item) === 'in_library'">
               <BaseButton variant="primary" type="button" :disabled="busyId === item.id" @click.stop="openWashDialog(item)">洗版</BaseButton>
               <BaseButton variant="danger" type="button" :disabled="busyId === item.id" @click.stop="removeAv(item)">取消</BaseButton>
             </template>
@@ -216,7 +216,7 @@ function sortBySubscribedAt(items) {
 
 const avStates = computed(() => [
   { key: 'subscribing', label: '订阅中', count: avItems.value.filter((item) => itemDisplayStatus(item) === 'subscribing').length },
-  { key: 'completed', label: '已完成', count: avItems.value.filter((item) => itemDisplayStatus(item) === 'completed').length },
+  { key: 'in_library', label: '已入库', count: avItems.value.filter((item) => itemDisplayStatus(item) === 'in_library').length },
   { key: 'washing', label: '洗版中', count: avItems.value.filter((item) => itemDisplayStatus(item) === 'washing').length }
 ])
 
@@ -230,7 +230,7 @@ function washStatus(item) {
 function itemDisplayStatus(item) {
   if (item?.display_status) return item.display_status
   if (['requested', 'downloading', 'error'].includes(washStatus(item))) return 'washing'
-  if (String(item?.library_status || '').toLowerCase() === 'in_library' && (item?.library_confirmed_at || item?.jellyfin_item_id)) return 'completed'
+  if (String(item?.library_status || '').toLowerCase() === 'in_library' && (item?.library_confirmed_at || item?.jellyfin_item_id)) return 'in_library'
   return 'subscribing'
 }
 

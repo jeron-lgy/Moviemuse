@@ -365,7 +365,7 @@ function normalizeChannel(channel) {
 function defaultEventEnabled(key) {
   return [
     'av_subscribed',
-    'subscription_completed',
+    'subscription_in_library',
     'wash_completed',
     'task_failed',
   ].includes(key)

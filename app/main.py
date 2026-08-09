@@ -2215,7 +2215,7 @@ def dashboard_payload() -> dict[str, Any]:
     error_prev = dashboard_week_count([item for item in logs if item.get("level") == "error"], "ts", *previous_week)
 
     pending = sum(1 for item in avs if subscription_display_status(item) == "subscribing")
-    done = sum(1 for item in avs if subscription_display_status(item) == "completed")
+    in_library = sum(1 for item in avs if subscription_display_status(item) == "in_library")
     washing = sum(1 for item in avs if subscription_display_status(item) == "washing")
     active_actresses = sum(1 for item in actresses if item.get("poll_enabled", True))
     duplicate_groups = len(result.groups)
@@ -2313,15 +2313,14 @@ def dashboard_payload() -> dict[str, Any]:
 
     return {
         "cards": [
-            {"label": "订阅番号", "value": len(avs), "note": f"{pending} 个订阅中 / {done} 个已完成", "trend": dashboard_trend(av_week, av_prev)},
+            {"label": "订阅番号", "value": len(avs), "note": f"{pending} 个订阅中 / {in_library} 个已入库", "trend": dashboard_trend(av_week, av_prev)},
             {"label": "订阅女优", "value": len(actresses), "note": f"{active_actresses} 个正在轮询", "trend": dashboard_trend(actress_week, actress_prev)},
             {"label": "媒体扫描", "value": total_files, "note": f"{duplicate_groups} 组重复 / {duplicate_ratio}% 重复文件", "trend": {"text": "缓存快照", "tone": "flat"}},
             {"label": "异常事件", "value": error_week, "note": f"最近日志 {len(logs)} 条", "trend": dashboard_trend(error_week, error_prev)},
         ],
         "subscription": {
             "pending": pending,
-            "done": done,
-            "completed": done,
+            "in_library": in_library,
             "washing": washing,
             "downloaded": mteam_downloaded,
             "total": max(len(avs), 1),
@@ -3829,12 +3828,6 @@ def notify_from_app_log(level: str, source: str, message: str, data: dict[str, A
             "detail": str(data.get("error") or data.get("message") or message),
             "av_id": av_id,
             "torrent_id": data.get("torrent_id", ""),
-        })
-    elif stage == "jellyfin_refresh_done" and int(data.get("changed") or 0) > 0:
-        sender("jellyfin_in_library", {
-            "status": "in_library",
-            "title": "Jellyfin 入库状态更新",
-            "detail": f"{data.get('changed')} 个订阅已确认入库",
         })
     elif level == "error" and source in {"subscription", "download", "mteam", "qbittorrent", "task", "wash", "postprocess"}:
         sender("task_failed", {
@@ -6021,7 +6014,7 @@ def poll_subscriptions_once() -> dict[str, Any]:
                 payload["source_actress_id"] = actress_id
                 payload["source_actress_name"] = actress.get("name", "")
                 payload["actresses"] = [actor.get("name", "") for actor in actors] or [actress.get("name", "")]
-                apply_jellyfin_status(payload, arm_completion=True, confirmation_source="baseline")
+                apply_jellyfin_status(payload, arm_library_notification=True, confirmation_source="baseline")
                 saved = service.subscribe_av(payload)
                 added.append(saved)
                 app_log("info", "subscription", "自动订阅新增番号", {
@@ -6123,7 +6116,7 @@ def subscribe_latest_for_actress(actress: dict[str, Any], *, future_only: bool =
             payload["source_actress_id"] = actress_id
             payload["source_actress_name"] = actress.get("name", "")
             payload["actresses"] = actors or [{"id": actress_id, "name": actress.get("name", "")}]
-            apply_jellyfin_status(payload, arm_completion=True, confirmation_source="baseline")
+            apply_jellyfin_status(payload, arm_library_notification=True, confirmation_source="baseline")
             saved = service.subscribe_av(payload)
             added.append(saved)
             app_log("info", "subscription", "女优一键订阅新增番号", {
@@ -6145,7 +6138,7 @@ def subscribe_latest_for_actress(actress: dict[str, Any], *, future_only: bool =
                 "release_date": release_date,
                 "cover": saved.get("cover") or saved.get("cover_url") or "",
             })
-            if download and not subscription_is_complete(saved):
+            if download and not subscription_is_in_library(saved):
                 download_av_from_mteam(saved)
         except Exception as exc:
             errors.append(f"{av_id}: {exc}")
@@ -6169,13 +6162,13 @@ def subscribe_latest_for_actress(actress: dict[str, Any], *, future_only: bool =
 
 def refresh_library_status_for_subscriptions(limit: int = 80) -> int:
     changed = 0
-    items = [item for item in subscribed_avs_with_global_filter("library_refresh") if not subscription_is_complete(item)][:limit]
+    items = [item for item in subscribed_avs_with_global_filter("library_refresh") if not subscription_is_in_library(item)][:limit]
     for item in items:
         updated = refresh_subscription_library_status(item, include_existing=False, transition_source="poll")
-        if subscription_is_complete(updated) and not subscription_is_complete(item):
+        if subscription_is_in_library(updated) and not subscription_is_in_library(item):
             changed += 1
     if changed:
-        app_log("info", "jellyfin", "刷新订阅完成状态完成", {"stage": "jellyfin_refresh_done", "changed": changed})
+        app_log("info", "jellyfin", "刷新订阅入库状态完成", {"stage": "jellyfin_refresh_done", "changed": changed})
     return changed
 
 
@@ -6183,7 +6176,7 @@ def reconcile_local_subscription_states(limit: int = 500) -> int:
     changed = 0
     items = [
         item for item in get_subscription_service().get_subscribed_av()
-        if not subscription_is_complete(item)
+        if not subscription_is_in_library(item)
     ][:limit]
     for item in items:
         before = (
@@ -6205,7 +6198,7 @@ def reconcile_local_subscription_states(limit: int = 500) -> int:
 def download_pending_subscriptions() -> dict[str, Any]:
     items = [
         item for item in subscribed_avs_with_global_filter("bulk_download")
-        if not subscription_is_complete(item)
+        if not subscription_is_in_library(item)
     ]
     priority = {
         "error": 0,
@@ -6779,7 +6772,7 @@ def cron_part_matches(part: str, value: int) -> bool:
         return False
 
 
-def subscription_is_complete(av: dict[str, Any]) -> bool:
+def subscription_is_in_library(av: dict[str, Any]) -> bool:
     library_status = str(av.get("library_status") or "").lower()
     legacy_status = str(av.get("status") or "").lower()
     has_confirmation = bool(av.get("library_confirmed_at") or av.get("jellyfin_item_id"))
@@ -6790,8 +6783,8 @@ def subscription_display_status(av: dict[str, Any]) -> str:
     wash = av.get("wash") if isinstance(av.get("wash"), dict) else {}
     if str(wash.get("status") or "").lower() in {"requested", "downloading", "error"}:
         return "washing"
-    if subscription_is_complete(av):
-        return "completed"
+    if subscription_is_in_library(av):
+        return "in_library"
     return "subscribing"
 
 
@@ -6963,7 +6956,7 @@ def update_subscription_record(av: dict[str, Any], payload: dict[str, Any]) -> d
     return {**av, **payload}
 
 
-def mark_subscription_completed(
+def mark_subscription_in_library(
     av: dict[str, Any],
     *,
     path: str = "",
@@ -6975,7 +6968,7 @@ def mark_subscription_completed(
 ) -> dict[str, Any]:
     now = time.time()
     payload: dict[str, Any] = {
-        "status": "done",
+        "status": "in_library",
         "library_status": "in_library",
         "download_status": download_status,
         "download_message": message,
@@ -7007,24 +7000,24 @@ def mark_subscription_media_available(
     }
     if path:
         payload["jellyfin_path"] = path
-    if not subscription_is_complete(av):
+    if not subscription_is_in_library(av):
         payload.update({"status": "pending", "library_status": str(av.get("library_status") or "unknown")})
     return update_subscription_record(av, payload)
 
 
 def reconcile_subscription_existing_media(av: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
     av_id = str(av.get("id") or "")
-    if subscription_is_complete(av):
-        updated = mark_subscription_completed(
+    if subscription_is_in_library(av):
+        updated = mark_subscription_in_library(
             av,
             path=str(av.get("jellyfin_path") or ""),
-            message=str(av.get("download_message") or "Jellyfin 已确认可播放"),
+            message=str(av.get("download_message") or "Jellyfin 已确认入库"),
             jellyfin_item_id=str(av.get("jellyfin_item_id") or ""),
             jellyfin_item_name=str(av.get("jellyfin_item_name") or ""),
             download_status=str(av.get("download_status") or "completed"),
             confirmation_source=str(av.get("library_confirmation_source") or "legacy"),
         )
-        return updated, {"av_id": av_id, "status": "completed", "message": updated.get("download_message", "")}
+        return updated, {"av_id": av_id, "status": "in_library", "message": updated.get("download_message", "")}
     version = active_media_version_for_av(av_id)
     if version:
         path = str(version.get("path") or "")
@@ -7111,7 +7104,7 @@ def reconcile_subscription_existing_media(av: dict[str, Any]) -> tuple[dict[str,
 def apply_jellyfin_status(
     av: dict[str, Any],
     *,
-    arm_completion: bool = False,
+    arm_library_notification: bool = False,
     confirmation_source: str = "baseline",
 ) -> dict[str, Any]:
     jellyfin = get_system_settings_service().get().get("jellyfin", {})
@@ -7140,18 +7133,18 @@ def apply_jellyfin_status(
         return {"status": "error", "message": message}
     if not match:
         av["library_checked_at"] = time.time()
-        if not subscription_is_complete(av):
+        if not subscription_is_in_library(av):
             av["status"] = "pending"
             av["library_status"] = "not_in_library"
-            if arm_completion:
-                av["completion_notification_armed"] = True
+            if arm_library_notification:
+                av["library_notification_armed"] = True
         app_log("info", "jellyfin", "Jellyfin 未入库", {"stage": "jellyfin_miss", "av_id": av.get("id", "")})
         return {"status": "not_found"}
     now = time.time()
-    av["status"] = "done"
+    av["status"] = "in_library"
     av["library_status"] = "in_library"
     av["download_status"] = "completed"
-    av["download_message"] = "Jellyfin 已存在，订阅已完成"
+    av["download_message"] = "Jellyfin 已确认，订阅已入库"
     av["downloaded_at"] = float(av.get("downloaded_at") or time.time())
     av["jellyfin_item_id"] = match.get("id", "")
     av["jellyfin_item_name"] = match.get("name", "")
@@ -7159,24 +7152,24 @@ def apply_jellyfin_status(
     av["library_checked_at"] = now
     av["library_confirmed_at"] = float(av.get("library_confirmed_at") or now)
     av["library_confirmation_source"] = confirmation_source
-    app_log("info", "jellyfin", "Jellyfin 查重命中，订阅标记已完成", {"av_id": av.get("id", ""), "item": match.get("name", ""), "path": match.get("path", "")})
+    app_log("info", "jellyfin", "Jellyfin 查重命中，订阅标记已入库", {"av_id": av.get("id", ""), "item": match.get("name", ""), "path": match.get("path", "")})
     return {"status": "found", "match": match}
 
 
-def notify_subscription_completed(
+def notify_subscription_in_library(
     av: dict[str, Any],
     *,
     notification_key: str = "",
 ) -> dict[str, Any]:
-    if not bool(av.get("completion_notification_armed")):
+    if not bool(av.get("library_notification_armed")):
         return av
     key = str(notification_key or av.get("jellyfin_item_id") or av.get("jellyfin_path") or av.get("id") or "")
-    if not key or str(av.get("completion_notification_key") or "") == key:
+    if not key or str(av.get("library_notification_key") or "") == key:
         return av
-    send_notification_event("subscription_completed", {
-        "status": "completed",
+    send_notification_event("subscription_in_library", {
+        "status": "in_library",
         "title": str(av.get("title") or av.get("id") or ""),
-        "detail": f"{av.get('id', '')} 已完成，可在 Jellyfin 播放",
+        "detail": f"{av.get('id', '')} 已入库，可在 Jellyfin 播放",
         "av_id": av.get("id", ""),
         "path": av.get("jellyfin_path", ""),
         "file_name": notification_filename(av.get("jellyfin_path"), str(av.get("id") or "")),
@@ -7185,9 +7178,9 @@ def notify_subscription_completed(
         "notification_key": key,
     })
     return update_subscription_record(av, {
-        "completion_notification_armed": False,
-        "completion_notification_key": key,
-        "completion_notified_at": time.time(),
+        "library_notification_armed": False,
+        "library_notification_key": key,
+        "library_notified_at": time.time(),
     })
 
 
@@ -7231,7 +7224,7 @@ def refresh_subscription_library_status(
     baseline = transition_source == "baseline"
     lookup = apply_jellyfin_status(
         probe,
-        arm_completion=baseline,
+        arm_library_notification=baseline,
         confirmation_source=transition_source,
     )
     if lookup.get("status") == "error":
@@ -7246,14 +7239,14 @@ def refresh_subscription_library_status(
             "status": probe.get("status", "pending"),
             "library_status": probe.get("library_status", "not_in_library"),
             "library_checked_at": probe.get("library_checked_at", time.time()),
-            "completion_notification_armed": bool(probe.get("completion_notification_armed")),
+            "library_notification_armed": bool(probe.get("library_notification_armed")),
         })
-    if probe.get("status") == "done" and probe.get("library_status") == "in_library":
+    if probe.get("status") == "in_library" and probe.get("library_status") == "in_library":
         saved = update_subscription_record(av, {
-            "status": "done",
+            "status": "in_library",
             "library_status": "in_library",
             "download_status": "completed",
-            "download_message": probe.get("download_message", "Jellyfin 已存在，订阅已完成"),
+            "download_message": probe.get("download_message", "Jellyfin 已确认，订阅已入库"),
             "downloaded_at": probe.get("downloaded_at", time.time()),
             "jellyfin_item_id": probe.get("jellyfin_item_id", ""),
             "jellyfin_item_name": probe.get("jellyfin_item_name", ""),
@@ -7262,10 +7255,10 @@ def refresh_subscription_library_status(
             "library_confirmed_at": probe.get("library_confirmed_at", time.time()),
             "library_confirmation_source": transition_source,
         })
-        completed = saved or probe
-        if not subscription_is_complete(av) and transition_source not in {"baseline", "reconciliation", "migration"}:
-            completed = notify_subscription_completed(completed, notification_key=notification_key)
-        return completed
+        in_library = saved or probe
+        if not subscription_is_in_library(av) and transition_source not in {"baseline", "reconciliation", "migration"}:
+            in_library = notify_subscription_in_library(in_library, notification_key=notification_key)
+        return in_library
     return av
 
 
@@ -7521,14 +7514,14 @@ def sync_subscription_postprocess_states(limit: int = 500) -> int:
         media_available = bool(subscription_task_media_path(task)) or (
             task_status == "completed" and bool(task.get("output_path"))
         )
-        if current and media_available and not subscription_is_complete(current):
+        if current and media_available and not subscription_is_in_library(current):
             refreshed = refresh_subscription_library_status(
                 current,
                 include_existing=False,
                 transition_source="postprocess_poll",
                 notification_key=str(task.get("id") or task.get("output_path") or task.get("input_path") or ""),
             )
-            if subscription_is_complete(refreshed) and not subscription_is_complete(current):
+            if subscription_is_in_library(refreshed) and not subscription_is_in_library(current):
                 changed += 1
     return changed
 
@@ -7673,8 +7666,8 @@ def _download_av_from_mteam(av: dict[str, Any], *, save_to_subscription: bool = 
                 transition_source=transition_source,
                 notification_key=str(existing_result.get("task_id") or existing_result.get("version_id") or existing_result.get("path") or ""),
             )
-            if subscription_is_complete(av):
-                return {**existing_result, "status": "completed", "message": str(av.get("download_message") or "Jellyfin 已确认可播放")}
+            if subscription_is_in_library(av):
+                return {**existing_result, "status": "in_library", "message": str(av.get("download_message") or "Jellyfin 已确认入库")}
             return existing_result
         transition_source = "poll" if av.get("library_checked_at") else "baseline"
         av = refresh_subscription_library_status(av, include_existing=False, transition_source=transition_source)
@@ -7682,9 +7675,9 @@ def _download_av_from_mteam(av: dict[str, Any], *, save_to_subscription: bool = 
             message = str(av.get("download_message") or "Jellyfin 查重失败，已暂停下载")
             result.update({"status": "dedupe_error", "message": message})
             return result
-    if subscription_is_complete(av):
-        result.update({"status": "completed", "message": "媒体库已存在，跳过下载"})
-        app_log("info", "download", "跳过下载：订阅已完成", {"stage": "download_skip_library", "av_id": av_id})
+    if subscription_is_in_library(av):
+        result.update({"status": "in_library", "message": "Jellyfin 已入库，跳过下载"})
+        app_log("info", "download", "跳过下载：订阅已入库", {"stage": "download_skip_library", "av_id": av_id})
         return result
     verification = actor_limit_verification(av, context="mteam_download")
     if not verification["ok"]:
@@ -11980,7 +11973,7 @@ def ui_preview_page() -> Response:
 
 NOTIFICATION_EVENTS: tuple[dict[str, str], ...] = (
     {"key": "av_subscribed", "name": "番号已加入订阅", "description": "手动或自动新增番号订阅后发送。"},
-    {"key": "subscription_completed", "name": "订阅已完成", "description": "订阅番号从未入库变为 Jellyfin 已确认可播放时发送一次。"},
+    {"key": "subscription_in_library", "name": "订阅已入库", "description": "订阅番号从未入库变为 Jellyfin 已确认可播放时发送一次。"},
     {"key": "wash_completed", "name": "洗版已完成", "description": "洗版的新媒体版本完成校验并激活后发送一次。"},
     {"key": "task_failed", "name": "任务失败告警", "description": "订阅轮询、下载、集成测试等链路失败时发送。"},
     {"key": "scan_completed", "name": "重复视频扫描完成", "description": "重复视频扫描结束后发送摘要。"},
@@ -12144,7 +12137,7 @@ async def api_subscribe_av(request: Request, background_tasks: BackgroundTasks) 
     service = get_subscription_service()
     result = service.subscribe_av(payload)
     download_result = {"status": "queued", "message": "后台检查 Jellyfin 与 MTeam"}
-    if not subscription_is_complete(result):
+    if not subscription_is_in_library(result):
         background_tasks.add_task(background_download_subscription_av, str(result.get("id") or ""))
     send_notification_event("av_subscribed", {
         "status": result.get("status") or "subscribed",
@@ -12217,9 +12210,9 @@ async def api_update_av_status(av_id: str, request: Request) -> dict[str, object
         "library_checked_at": 0,
         "library_confirmed_at": 0,
         "library_confirmation_source": "",
-        "completion_notification_armed": True,
-        "completion_notification_key": "",
-        "completion_notified_at": 0,
+        "library_notification_armed": True,
+        "library_notification_key": "",
+        "library_notified_at": 0,
         "jellyfin_item_id": "",
         "jellyfin_item_name": "",
         "download_status": "queued",
@@ -13382,7 +13375,7 @@ def wechat_notification_article_url(config: dict[str, Any], payload: dict[str, A
 
 
 def wechat_force_news_event(event_key: str) -> bool:
-    return event_key in {"av_subscribed", "subscription_completed", "wash_completed"}
+    return event_key in {"av_subscribed", "subscription_in_library", "wash_completed"}
 
 
 def wechat_text_only_event(event_key: str) -> bool:
@@ -13415,8 +13408,8 @@ def wechat_notification_text(event_key: str, title: str, message: str, payload: 
             f"下载器：{downloader}",
         ])
         return heading, body, f"{heading}\n\n{body}"
-    if event_key in {"subscription_completed", "wash_completed"}:
-        action = "洗版完成" if event_key == "wash_completed" else "订阅完成"
+    if event_key in {"subscription_in_library", "wash_completed"}:
+        action = "洗版完成" if event_key == "wash_completed" else "已入库"
         heading = f"番号{av_id}{action}" if av_id else action
         path = payload.get("path") or payload.get("output_path") or payload.get("jellyfin_path") or ""
         file_name = notification_short_text(payload.get("file_name") or notification_filename(path, ""), "-")
@@ -13619,7 +13612,7 @@ def wechat_download_stats(download_result: dict[str, Any] | None, subscription: 
     subscription = subscription if isinstance(subscription, dict) else {}
     status = str(result.get("status") or "")
     pushed = 1 if status in {"ok", "exists", "sent"} else 0
-    completed = 1 if str(subscription.get("status") or "") in {"done", "in_library"} else 0
+    completed = 1 if subscription_is_in_library(subscription) else 0
     predownload = 1 if str(subscription.get("subscription_mode") or "") == "predownload" and pushed else 0
     return {"pushed": pushed, "completed": completed, "predownload": predownload}
 
@@ -13628,7 +13621,7 @@ def format_wechat_subscription_stats(stats: dict[str, int], *, prefix: str = "�
     return (
         f"{prefix}\n"
         f"推送番号下载：{int(stats.get('pushed') or 0)} 个\n"
-        f"完成订阅：{int(stats.get('completed') or 0)} 个\n"
+        f"已入库订阅：{int(stats.get('completed') or 0)} 个\n"
         f"完成预下载：{int(stats.get('predownload') or 0)} 个"
     )
 
@@ -13862,10 +13855,10 @@ def wechat_subscribe_av_result(query: str) -> dict[str, Any]:
     if not verification["ok"]:
         return {"status": "skipped", "message": f"{av.get('id') or query} {verification['reason'] or '超过共演人数限制'}，已跳过。", "stats": {"pushed": 0, "completed": 0, "predownload": 0}}
     av = verification["payload"]
-    apply_jellyfin_status(av, arm_completion=True, confirmation_source="baseline")
+    apply_jellyfin_status(av, arm_library_notification=True, confirmation_source="baseline")
     saved = get_subscription_service().subscribe_av(av)
     download_result = {"status": "skipped", "message": ""}
-    if not subscription_is_complete(saved):
+    if not subscription_is_in_library(saved):
         download_result = download_av_from_mteam(saved)
     stats = wechat_download_stats(download_result, saved)
     return {
@@ -13909,7 +13902,7 @@ def wechat_refresh_actress_result(query: str) -> dict[str, Any]:
         av_id = str(item.get("id") or "")
         latest = next((row for row in service.get_subscribed_av() if row.get("id") == av_id), item)
         download_result = {
-            "status": latest.get("download_status") or ("skipped" if subscription_is_complete(latest) else ""),
+            "status": latest.get("download_status") or ("skipped" if subscription_is_in_library(latest) else ""),
             "message": latest.get("download_message") or "",
         }
         stats_items.append(wechat_download_stats(download_result, latest))
@@ -13983,7 +13976,7 @@ def wechat_refresh_all_actresses_result() -> dict[str, Any]:
                 av_id = str(item.get("id") or "")
                 latest = next((row for row in service.get_subscribed_av() if row.get("id") == av_id), item)
                 download_result = {
-                    "status": latest.get("download_status") or ("skipped" if subscription_is_complete(latest) else ""),
+                    "status": latest.get("download_status") or ("skipped" if subscription_is_in_library(latest) else ""),
                     "message": latest.get("download_message") or "",
                 }
                 stats_items.append(wechat_download_stats(download_result, latest))
@@ -14233,44 +14226,29 @@ def wechat_work_test_suite_samples() -> list[dict[str, Any]]:
             },
         },
         {
-            "event_key": "mteam_found",
+            "event_key": "subscription_in_library",
             "payload": {
-                "status": "found",
+                "status": "in_library",
                 "title": sample_title,
-                "detail": "MTeam 命中 3 个候选资源，已按做种数排序。",
-                "av_id": "IPZZ-828",
-                "site": "馒头",
-                "size": "5993.0MB",
-                "seeders": "90",
-                "cover": cover,
-                "time": now_text,
-            },
-        },
-        {
-            "event_key": "torrent_sent",
-            "payload": {
-                "status": "sent",
-                "title": sample_title,
-                "detail": "测试种子已推送到 qBittorrent",
-                "av_id": "IPZZ-828",
-                "site": "馒头",
-                "size": "5993.0MB",
-                "seeders": "90",
-                "downloader": "qbittorrent",
-                "cover": cover,
-                "time": now_text,
-            },
-        },
-        {
-            "event_key": "jellyfin_in_library",
-            "payload": {
-                "status": "completed",
-                "title": sample_title,
-                "detail": "IPZZ-828 已完成后处理并刷新 Jellyfin",
+                "detail": "IPZZ-828 已入库，可在 Jellyfin 播放",
                 "av_id": "IPZZ-828",
                 "path": "/media/study3/IPZZ-828.mp4",
                 "file_name": "IPZZ-828.mp4",
                 "save_path": "/media/study3",
+                "cover": cover,
+                "time": now_text,
+            },
+        },
+        {
+            "event_key": "wash_completed",
+            "payload": {
+                "status": "completed",
+                "title": sample_title,
+                "detail": "IPZZ-828 洗版完成，新版本已激活",
+                "av_id": "IPZZ-828",
+                "path": "/media/study_h265/IPZZ-828/IPZZ-828.chinese.mp4",
+                "file_name": "IPZZ-828.chinese.mp4",
+                "save_path": "/media/study_h265/IPZZ-828",
                 "cover": cover,
                 "time": now_text,
             },
@@ -14313,48 +14291,6 @@ def wechat_work_test_suite_samples() -> list[dict[str, Any]]:
                 "detail": "IPZZ-828 字幕生成失败：测试错误消息。",
                 "av_id": "IPZZ-828",
                 "path": "/media/study3/IPZZ-828.mp4",
-                "time": now_text,
-            },
-        },
-        {
-            "event_key": "automation_actress_poll",
-            "payload": {
-                "status": "completed",
-                "title": "女优订阅轮询完成",
-                "detail": "检查女优：7 个\n新增番号：1 个\n错误：0 个",
-                "task": "actress_poll",
-                "task_name": "女优订阅轮询",
-                "checked": 7,
-                "added": 1,
-                "errors": 0,
-                "time": now_text,
-            },
-        },
-        {
-            "event_key": "automation_av_download",
-            "payload": {
-                "status": "completed",
-                "title": "番号订阅下载完成",
-                "detail": "检查订阅番号：12 个\n推送下载：2 个\n未找到资源：3 个\n错误：0 个",
-                "task": "av_download",
-                "task_name": "番号订阅下载",
-                "checked": 12,
-                "sent": 2,
-                "errors": 0,
-                "time": now_text,
-            },
-        },
-        {
-            "event_key": "automation_wash_download",
-            "payload": {
-                "status": "completed",
-                "title": "洗版轮询完成",
-                "detail": "检查洗版番号：5 个\n推送下载：1 个\n未匹配：2 个\n过期：0 个\n错误：0 个",
-                "task": "wash_download",
-                "task_name": "洗版轮询",
-                "checked": 5,
-                "sent": 1,
-                "errors": 0,
                 "time": now_text,
             },
         },

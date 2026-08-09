@@ -50,9 +50,9 @@ export function subscriptionStatus(item) {
   const status = String(item?.status || '').toLowerCase()
   const libraryStatus = String(item?.library_status || '').toLowerCase()
   if (displayStatus === 'washing' || washActive(item)) return 'washing'
-  if (displayStatus === 'completed') return 'completed'
+  if (displayStatus === 'in_library') return 'in_library'
   if (displayStatus === 'subscribing') return 'subscribed'
-  if ((status === 'in_library' || libraryStatus === 'in_library') && (item?.library_confirmed_at || item?.jellyfin_item_id)) return 'completed'
+  if ((status === 'in_library' || libraryStatus === 'in_library') && (item?.library_confirmed_at || item?.jellyfin_item_id)) return 'in_library'
   return 'subscribed'
 }
 
@@ -61,7 +61,7 @@ export function avSubscribeLabel(item, subscriptions = [], fallback = '订阅') 
   if (!current) return fallback
   const labels = {
     washing: '洗版中',
-    completed: '已完成',
+    in_library: '已入库',
     subscribed: '已订阅'
   }
   return labels[subscriptionStatus(current)] || '已订阅'

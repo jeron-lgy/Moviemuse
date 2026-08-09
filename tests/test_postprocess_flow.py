@@ -1132,7 +1132,7 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(subscription["download_status"], "dedupe_error")
         self.assertIn("HTTP 404", subscription["download_message"])
 
-    def test_jellyfin_match_marks_subscription_completed(self) -> None:
+    def test_jellyfin_match_marks_subscription_in_library(self) -> None:
         service = self.main.get_subscription_service()
         av_id = "ABF-394"
         av = service.subscribe_av({"id": av_id, "title": "already in Jellyfin", "status": "pending"})
@@ -1150,14 +1150,14 @@ class PostprocessFlowTest(unittest.TestCase):
             patch.object(self.main, "send_notification_event") as sender:
             updated = self.main.refresh_subscription_library_status(av, transition_source="baseline")
 
-        self.assertEqual(updated["status"], "done")
+        self.assertEqual(updated["status"], "in_library")
         self.assertEqual(updated["library_status"], "in_library")
         self.assertEqual(updated["download_status"], "completed")
         self.assertEqual(updated["jellyfin_item_id"], "jf-item")
-        self.assertEqual(self.main.subscription_display_status(updated), "completed")
+        self.assertEqual(self.main.subscription_display_status(updated), "in_library")
         sender.assert_not_called()
 
-    def test_jellyfin_transition_notifies_completion_once(self) -> None:
+    def test_jellyfin_transition_notifies_in_library_once(self) -> None:
         service = self.main.get_subscription_service()
         av_id = "ABF-399"
         av = service.subscribe_av({"id": av_id, "title": "later in Jellyfin", "status": "pending"})
@@ -1171,20 +1171,37 @@ class PostprocessFlowTest(unittest.TestCase):
             patch.object(self.main, "find_jellyfin_match", side_effect=[None, match, match]), \
             patch.object(self.main, "send_notification_event") as sender:
             pending = self.main.refresh_subscription_library_status(av, include_existing=False, transition_source="baseline")
-            completed = self.main.refresh_subscription_library_status(pending, include_existing=False, transition_source="poll")
-            repeated = self.main.refresh_subscription_library_status(completed, include_existing=False, transition_source="poll")
+            in_library = self.main.refresh_subscription_library_status(pending, include_existing=False, transition_source="poll")
+            repeated = self.main.refresh_subscription_library_status(in_library, include_existing=False, transition_source="poll")
 
-        self.assertTrue(pending["completion_notification_armed"])
-        self.assertEqual(self.main.subscription_display_status(completed), "completed")
-        self.assertEqual(repeated["completion_notification_key"], "jf-later")
+        self.assertTrue(pending["library_notification_armed"])
+        self.assertEqual(self.main.subscription_display_status(in_library), "in_library")
+        self.assertEqual(repeated["library_notification_key"], "jf-later")
         sender.assert_called_once()
-        self.assertEqual(sender.call_args.args[0], "subscription_completed")
+        self.assertEqual(sender.call_args.args[0], "subscription_in_library")
 
     def test_unconfirmed_legacy_done_status_is_not_complete(self) -> None:
         legacy = {"id": "ABF-400", "status": "done", "library_status": "in_library"}
 
-        self.assertFalse(self.main.subscription_is_complete(legacy))
+        self.assertFalse(self.main.subscription_is_in_library(legacy))
         self.assertEqual(self.main.subscription_display_status(legacy), "subscribing")
+
+    def test_legacy_library_notification_fields_are_migrated(self) -> None:
+        service = self.main.get_subscription_service()
+
+        saved = service.subscribe_av({
+            "id": "ABF-401",
+            "status": "done",
+            "jellyfin_item_id": "legacy-jf-item",
+            "completion_notification_armed": True,
+            "completion_notification_key": "legacy-key",
+            "completion_notified_at": 123.0,
+        })
+
+        self.assertEqual(saved["status"], "in_library")
+        self.assertTrue(saved["library_notification_armed"])
+        self.assertEqual(saved["library_notification_key"], "legacy-key")
+        self.assertEqual(saved["library_notified_at"], 123.0)
 
     def test_same_av_qb_hash_reuses_existing_task(self) -> None:
         post = self.main.get_postprocess_service()
