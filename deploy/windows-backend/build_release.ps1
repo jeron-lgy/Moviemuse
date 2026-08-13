@@ -1,0 +1,210 @@
+param(
+    [string]$Version = "v2.1.0",
+    [string]$PythonVersion = "3.12.10"
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+if ($Version -notmatch '^v\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?$') {
+    throw "Version must look like v2.1.0."
+}
+
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
+$outputRoot = Join-Path $repoRoot "dist"
+$cacheRoot = Join-Path $outputRoot "_downloads"
+$packageName = "Moviemuse-Windows-Worker-$Version-win64"
+$packageRoot = Join-Path $outputRoot $packageName
+$archivePath = "$packageRoot.zip"
+$pythonArchive = Join-Path $cacheRoot "python-$PythonVersion-embed-amd64.zip"
+$pipZipApp = Join-Path $cacheRoot "pip.pyz"
+$requirementsFile = Join-Path $repoRoot "requirements-windows-worker.lock.txt"
+$pythonVersionParts = $PythonVersion.Split('.')
+if ($pythonVersionParts.Count -lt 2) {
+    throw "PythonVersion must look like 3.12.10."
+}
+$pythonCompactVersion = "$($pythonVersionParts[0])$($pythonVersionParts[1])"
+
+function Assert-ReleaseTarget([string]$Path) {
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $allowedRoot = [IO.Path]::GetFullPath($outputRoot).TrimEnd('\') + '\'
+    if (-not $fullPath.StartsWith($allowedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to modify a path outside the release output directory: $fullPath"
+    }
+}
+
+function Copy-ReleaseFile([string]$RelativePath) {
+    $source = Join-Path $repoRoot ($RelativePath -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw "Required release file is missing: $RelativePath"
+    }
+    $destination = Join-Path $packageRoot ($RelativePath -replace '/', '\')
+    $destinationDir = Split-Path -Parent $destination
+    New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
+    Copy-Item -LiteralPath $source -Destination $destination -Force
+}
+
+New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
+Assert-ReleaseTarget $packageRoot
+Assert-ReleaseTarget $archivePath
+
+if (Test-Path -LiteralPath $packageRoot) {
+    Remove-Item -LiteralPath $packageRoot -Recurse -Force
+}
+if (Test-Path -LiteralPath $archivePath) {
+    Remove-Item -LiteralPath $archivePath -Force
+}
+New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
+
+if (-not (Test-Path -LiteralPath $pythonArchive -PathType Leaf)) {
+    $pythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
+    Write-Host "Downloading portable Python $PythonVersion..."
+    Invoke-WebRequest -Uri $pythonUrl -OutFile $pythonArchive
+}
+if (-not (Test-Path -LiteralPath $pipZipApp -PathType Leaf)) {
+    Write-Host "Downloading pip zipapp..."
+    Invoke-WebRequest -Uri "https://bootstrap.pypa.io/pip/pip.pyz" -OutFile $pipZipApp
+}
+
+$pythonRoot = Join-Path $packageRoot "python"
+Expand-Archive -LiteralPath $pythonArchive -DestinationPath $pythonRoot
+$sitePackages = Join-Path $pythonRoot "Lib\site-packages"
+New-Item -ItemType Directory -Path $sitePackages -Force | Out-Null
+@(
+    "python$pythonCompactVersion.zip"
+    "."
+    ".."
+    "Lib\site-packages"
+    "import site"
+) | Set-Content -LiteralPath (Join-Path $pythonRoot "python$pythonCompactVersion._pth") -Encoding ASCII
+Copy-Item -LiteralPath $pipZipApp -Destination (Join-Path $packageRoot "pip.pyz") -Force
+
+Write-Host "Installing locked Windows worker dependencies..."
+& (Join-Path $pythonRoot "python.exe") (Join-Path $packageRoot "pip.pyz") install `
+    --disable-pip-version-check `
+    --no-cache-dir `
+    --find-links $cacheRoot `
+    --target $sitePackages `
+    -r $requirementsFile
+if ($LASTEXITCODE -ne 0) {
+    throw "Dependency installation failed with exit code $LASTEXITCODE."
+}
+
+$rootFiles = @(
+    "allow_windows_backend_firewall.bat"
+    "install_windows_worker.bat"
+    "requirements-windows-worker.lock.txt"
+    "requirements.txt"
+    "run_worker.py"
+    "start_local_backend.bat"
+    "start_windows_backend.bat"
+)
+foreach ($relativePath in $rootFiles) {
+    Copy-ReleaseFile $relativePath
+}
+
+$appFiles = @(git -C $repoRoot ls-files -- app)
+if ($LASTEXITCODE -ne 0 -or $appFiles.Count -eq 0) {
+    throw "Could not enumerate tracked app files."
+}
+foreach ($relativePath in $appFiles) {
+    Copy-ReleaseFile $relativePath
+}
+
+$modelRoot = Join-Path $packageRoot "data\local-backend\whisper-models"
+New-Item -ItemType Directory -Path $modelRoot -Force | Out-Null
+@"
+Put downloaded faster-whisper model folders in this directory.
+
+Recommended folder:
+  large-v3-turbo
+
+The model folder must contain files such as model.bin, config.json and tokenizer.json.
+"@ | Set-Content -LiteralPath (Join-Path $modelRoot "PUT_WHISPER_MODELS_HERE.txt") -Encoding UTF8
+
+@"
+MovieMuse Windows Worker $Version
+================================
+
+1. Put the downloaded Whisper model folder under:
+   data\local-backend\whisper-models\large-v3-turbo
+
+2. Double-click:
+   start_windows_backend.bat
+
+3. The console window prints the LAN URL, for example:
+   http://192.168.x.x:18181
+
+4. Enter that URL in the MovieMuse Web console.
+
+Defaults:
+  WHISPER_MODEL=large-v3-turbo
+  WHISPER_DEVICE=cuda
+  WHISPER_COMPUTE_TYPE=float16
+  PORT=18181
+
+This package includes portable Python and Windows worker dependencies. Whisper models are not included.
+"@ | Set-Content -LiteralPath (Join-Path $packageRoot "README-WINDOWS-WORKER.txt") -Encoding UTF8
+
+$commit = (git -C $repoRoot rev-parse HEAD).Trim()
+$sourceDirty = if (@(git -C $repoRoot status --porcelain).Count -gt 0) { "true" } else { "false" }
+$requirementsHash = (Get-FileHash -LiteralPath $requirementsFile -Algorithm SHA256).Hash.ToLowerInvariant()
+@"
+version=$Version
+source_commit=$commit
+source_dirty=$sourceDirty
+python=$PythonVersion
+requirements_sha256=$requirementsHash
+"@ | Set-Content -LiteralPath (Join-Path $packageRoot "BUILD-INFO.txt") -Encoding ASCII
+
+$forbidden = @(Get-ChildItem -LiteralPath $packageRoot -Recurse -File -Force | Where-Object {
+    $_.Name -match '(?i)^(system_settings\.json|initial_admin_password\.txt|model\.bin)$' -or
+    $_.Name -match '(?i)\.(sqlite3(?:-.+)?|db|log|env|safetensors|ckpt)$'
+})
+if ($forbidden.Count -gt 0) {
+    $names = ($forbidden | ForEach-Object { $_.FullName.Substring($packageRoot.Length + 1) }) -join ', '
+    throw "Forbidden runtime data was found in the release package: $names"
+}
+
+$dataFiles = @(Get-ChildItem -LiteralPath (Join-Path $packageRoot "data") -Recurse -File -Force)
+if ($dataFiles.Count -ne 1 -or $dataFiles[0].Name -ne "PUT_WHISPER_MODELS_HERE.txt") {
+    throw "The release data directory contains unexpected files."
+}
+
+$validationRoot = Join-Path $outputRoot ".tmp-worker-release-validation-$([Guid]::NewGuid().ToString('N'))"
+Assert-ReleaseTarget $validationRoot
+New-Item -ItemType Directory -Path $validationRoot -Force | Out-Null
+$previousAppDataDir = [Environment]::GetEnvironmentVariable("APP_DATA_DIR", "Process")
+$previousComputeNodeOnly = [Environment]::GetEnvironmentVariable("COMPUTE_NODE_ONLY", "Process")
+try {
+    Push-Location $packageRoot
+    try {
+        $env:APP_DATA_DIR = $validationRoot
+        $env:COMPUTE_NODE_ONLY = "1"
+        & (Join-Path $pythonRoot "python.exe") -c "import fastapi, faster_whisper, uvicorn; from app.main import app; print('worker_import_check=ok')"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows worker import check failed with exit code $LASTEXITCODE."
+        }
+    } finally {
+        [Environment]::SetEnvironmentVariable("APP_DATA_DIR", $previousAppDataDir, "Process")
+        [Environment]::SetEnvironmentVariable("COMPUTE_NODE_ONLY", $previousComputeNodeOnly, "Process")
+        Pop-Location
+    }
+} finally {
+    if (Test-Path -LiteralPath $validationRoot) {
+        Remove-Item -LiteralPath $validationRoot -Recurse -Force
+    }
+}
+
+Write-Host "Creating release archive..."
+& tar.exe -a -cf $archivePath -C $outputRoot $packageName
+if ($LASTEXITCODE -ne 0) {
+    throw "Archive creation failed with exit code $LASTEXITCODE."
+}
+
+$archive = Get-Item -LiteralPath $archivePath
+$archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host "Package: $packageRoot"
+Write-Host "Archive: $archivePath"
+Write-Host "Size: $($archive.Length) bytes"
+Write-Host "SHA256: $archiveHash"

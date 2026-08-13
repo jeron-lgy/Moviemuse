@@ -45,7 +45,7 @@ if exist "python\Lib\site-packages\nvidia\cudnn\bin" set "PATH=%CD%\python\Lib\s
 if exist "python\Lib\site-packages\nvidia\cuda_nvrtc\bin" set "PATH=%CD%\python\Lib\site-packages\nvidia\cuda_nvrtc\bin;%PATH%"
 
 echo.
-echo Media Toolbox local compute backend
+echo MovieMuse local compute backend
 echo URL: http://%HOST%:%PORT%
 echo Web UI: disabled on compute worker
 echo Manage settings from the Unraid subtitle console.

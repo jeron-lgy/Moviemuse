@@ -19,7 +19,7 @@ deploy\windows-backend\start_backend.bat
 Manual PowerShell equivalent:
 
 ```powershell
-$env:WHISPER_MODEL='large-v3'
+$env:WHISPER_MODEL='large-v3-turbo'
 $env:WHISPER_MODEL_DIR='data\local-backend\whisper-models'
 $env:WHISPER_DEVICE='cuda'
 $env:WHISPER_COMPUTE_TYPE='float16'
@@ -58,3 +58,13 @@ Useful links:
 - https://github.com/SYSTRAN/faster-whisper
 - https://huggingface.co/Systran/faster-whisper-large-v3
 - https://huggingface.co/Systran/faster-whisper-large-v3-turbo
+
+## Build the portable release
+
+From the repository root:
+
+```powershell
+.\deploy\windows-backend\build_release.ps1 -Version v2.1.0
+```
+
+The script creates a clean portable Python package and zip under `dist/`. It copies only tracked application files and rejects SQLite databases, settings, logs, credentials, and Whisper model files.
