@@ -963,6 +963,59 @@ class PostprocessFlowTest(unittest.TestCase):
 
         self.assertEqual(job["callback_token"], "secret")
 
+    def test_transcode_job_rejects_paths_outside_media_root(self) -> None:
+        outside = Path(tempfile.mkdtemp(prefix="moviemuse-transcode-outside-"))
+        try:
+            with self.assertRaisesRegex(Exception, "转码输入路径不在允许的媒体目录内"):
+                self.main.create_transcode_job(
+                    {
+                        "input_path": str(outside / "input.mp4"),
+                        "output_path": str(self.root / "output.mp4"),
+                    },
+                    start=False,
+                )
+            with self.assertRaisesRegex(Exception, "转码输出路径不在允许的媒体目录内"):
+                self.main.create_transcode_job(
+                    {
+                        "input_path": str(self.root / "input.mp4"),
+                        "output_path": str(outside / "output.mp4"),
+                    },
+                    start=False,
+                )
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_custom_ffmpeg_template_cannot_launch_another_executable(self) -> None:
+        job = self.main.create_transcode_job(
+            {
+                "input_path": str(self.root / "input.mp4"),
+                "output_path": str(self.root / "output.mp4"),
+                "ffmpeg_mode": "custom",
+                "ffmpeg_custom_enabled": True,
+                "ffmpeg_custom_template": 'powershell -File script.ps1 "{input}" "{output}"',
+            },
+            start=False,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "只能调用配置的 ffmpeg"):
+            self.main.transcode_ffmpeg_command(job)
+
+    def test_legacy_form_write_routes_require_console_auth(self) -> None:
+        for path in (
+            "/scan/run",
+            "/scan/subtitles",
+            "/terminal/settings",
+            "/subtitles/backend/settings",
+            "/subtitles/connection",
+            "/subtitles/jobs",
+            "/subtitles/batches/batch-id/submit",
+            "/preview",
+            "/move",
+            "/move/jobs",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(self.main.console_auth_required_path(path))
+
     def test_subscription_postprocess_task_fails_when_mteam_result_has_no_id(self) -> None:
         service = self.main.get_subscription_service()
         post = self.main.get_postprocess_service()
@@ -1145,7 +1198,7 @@ class PostprocessFlowTest(unittest.TestCase):
             patch.object(
                 self.main,
                 "find_jellyfin_match",
-                return_value={"id": "jf-item", "name": av_id, "path": f"/media/study_h265/{av_id}/{av_id}.mp4"},
+                return_value={"id": "jf-item", "name": av_id, "path": f"/media/processed/{av_id}/{av_id}.mp4"},
             ), \
             patch.object(self.main, "send_notification_event") as sender:
             updated = self.main.refresh_subscription_library_status(av, transition_source="baseline")
@@ -1161,7 +1214,7 @@ class PostprocessFlowTest(unittest.TestCase):
         service = self.main.get_subscription_service()
         av_id = "ABF-399"
         av = service.subscribe_av({"id": av_id, "title": "later in Jellyfin", "status": "pending"})
-        match = {"id": "jf-later", "name": av_id, "path": f"/media/study_h265/{av_id}/{av_id}.mp4"}
+        match = {"id": "jf-later", "name": av_id, "path": f"/media/processed/{av_id}/{av_id}.mp4"}
 
         class Settings:
             def get(self) -> dict[str, object]:

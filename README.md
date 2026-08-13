@@ -38,15 +38,15 @@ MovieMuse 是一个面向 NAS / Unraid 媒体库的整理控制台，重点解�
 
 ```text
 /mnt/user/media/
-  study3/
-  study3_h265/
+  downloads/
+  processed/
   trash/
 
 /mnt/user/appdata/moviemuse/
   data/
 ```
 
-如果 `study3`、`study3_h265`、`trash` 都在同一个媒体根目录下，只需要在正式 yml 里挂载媒体根目录即可：
+`downloads`、`processed`、`trash` 都在同一个媒体根目录下，正式 yml 只需要挂载媒体根目录：
 
 ```yaml
 MOVIEMUSE_MEDIA_DIR: /mnt/user/media
@@ -55,10 +55,12 @@ MOVIEMUSE_MEDIA_DIR: /mnt/user/media
 容器内会自动对应为：
 
 ```text
-/media/study3
-/media/study3_h265
+/media/downloads
+/media/processed
 /media/trash
 ```
+
+这些是新安装的推荐默认值。升级时不会自动移动文件，也不会覆盖 WebUI 中已经保存的旧目录；确认新目录准备好后，再在转码设置中切换。
 
 ## 部署结构
 
@@ -207,9 +209,11 @@ Windows Worker 只负责提供算力；地址、模型、翻译后端和路径�
 算力端必须能够通过 Windows 可访问路径读取 Unraid 视频。例如：
 
 ```text
-控制台路径：/media/study3/movie.mp4
-Windows 路径：\\NAS\media\study3\movie.mp4
+控制台路径：/media/downloads/movie.mp4
+Windows 路径：\\NAS\media\downloads\movie.mp4
 ```
+
+算力端只允许访问路径映射目标下的文件。需要在 Windows 本机进一步锁定范围时，可在启动前设置 `COMPUTE_ALLOWED_MEDIA_DIRS=\\NAS\media`；多个根目录使用分号分隔。直接上传的视频默认限制为 8 GiB。
 
 在控制台的路径映射设置中填写：
 

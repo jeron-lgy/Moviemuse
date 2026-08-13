@@ -14,6 +14,8 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from .path_policy import configured_compute_roots, require_path_within
+
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".mov", ".avi", ".m4v", ".ts", ".webm"}
 COMPUTE_SETTINGS_FILE = "compute_settings.json"
 SUBTITLE_END_PADDING_SECONDS = 0.2
@@ -32,6 +34,7 @@ class SubtitleSettings:
     default_output_dir: Path | None = None
     api_token: str = ""
     path_map: list[tuple[str, str]] = field(default_factory=list)
+    allowed_media_dirs: list[Path] = field(default_factory=list)
     max_workers: int = 1
     translation_max_workers: int = 1
     default_translate_backend: str = "google"
@@ -160,6 +163,7 @@ def load_subtitle_settings(data_dir: Path) -> SubtitleSettings:
     config = load_compute_config(data_dir)
     output_dir = config_value(config, "subtitle_output_dir", "SUBTITLE_OUTPUT_DIR")
     model_dir = config_value(config, "whisper_model_dir", "WHISPER_MODEL_DIR", str(data_dir / "whisper-models"))
+    path_map = parse_path_map(config_value(config, "subtitle_path_map", "SUBTITLE_PATH_MAP"))
     return SubtitleSettings(
         data_dir=data_dir,
         default_model=config_value(config, "whisper_model", "WHISPER_MODEL", "large-v3"),
@@ -168,7 +172,8 @@ def load_subtitle_settings(data_dir: Path) -> SubtitleSettings:
         compute_type=config_value(config, "whisper_compute_type", "WHISPER_COMPUTE_TYPE", "float16"),
         default_output_dir=Path(output_dir) if output_dir else None,
         api_token=config_value(config, "subtitle_api_token", "SUBTITLE_API_TOKEN"),
-        path_map=parse_path_map(config_value(config, "subtitle_path_map", "SUBTITLE_PATH_MAP")),
+        path_map=path_map,
+        allowed_media_dirs=configured_compute_roots(path_map),
         max_workers=config_int(config, "subtitle_max_workers", "SUBTITLE_MAX_WORKERS", 1),
         translation_max_workers=config_int(
             config,
@@ -587,6 +592,7 @@ class SubtitleService:
         translate_backend: str = "google",
     ) -> SubtitleJob:
         resolved_video = map_remote_path(video_path, self.settings).resolve()
+        require_path_within(resolved_video, [*self.settings.allowed_media_dirs, self.upload_dir], "视频路径")
         if not resolved_video.exists() or not resolved_video.is_file():
             raise FileNotFoundError(f"视频文件不存在: {resolved_video}")
         if resolved_video.suffix.lower() not in VIDEO_EXTENSIONS:
@@ -601,6 +607,7 @@ class SubtitleService:
         else:
             resolved_output = resolved_video.parent
 
+        require_path_within(resolved_output, [*self.settings.allowed_media_dirs, self.upload_dir], "字幕输出目录")
         resolved_output.mkdir(parents=True, exist_ok=True)
         job = SubtitleJob(
             id=uuid.uuid4().hex,
@@ -621,6 +628,27 @@ class SubtitleService:
         safe_name = f"{uuid.uuid4().hex}{suffix}"
         target = self.upload_dir / safe_name
         target.write_bytes(content)
+        return target
+
+    def save_upload_stream(self, filename: str, stream: Any, max_bytes: int) -> Path:
+        suffix = Path(filename).suffix.lower()
+        if suffix not in VIDEO_EXTENSIONS:
+            raise ValueError(f"不支持的视频格式: {suffix}")
+        target = self.upload_dir / f"{uuid.uuid4().hex}{suffix}"
+        written = 0
+        try:
+            with target.open("wb") as output:
+                while True:
+                    chunk = stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise ValueError(f"上传文件超过 {max_bytes // (1024 ** 3)} GiB 限制")
+                    output.write(chunk)
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
         return target
 
     def get_job(self, job_id: str) -> SubtitleJob | None:

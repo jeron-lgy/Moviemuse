@@ -98,8 +98,6 @@ http://UNRAID-IP:18188
 ```yaml
 volumes:
   - /mnt/user/media:/media
-  - /mnt/user/study3:/study3
-  - /mnt/user/media/压制:/压制
   - /mnt/user/appdata/moviemuse/data:/data
   - /mnt:/unraid
 ```
@@ -108,8 +106,8 @@ volumes:
 
 ```text
 /mnt/user/media                  -> /media     媒体库，正式读写
-/mnt/user/study3                 -> /study3    下载/洗版后处理输入目录
-/mnt/user/media/压制             -> /压制      后处理输出目录
+/mnt/user/media/downloads        -> /media/downloads  下载/洗版后处理输入目录
+/mnt/user/media/processed        -> /media/processed  后处理输出目录
 /mnt/user/appdata/moviemuse/data -> /data  程序配置、缓存、任务队列
 /mnt                             -> /unraid    识别 Unraid 实际磁盘路径，用于同盘快速移动
 ```
@@ -246,8 +244,8 @@ Token: 首次测试可留空
 含义：
 
 ```text
-容器看到的视频路径: /media/study3/movie.mp4
-Windows 实际读取路径: \\192.168.2.9\media\study3\movie.mp4
+容器看到的视频路径: /media/downloads/movie.mp4
+Windows 实际读取路径: \\192.168.2.9\media\downloads\movie.mp4
 ```
 
 关键要求：
@@ -352,8 +350,8 @@ ls -lah /media
 再手工把容器路径换算成 Windows 路径：
 
 ```text
-/media/study3/movie.mp4
-\\UNRAID-IP\media\study3\movie.mp4
+/media/downloads/movie.mp4
+\\UNRAID-IP\media\downloads\movie.mp4
 ```
 
 在 Windows 资源管理器里打开这个文件。如果打不开，就是 SMB 共享或权限问题。
@@ -386,17 +384,16 @@ Invoke-RestMethod http://WINDOWS-IP:18181/health
 检查 compose：
 
 ```yaml
-POSTPROCESS_DOWNLOAD_DIR: /study3
-POSTPROCESS_OUTPUT_DIR: /压制
-POSTPROCESS_DOWNLOAD_UNRAID_RELATIVE: study3
-POSTPROCESS_OUTPUT_UNRAID_RELATIVE: media/压制
+POSTPROCESS_DOWNLOAD_DIR: /media/downloads
+POSTPROCESS_OUTPUT_DIR: /media/processed
+POSTPROCESS_DOWNLOAD_UNRAID_RELATIVE: media/downloads
+POSTPROCESS_OUTPUT_UNRAID_RELATIVE: media/processed
 ```
 
-对应挂载：
+对应目录都由媒体根目录挂载覆盖：
 
 ```yaml
-- /mnt/user/study3:/study3
-- /mnt/user/media/压制:/压制
+- /mnt/user/media:/media
 ```
 
 如果你的下载目录或输出目录不同，只改宿主机左边路径和相对路径配置。

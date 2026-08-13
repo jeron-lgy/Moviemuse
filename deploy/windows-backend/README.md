@@ -59,6 +59,16 @@ Useful links:
 - https://huggingface.co/Systran/faster-whisper-large-v3
 - https://huggingface.co/Systran/faster-whisper-large-v3-turbo
 
+## Media path boundary
+
+The worker only reads and writes files under the Windows targets configured by the console path map. To lock the worker to locally approved roots regardless of remote settings, set a semicolon-separated environment variable before startup:
+
+```powershell
+$env:COMPUTE_ALLOWED_MEDIA_DIRS='\\NAS\media'
+```
+
+Uploaded videos are limited to 8 GiB by default. Override `SUBTITLE_UPLOAD_MAX_BYTES` only when larger direct uploads are required.
+
 ## Build the portable release
 
 From the repository root:

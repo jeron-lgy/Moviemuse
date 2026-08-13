@@ -16,14 +16,18 @@ from typing import Any, Iterator
 from .log_service import append_json_log
 
 
+DEFAULT_POSTPROCESS_DOWNLOAD_DIR = "/media/downloads"
+DEFAULT_POSTPROCESS_OUTPUT_DIR = "/media/processed"
+
+
 DEFAULT_POSTPROCESS_SETTINGS: dict[str, Any] = {
     "auto_transcode_enabled": False,
     "auto_subtitle_enabled": False,
     "worker_auto_run": False,
     "external_qb_adopt_enabled": False,
     "external_qb_trash_source_enabled": False,
-    "download_dir": str(Path(os.getenv("POSTPROCESS_DOWNLOAD_DIR", "/media/study3"))),
-    "output_dir": str(Path(os.getenv("POSTPROCESS_OUTPUT_DIR", "/media/压制"))),
+    "download_dir": str(Path(os.getenv("POSTPROCESS_DOWNLOAD_DIR", DEFAULT_POSTPROCESS_DOWNLOAD_DIR))),
+    "output_dir": str(Path(os.getenv("POSTPROCESS_OUTPUT_DIR", DEFAULT_POSTPROCESS_OUTPUT_DIR))),
     "target_codec": "av1",
     "target_encoder": "av1_nvenc",
     "crf": 36,
@@ -34,7 +38,7 @@ DEFAULT_POSTPROCESS_SETTINGS: dict[str, Any] = {
     "ffmpeg_custom_enabled": False,
     "ffmpeg_custom_template": "",
     "custom_encoding_presets": [],
-    "allowed_categories": ["study3"],
+    "allowed_categories": ["moviemuse"],
     "required_tags": ["moviemuse", "auto-postprocess", "jav"],
     "max_concurrency": 1,
 }

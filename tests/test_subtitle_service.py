@@ -3,6 +3,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +23,9 @@ from app.subtitle_service import (
 class SubtitleServiceTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="moviemuse-subtitle-service-"))
-        self.service = SubtitleService(SubtitleSettings(data_dir=self.root, max_workers=0))
+        self.service = SubtitleService(
+            SubtitleSettings(data_dir=self.root, allowed_media_dirs=[self.root], max_workers=0)
+        )
 
     def tearDown(self) -> None:
         self.service.close(timeout=2)
@@ -70,6 +73,26 @@ class SubtitleServiceTest(unittest.TestCase):
         self.assertTrue(self.service.close(timeout=2))
         with self.assertRaisesRegex(RuntimeError, "正在关闭"):
             self.service.create_job(str(self.root / "missing.mp4"))
+
+    def test_prepare_job_rejects_input_and_output_outside_allowed_media_dirs(self) -> None:
+        video = self.root / "allowed.mp4"
+        video.write_bytes(b"video" * 300)
+        outside = Path(tempfile.mkdtemp(prefix="moviemuse-subtitle-outside-"))
+        outside_video = outside / "outside.mp4"
+        outside_video.write_bytes(b"video" * 300)
+        try:
+            with self.assertRaisesRegex(ValueError, "视频路径不在允许的媒体目录内"):
+                self.service._prepare_job(str(outside_video))
+            with self.assertRaisesRegex(ValueError, "字幕输出目录不在允许的媒体目录内"):
+                self.service._prepare_job(str(video), output_dir=str(outside))
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_save_upload_stream_enforces_limit_and_removes_partial_file(self) -> None:
+        with self.assertRaisesRegex(ValueError, "超过"):
+            self.service.save_upload_stream("large.mp4", BytesIO(b"x" * 2048), 1024)
+
+        self.assertEqual(list(self.service.upload_dir.glob("*.mp4")), [])
 
     def test_subtitle_output_paths_keep_language_and_variant_suffixes_distinct(self) -> None:
         paths = subtitle_output_paths(

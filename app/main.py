@@ -30,11 +30,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .log_service import AppLogService
+from .path_policy import require_path_within
 from .scanner import ScanResult, detect_catalog_number, normalize_catalog_digits, scan_libraries
 from .scan_state import scan_cache
 from .storage import MoveRequest, MoveResult, Storage
 from .mteam_service import download_mteam_torrent, search_mteam
-from .postprocess_service import PostprocessService
+from .postprocess_service import DEFAULT_POSTPROCESS_DOWNLOAD_DIR, DEFAULT_POSTPROCESS_OUTPUT_DIR, PostprocessService
 from .subscription_service import SubscriptionService, date_is_after
 from .system_settings import SystemSettingsService
 from .dmm_service import dmm
@@ -46,6 +47,7 @@ from .subtitle_service import (
     SubtitleService,
     load_compute_config,
     load_subtitle_settings,
+    map_remote_path,
     read_srt,
     save_compute_config,
     translation_source_text,
@@ -588,6 +590,7 @@ REMOTE_COMPUTE_SETTING_KEYS = {
     "whisper_compute_type",
     "subtitle_max_workers",
     "translation_max_workers",
+    "subtitle_path_map",
     "default_translate_backend",
     "google_translate_url",
     "deepl_api_url",
@@ -690,6 +693,17 @@ CONSOLE_AUTH_OPEN_PREFIXES = (
     "/openapi.json",
 )
 CONSOLE_AUTH_OPEN_EXACT = {"/api/v1/message"}
+CONSOLE_AUTH_LEGACY_WRITE_EXACT = {
+    "/scan/run",
+    "/scan/subtitles",
+    "/terminal/settings",
+    "/subtitles/backend/settings",
+    "/subtitles/connection",
+    "/subtitles/jobs",
+    "/preview",
+    "/move",
+    "/move/jobs",
+}
 
 
 def console_auth_required_path(path: str) -> bool:
@@ -699,6 +713,10 @@ def console_auth_required_path(path: str) -> bool:
         return False
     if path.startswith("/api/postprocess/tasks/") and path.endswith("/worker-done"):
         return False
+    if path in CONSOLE_AUTH_LEGACY_WRITE_EXACT:
+        return True
+    if path.startswith("/subtitles/batches/") and path.endswith("/submit"):
+        return True
     return path.startswith("/api/")
 
 
@@ -915,6 +933,14 @@ def require_subtitle_token(
         bearer = authorization[7:].strip()
     if x_api_key != expected and bearer != expected:
         raise HTTPException(status_code=401, detail="字幕 API token 不正确")
+
+
+def subtitle_upload_max_bytes() -> int:
+    default = 8 * 1024 ** 3
+    try:
+        return max(1024 ** 2, int(os.getenv("SUBTITLE_UPLOAD_MAX_BYTES", str(default))))
+    except (TypeError, ValueError):
+        return default
 
 
 def job_payload(job: SubtitleJob | dict[str, Any]) -> dict[str, object]:
@@ -1706,6 +1732,8 @@ def transcode_ffmpeg_command(job: dict[str, Any]) -> list[str]:
     quality_flag = transcode_quality_flag(encoder)
     custom_template = str(job.get("ffmpeg_custom_template") or "").strip()
     if bool(job.get("ffmpeg_custom_enabled")) and custom_template:
+        if "{input}" not in custom_template or "{output}" not in custom_template:
+            raise RuntimeError("自定义 FFmpeg 模板必须包含 {input} 和 {output}")
         try:
             rendered = custom_template.format(
                 input=input_path,
@@ -1719,7 +1747,14 @@ def transcode_ffmpeg_command(job: dict[str, Any]) -> list[str]:
             )
         except KeyError as exc:
             raise RuntimeError(f"自定义 FFmpeg 模板变量不存在: {exc}") from exc
-        return shlex.split(rendered)
+        command = shlex.split(rendered)
+        if not command:
+            raise RuntimeError("自定义 FFmpeg 模板为空")
+        expected_executable = Path(ffmpeg).name.casefold()
+        actual_executable = Path(command[0]).name.casefold()
+        if actual_executable != expected_executable:
+            raise RuntimeError("自定义 FFmpeg 模板只能调用配置的 ffmpeg 可执行文件")
+        return command
     command = [
         ffmpeg,
         "-hide_banner",
@@ -1755,6 +1790,25 @@ def create_transcode_job(payload: dict[str, Any], *, start: bool = True) -> dict
         raise HTTPException(status_code=400, detail="缺少 input_path")
     if not output_path:
         raise HTTPException(status_code=400, detail="缺少 output_path")
+    _, _, data_dir = settings()
+    compute_settings = load_subtitle_settings(data_dir)
+    try:
+        input_path = str(
+            require_path_within(
+                map_remote_path(input_path, compute_settings),
+                compute_settings.allowed_media_dirs,
+                "转码输入路径",
+            )
+        )
+        output_path = str(
+            require_path_within(
+                map_remote_path(output_path, compute_settings),
+                compute_settings.allowed_media_dirs,
+                "转码输出路径",
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     job_id = str(payload.get("job_id") or uuid.uuid4().hex)
     ffmpeg_mode = str(payload.get("ffmpeg_mode") or "").strip().lower()
     if ffmpeg_mode not in {"standard", "custom"}:
@@ -3338,9 +3392,12 @@ async def api_upload_subtitle_job(
     model: str | None = Form(default=None),
     translate: bool = Form(default=True),
 ) -> dict[str, object]:
+    max_bytes = subtitle_upload_max_bytes()
+    if file.size is not None and file.size > max_bytes:
+        raise HTTPException(status_code=413, detail=f"上传文件超过 {max_bytes // (1024 ** 3)} GiB 限制")
+    await file.seek(0)
     if backend_url():
-        content = await file.read()
-        files = {"file": (file.filename or "upload.mkv", content, file.content_type or "application/octet-stream")}
+        files = {"file": (file.filename or "upload.mkv", file.file, file.content_type or "application/octet-stream")}
         data = {
             "source_language": source_language or "",
             "target_language": target_language,
@@ -3364,7 +3421,7 @@ async def api_upload_subtitle_job(
 
     service = get_subtitle_service()
     try:
-        saved_path = service.save_upload(file.filename or "upload.mkv", await file.read())
+        saved_path = service.save_upload_stream(file.filename or "upload.mkv", file.file, max_bytes)
         job = service.create_job(
             video_path=str(saved_path),
             source_language=source_language,
@@ -3374,7 +3431,8 @@ async def api_upload_subtitle_job(
             translate_backend="google",
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        status_code = 413 if "超过" in str(exc) else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     return job_payload(job)
 
 
@@ -6872,7 +6930,7 @@ def managed_output_file_for_av(av_id: str) -> str:
     target = canonical_av_id(av_id)
     if not target:
         return ""
-    output_root = Path(str(get_postprocess_service().get_settings().get("output_dir") or "/media/压制"))
+    output_root = Path(str(get_postprocess_service().get_settings().get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR))
     movie_dir = output_root / target
     if not movie_dir.is_dir():
         return ""
@@ -7285,7 +7343,7 @@ def ensure_wash_supersede_version(av: dict[str, Any]) -> dict[str, Any]:
     if not source_path:
         raise HTTPException(status_code=409, detail="未定位到当前媒体文件，无法创建洗版任务")
     source = Path(source_path)
-    output_root = Path(str(post.get_settings().get("output_dir") or "/media/压制"))
+    output_root = Path(str(post.get_settings().get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR))
     if not source.is_file():
         raise HTTPException(status_code=409, detail="当前媒体文件不存在，无法创建洗版任务")
     task_owns_source = bool(
@@ -8976,7 +9034,7 @@ def build_postprocess_output_path(task: dict[str, Any], settings_payload: dict[s
     input_path = Path(str(task.get("input_path") or ""))
     av_id = canonical_av_id(task.get("av_id")) or canonical_av_id(detect_catalog_number(input_path.stem)) or str(input_path.stem or "unknown").upper()
     filename = input_path.name if input_path.suffix.lower() in VIDEO_EXTENSIONS else f"{input_path.stem or av_id}.mkv"
-    output_dir = Path(str(settings_payload.get("output_dir") or "/media/压制")) / av_id
+    output_dir = Path(str(settings_payload.get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR)) / av_id
     return str(output_dir / filename)
 
 
@@ -8984,7 +9042,7 @@ def build_postprocess_original_output_path(task: dict[str, Any], settings_payloa
     source = Path(str(source_path or task.get("input_path") or ""))
     av_id = canonical_av_id(task.get("av_id")) or canonical_av_id(detect_catalog_number(source.stem)) or str(source.stem or "unknown").upper()
     filename = source.name if source.suffix.lower() in VIDEO_EXTENSIONS else f"{source.stem or av_id}.mkv"
-    output_dir = Path(str(settings_payload.get("output_dir") or "/media/压制")) / av_id
+    output_dir = Path(str(settings_payload.get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR)) / av_id
     return str(output_dir / filename)
 
 
@@ -9027,7 +9085,7 @@ def output_path_conflicts(path: str, task_id: str = "") -> bool:
 
 def ensure_managed_original_product(task: dict[str, Any], settings_payload: dict[str, Any], source_path: str) -> str:
     source = Path(source_path)
-    output_root = Path(str(settings_payload.get("output_dir") or "/media/压制"))
+    output_root = Path(str(settings_payload.get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR))
     configured_output = str(task.get("output_path") or "").strip()
     if configured_output:
         target = Path(configured_output)
@@ -9166,7 +9224,7 @@ def insert_nfo_actor_nodes(path: Path, actors: list[str]) -> dict[str, Any]:
 
 def nfo_actor_repair_candidates(*, apply: bool = False) -> dict[str, Any]:
     post_settings = get_postprocess_service().get_settings()
-    output_root = Path(str(post_settings.get("output_dir") or "/media/压制"))
+    output_root = Path(str(post_settings.get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR))
     payload: dict[str, Any] = {
         "status": "ok",
         "root": str(output_root),
@@ -9367,7 +9425,7 @@ def refresh_jellyfin_item_metadata(item_id: str, config: dict[str, Any]) -> dict
 
 def jellyfin_actor_refresh_candidates(*, apply: bool = False) -> dict[str, Any]:
     post_settings = get_postprocess_service().get_settings()
-    output_root = Path(str(post_settings.get("output_dir") or "/media/压制"))
+    output_root = Path(str(post_settings.get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR))
     config = jellyfin_config()
     payload: dict[str, Any] = {
         "status": "ok",
@@ -9974,7 +10032,7 @@ def try_unraid_postprocess_fast_move(
 
 def validate_managed_version_trashable(version: dict[str, Any], settings_payload: dict[str, Any]) -> dict[str, Any]:
     source = Path(str(version.get("path") or ""))
-    output_root = Path(str(settings_payload.get("output_dir") or "/media/压制"))
+    output_root = Path(str(settings_payload.get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR))
     if str(version.get("generated_by") or "") != "moviemuse":
         raise RuntimeError("旧版本不是 MovieMuse 托管版本，拒绝移动")
     if not path_under(source, output_root):
@@ -10040,7 +10098,7 @@ def move_postprocess_source_to_trash(task: dict[str, Any], product_path: str, se
             return None
     except OSError:
         return None
-    download_root = Path(str(settings_payload.get("download_dir") or "/media/study3"))
+    download_root = Path(str(settings_payload.get("download_dir") or DEFAULT_POSTPROCESS_DOWNLOAD_DIR))
     if not path_under(source, download_root):
         raise RuntimeError("源文件不在后处理下载目录内，拒绝自动清理")
     if not source.exists() or not source.is_file():
@@ -10118,7 +10176,7 @@ def validate_and_activate_postprocess_task(
         source_product = chosen_output or input_source
         if chosen_output and not Path(chosen_output).exists() and input_source and Path(input_source).exists():
             source_product = input_source
-        output_root = Path(str(settings_payload.get("output_dir") or "/media/压制"))
+        output_root = Path(str(settings_payload.get("output_dir") or DEFAULT_POSTPROCESS_OUTPUT_DIR))
         if path_under(Path(source_product), output_root):
             product_path = source_product
         else:
@@ -14232,9 +14290,9 @@ def wechat_work_test_suite_samples() -> list[dict[str, Any]]:
                 "title": sample_title,
                 "detail": "IPZZ-828 已入库，可在 Jellyfin 播放",
                 "av_id": "IPZZ-828",
-                "path": "/media/study3/IPZZ-828.mp4",
+                "path": "/media/downloads/IPZZ-828.mp4",
                 "file_name": "IPZZ-828.mp4",
-                "save_path": "/media/study3",
+                "save_path": "/media/downloads",
                 "cover": cover,
                 "time": now_text,
             },
@@ -14246,9 +14304,9 @@ def wechat_work_test_suite_samples() -> list[dict[str, Any]]:
                 "title": sample_title,
                 "detail": "IPZZ-828 洗版完成，新版本已激活",
                 "av_id": "IPZZ-828",
-                "path": "/media/study_h265/IPZZ-828/IPZZ-828.chinese.mp4",
+                "path": "/media/processed/IPZZ-828/IPZZ-828.chinese.mp4",
                 "file_name": "IPZZ-828.chinese.mp4",
-                "save_path": "/media/study_h265/IPZZ-828",
+                "save_path": "/media/processed/IPZZ-828",
                 "cover": cover,
                 "time": now_text,
             },
@@ -14279,7 +14337,7 @@ def wechat_work_test_suite_samples() -> list[dict[str, Any]]:
                 "title": "字幕任务完成",
                 "detail": "IPZZ-828 字幕生成完成，已保存到媒体目录。",
                 "av_id": "IPZZ-828",
-                "path": "/media/study3/IPZZ-828.srt",
+                "path": "/media/downloads/IPZZ-828.srt",
                 "time": now_text,
             },
         },
@@ -14290,7 +14348,7 @@ def wechat_work_test_suite_samples() -> list[dict[str, Any]]:
                 "title": "字幕任务失败",
                 "detail": "IPZZ-828 字幕生成失败：测试错误消息。",
                 "av_id": "IPZZ-828",
-                "path": "/media/study3/IPZZ-828.mp4",
+                "path": "/media/downloads/IPZZ-828.mp4",
                 "time": now_text,
             },
         },

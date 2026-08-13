@@ -271,7 +271,7 @@ docker logs -f media-toolbox
 ```yaml
 - /mnt/user/media:/media
 - /mnt/user/study3:/study3
-- /mnt/user/media/压制:/压制
+- /mnt/user/media/processed:/media/processed
 - /mnt/user/appdata/media-toolbox/data:/data
 - /mnt:/unraid
 ```

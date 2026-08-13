@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 
 class SubtitleJobCacheTest(unittest.TestCase):
@@ -28,14 +29,14 @@ class SubtitleJobCacheTest(unittest.TestCase):
             {
                 "id": "job-1",
                 "status": "completed",
-                "video_path": "/media/study_h265/MIDA-001.mp4",
+                "video_path": "/media/processed/MIDA-001.mp4",
                 "created_at": 1,
                 "updated_at": 2,
             },
             {
                 "id": "job-2",
                 "status": "translating",
-                "video_path": "/media/study_h265/MIDA-002.mp4",
+                "video_path": "/media/processed/MIDA-002.mp4",
                 "created_at": 3,
                 "updated_at": 4,
             },
@@ -96,6 +97,29 @@ class SubtitleJobCacheTest(unittest.TestCase):
         self.assertEqual(payload["status"], "controller")
         self.assertEqual(payload["mode"], "remote_controller")
         self.assertFalse(payload["online"])
+
+    def test_remote_compute_settings_include_path_map_for_worker_boundary(self) -> None:
+        payload = self.main.remote_compute_settings_payload(
+            {
+                "whisper_model": "large-v3-turbo",
+                "subtitle_path_map": r"/media=\\NAS\media",
+                "subtitle_backend_url": "http://worker",
+            }
+        )
+
+        self.assertEqual(payload["subtitle_path_map"], r"/media=\\NAS\media")
+        self.assertNotIn("subtitle_backend_url", payload)
+
+    def test_subtitle_upload_rejects_file_over_configured_limit(self) -> None:
+        with patch.dict(os.environ, {"SUBTITLE_UPLOAD_MAX_BYTES": str(1024 ** 2)}), \
+            patch.object(self.main, "backend_url", return_value=""), \
+            TestClient(self.main.app) as client:
+            response = client.post(
+                "/api/subtitle/upload",
+                files={"file": ("large.mp4", b"x" * (1024 ** 2 + 1), "video/mp4")},
+            )
+
+        self.assertEqual(response.status_code, 413)
 
 
 if __name__ == "__main__":

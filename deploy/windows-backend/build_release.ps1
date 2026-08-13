@@ -136,6 +136,10 @@ MovieMuse Windows Worker $Version
    http://192.168.x.x:18181
 
 4. Enter that URL in the MovieMuse Web console.
+   Configure the path map, for example /media=\\NAS\media.
+
+Optional local path lock:
+  set COMPUTE_ALLOWED_MEDIA_DIRS=\\NAS\media
 
 Defaults:
   WHISPER_MODEL=large-v3-turbo

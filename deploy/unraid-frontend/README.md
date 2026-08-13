@@ -23,11 +23,13 @@ Unraid创建以下几个固定目录
 ```bash
 /mnt/user/appdata/moviemuse
 /mnt/user/media
+/mnt/user/media/downloads
+/mnt/user/media/processed
 /mnt/user/media/trash
-/mnt/user/media/study3
-/mnt/user/media/study_h265
 ```
 这些是我的固定目录，懂目录映射的就随便写就好了，不懂的就按我这个一模一样做
+
+新目录名只作为新安装默认值；升级不会自动移动已有文件或覆盖 WebUI 中保存的旧路径。
 
 复制粘贴以下docker compose：
 
