@@ -27,6 +27,38 @@ ACTIVE_DOWNLOAD_STATES = {"queued", "downloading", "pausing", "paused", "cancell
 TERMINAL_DOWNLOAD_STATES = {"completed", "failed", "cancelled"}
 
 
+class WorkerRuntimeControl:
+    """Process-local switch for accepting new compute jobs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._enabled = True
+        self._changed_at = time.time()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "compute_enabled": self._enabled,
+                "runtime_changed_at": self._changed_at,
+            }
+
+    def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            next_value = bool(enabled)
+            if self._enabled != next_value:
+                self._enabled = next_value
+                self._changed_at = time.time()
+            return {
+                "compute_enabled": self._enabled,
+                "runtime_changed_at": self._changed_at,
+            }
+
+    def require_enabled(self) -> None:
+        with self._lock:
+            if not self._enabled:
+                raise RuntimeError("算力端已关闭，请先在 Worker 界面启动算力")
+
+
 def directory_size(path: Path) -> int:
     if not path.exists():
         return 0

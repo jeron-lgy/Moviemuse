@@ -52,7 +52,7 @@ from .subtitle_service import (
     save_compute_config,
     translation_source_text,
 )
-from .worker_service import WorkerModelService
+from .worker_service import WorkerModelService, WorkerRuntimeControl
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -896,6 +896,7 @@ def run_move_job(job_id: str, paths: list[str]) -> None:
             job["finished_at"] = time.time()
 subtitle_service: SubtitleService | None = None
 worker_model_service: WorkerModelService | None = None
+worker_runtime_control = WorkerRuntimeControl()
 
 
 class SubtitleJobCreate(BaseModel):
@@ -2098,6 +2099,7 @@ def local_node_status() -> dict[str, object]:
     return {
         "status": "ok",
         "online": True,
+        **worker_runtime_control.snapshot(),
         "mode": "local",
         "settings": redact_secret_settings({
             **compute_settings,
@@ -2251,6 +2253,7 @@ def worker_console_payload() -> dict[str, Any]:
     return {
         "status": "ok",
         "online": True,
+        **worker_runtime_control.snapshot(),
         "hostname": platform.node() or "Windows Worker",
         "updated_at": now,
         "controller_synced_at": float(config.get("controller_synced_at") or 0),
@@ -2297,6 +2300,13 @@ def require_worker_model_access(
     bearer = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else ""
     if x_api_key != expected and bearer != expected:
         raise HTTPException(status_code=401, detail="模型管理仅允许在算力端本机操作")
+
+
+def require_worker_compute_enabled() -> None:
+    try:
+        worker_runtime_control.require_enabled()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 def subtitle_backend_status() -> dict[str, object]:
@@ -3380,6 +3390,17 @@ def api_worker_status() -> dict[str, Any]:
     return worker_console_payload()
 
 
+@app.post("/api/worker/runtime/{action}", dependencies=[Depends(require_worker_model_access)])
+def api_worker_runtime_action(action: str) -> dict[str, Any]:
+    if action == "start":
+        runtime = worker_runtime_control.set_enabled(True)
+    elif action == "stop":
+        runtime = worker_runtime_control.set_enabled(False)
+    else:
+        raise HTTPException(status_code=404, detail="不支持的算力端操作")
+    return {"status": "ok", **runtime}
+
+
 @app.get("/api/worker/models")
 def api_worker_models() -> dict[str, Any]:
     service = get_subtitle_service()
@@ -3485,6 +3506,8 @@ def api_worker_diagnostics() -> dict[str, Any]:
     return {
         "hostname": payload["hostname"],
         "online": payload["online"],
+        "compute_enabled": payload["compute_enabled"],
+        "runtime_changed_at": payload["runtime_changed_at"],
         "build_version": payload["build_version"],
         "uptime_seconds": payload["uptime_seconds"],
         "hardware": payload["hardware"],
@@ -3554,7 +3577,10 @@ async def api_save_transcode_worker_settings(request: Request) -> dict[str, obje
     }
 
 
-@app.post("/api/transcode/jobs", dependencies=[Depends(require_subtitle_token)])
+@app.post(
+    "/api/transcode/jobs",
+    dependencies=[Depends(require_subtitle_token), Depends(require_worker_compute_enabled)],
+)
 async def api_create_transcode_job(request: Request) -> dict[str, object]:
     payload = await request.json()
     if not isinstance(payload, dict):
@@ -3578,7 +3604,10 @@ def api_list_subtitle_jobs(limit: int = 0) -> dict[str, object]:
     return {"jobs": jobs, "total": len(jobs), "active": len(active)}
 
 
-@app.post("/api/subtitle/jobs", dependencies=[Depends(require_subtitle_token)])
+@app.post(
+    "/api/subtitle/jobs",
+    dependencies=[Depends(require_subtitle_token), Depends(require_worker_compute_enabled)],
+)
 def api_create_subtitle_job(payload: SubtitleJobCreate) -> dict[str, object]:
     if backend_url():
         result = remote_post_json("/api/subtitle/jobs", rewrite_subtitle_payload(payload.model_dump()))
@@ -3602,7 +3631,10 @@ def api_create_subtitle_job(payload: SubtitleJobCreate) -> dict[str, object]:
     return job_payload(job)
 
 
-@app.post("/api/subtitle/jobs/bulk", dependencies=[Depends(require_subtitle_token)])
+@app.post(
+    "/api/subtitle/jobs/bulk",
+    dependencies=[Depends(require_subtitle_token), Depends(require_worker_compute_enabled)],
+)
 def api_create_subtitle_jobs_bulk(payload: dict[str, Any]) -> dict[str, object]:
     raw_jobs = payload.get("jobs") if isinstance(payload, dict) else None
     if not isinstance(raw_jobs, list):
@@ -3619,7 +3651,10 @@ def api_create_subtitle_jobs_bulk(payload: dict[str, Any]) -> dict[str, object]:
     return {"status": "ok", "submitted": len(jobs), "jobs": [job_payload(job) for job in jobs]}
 
 
-@app.post("/api/subtitle/jobs/retry-failed", dependencies=[Depends(require_subtitle_token)])
+@app.post(
+    "/api/subtitle/jobs/retry-failed",
+    dependencies=[Depends(require_subtitle_token), Depends(require_worker_compute_enabled)],
+)
 async def api_retry_failed_subtitle_jobs(request: Request) -> dict[str, object]:
     payload = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
     if not isinstance(payload, dict):
@@ -3640,7 +3675,10 @@ async def api_retry_failed_subtitle_jobs(request: Request) -> dict[str, object]:
     }
 
 
-@app.post("/api/subtitle/jobs/{job_id}/retry", dependencies=[Depends(require_subtitle_token)])
+@app.post(
+    "/api/subtitle/jobs/{job_id}/retry",
+    dependencies=[Depends(require_subtitle_token), Depends(require_worker_compute_enabled)],
+)
 async def api_retry_subtitle_job(job_id: str, request: Request) -> dict[str, object]:
     payload = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
     if not isinstance(payload, dict):
@@ -3690,7 +3728,10 @@ def api_delete_subtitle_job(job_id: str) -> dict[str, object]:
     return {"status": "ok", "deleted": job_payload(job)}
 
 
-@app.post("/api/subtitle/upload", dependencies=[Depends(require_subtitle_token)])
+@app.post(
+    "/api/subtitle/upload",
+    dependencies=[Depends(require_subtitle_token), Depends(require_worker_compute_enabled)],
+)
 async def api_upload_subtitle_job(
     file: UploadFile = File(...),
     source_language: str | None = Form(default=None),

@@ -49,6 +49,8 @@ http://127.0.0.1:18181/worker
 
 The Worker UI shows local hardware, task activity, and Whisper model files. Compute settings are read-only here and remain controlled by MovieMuse.
 
+The top-bar compute switch starts enabled on every Worker launch. Turning it off keeps the management UI and model maintenance available, lets current jobs finish, and rejects new Whisper, translation, and transcode jobs until it is turned on again.
+
 Model actions in the Worker UI are real local operations:
 
 - Download and repair write into a temporary directory first, verify the required faster-whisper files, and only then install the model.

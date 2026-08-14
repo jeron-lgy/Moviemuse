@@ -2,6 +2,8 @@ const now = Date.now() / 1000
 
 export const demoStatus = {
   online: true,
+  compute_enabled: true,
+  runtime_changed_at: now,
   hostname: 'WIN-9C7F2K3QH7R',
   updated_at: now,
   controller_synced_at: now - 20,

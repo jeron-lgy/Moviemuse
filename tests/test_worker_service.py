@@ -8,10 +8,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.worker_service import DownloadControl, WorkerModelService
+from app.worker_service import DownloadControl, WorkerModelService, WorkerRuntimeControl
 
 
 class WorkerModelServiceTests(unittest.TestCase):
+    def test_worker_runtime_starts_enabled_and_can_toggle(self) -> None:
+        runtime = WorkerRuntimeControl()
+
+        self.assertTrue(runtime.snapshot()["compute_enabled"])
+        runtime.set_enabled(False)
+        self.assertFalse(runtime.snapshot()["compute_enabled"])
+        with self.assertRaisesRegex(RuntimeError, "已关闭"):
+            runtime.require_enabled()
+        runtime.set_enabled(True)
+        runtime.require_enabled()
+
     def create_model(self, root: Path, model_id: str) -> Path:
         model_dir = root / model_id
         model_dir.mkdir(parents=True)

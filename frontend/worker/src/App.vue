@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Activity, AlertCircle, Box, CheckCircle2, CircleMinus, Copy, Download, ExternalLink,
   FileText, FolderOpen, HardDrive, Home, Info, LockKeyhole,
-  Pause, Play, RefreshCw, Trash2, Video, X
+  Pause, Play, Power, PowerOff, RefreshCw, Trash2, Video, X
 } from '@lucide/vue'
 import { demoModels, demoStatus } from './demo'
 import logoUrl from './assets/moviemuse-worker-logo.png'
@@ -16,6 +16,7 @@ const loading = ref(!demo)
 const connected = ref(demo)
 const notice = ref('')
 const actionKey = ref('')
+const runtimeBusy = ref(false)
 const filter = ref('all')
 const expanded = ref(demo ? 'a6' : '')
 let timer
@@ -114,6 +115,7 @@ async function copyDiagnostics() {
 }
 
 const activities = computed(() => status.value?.activities || [])
+const computeEnabled = computed(() => status.value?.compute_enabled !== false)
 const currentJobs = computed(() => activities.value.filter(item => running.has(item.status) || waiting.has(item.status)).slice(0, 3))
 const activeDownload = computed(() => (modelData.value?.downloads || []).find(item => !['completed', 'failed', 'cancelled'].includes(item.state)))
 const visibleDownload = computed(() => {
@@ -121,6 +123,29 @@ const visibleDownload = computed(() => {
   const latest = modelData.value?.downloads?.[0]
   return latest?.state === 'failed' ? latest : null
 })
+
+async function toggleRuntime() {
+  const enable = !computeEnabled.value
+  if (demo) {
+    status.value = { ...status.value, compute_enabled: enable, runtime_changed_at: Date.now() / 1000 }
+    notice.value = enable ? '算力已启动，可以接收新任务' : '算力已关闭，不再接收新任务'
+    return
+  }
+  if (runtimeBusy.value || !connected.value) return
+  runtimeBusy.value = true
+  try {
+    const result = await request(`/api/worker/runtime/${enable ? 'start' : 'stop'}`, { method: 'POST' })
+    status.value = { ...status.value, ...result }
+    notice.value = enable
+      ? '算力已启动，可以接收新任务'
+      : '算力已关闭；当前任务继续完成，新任务将被拒绝'
+    await refresh()
+  } catch (error) {
+    notice.value = error.message
+  } finally {
+    runtimeBusy.value = false
+  }
+}
 const filteredActivities = computed(() => activities.value.filter(item => {
   if (filter.value === 'all') return true
   if (filter.value === 'running') return running.has(item.status)
@@ -211,6 +236,10 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <div class="online" :class="{ offline: !connected }"><i /> {{ connected ? '在线' : '连接异常' }}</div>
       <div class="top-divider" />
       <div class="hostname">主机名： {{ status?.hostname || '正在连接...' }}</div>
+      <button class="runtime-toggle" :class="{ stopped: !computeEnabled }" :disabled="runtimeBusy || !connected" :title="computeEnabled ? '关闭后不再接收新任务，当前任务会继续完成' : '启动后恢复接收新任务'" @click="toggleRuntime">
+        <component :is="computeEnabled ? PowerOff : Power" :size="16" />
+        {{ runtimeBusy ? '处理中' : computeEnabled ? '关闭算力' : '启动算力' }}
+      </button>
       <div class="managed"><LockKeyhole :size="17" /> 配置由 MovieMuse 控制端管理（只读）</div>
     </header>
 
@@ -225,6 +254,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
 
       <section v-if="page === 'overview'" class="page overview-page">
         <div class="page-title"><h1>算力端概览</h1><p>Windows GPU 计算节点的实时状态</p></div>
+        <div v-if="!computeEnabled" class="info-strip runtime-stopped"><span><PowerOff :size="18" />算力执行已关闭：管理页面和模型维护仍可使用，新任务会被拒绝</span><button @click="toggleRuntime"><Power :size="16" />立即启动</button></div>
         <div class="info-strip"><span><Info :size="19" />所有计算策略由 MovieMuse 控制端管理</span><span>最新同步：{{ dateTime(status?.controller_synced_at || status?.updated_at) }}</span></div>
 
         <div class="grid-two top-cards">
