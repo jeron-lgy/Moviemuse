@@ -49,6 +49,19 @@ http://127.0.0.1:18181/worker
 
 The Worker UI shows local hardware, task activity, and Whisper model files. Compute settings are read-only here and remain controlled by MovieMuse.
 
+Model actions in the Worker UI are real local operations:
+
+- Download and repair write into a temporary directory first, verify the required faster-whisper files, and only then install the model.
+- Pause, resume, and cancel operate on the current network stream. Partial files are retained for resume and unfinished jobs return as paused after a Worker restart.
+- Update is available only for inactive models. The model selected by MovieMuse must be switched in the controller before it can be replaced or removed.
+- Download speed, remaining time, current file, failures, retry, verification, local folder opening, and diagnostics are reported by the Worker API.
+
+The downloader honors the standard Hugging Face environment variables `HF_ENDPOINT` and `HF_TOKEN`. For example, a trusted mirror can be configured before startup with:
+
+```powershell
+$env:HF_ENDPOINT='https://your-huggingface-mirror.example'
+```
+
 Whisper models are kept in a dedicated folder so they can be downloaded or replaced without touching app files:
 
 ```text

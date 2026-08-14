@@ -12,6 +12,7 @@ from app.subtitle_service import (
     SubtitleSegment,
     SubtitleService,
     SubtitleSettings,
+    managed_whisper_model_source,
     normalize_subtitle_timing,
     read_srt,
     subtitle_output_paths,
@@ -46,6 +47,16 @@ class SubtitleServiceTest(unittest.TestCase):
             self.service.jobs[job.id] = job
             self.service._save_jobs_locked()
         return job
+
+    def test_complete_worker_managed_model_directory_is_preferred(self) -> None:
+        model_root = self.root / "whisper-models"
+        managed = model_root / "large-v3"
+        managed.mkdir(parents=True)
+        for name in ("config.json", "model.bin", "tokenizer.json"):
+            (managed / name).write_bytes(b"model")
+
+        self.assertEqual(managed_whisper_model_source("large-v3", model_root), str(managed))
+        self.assertEqual(managed_whisper_model_source("medium", model_root), "medium")
 
     def test_delete_running_job_prevents_late_worker_update(self) -> None:
         self.add_job("running-job", "running")

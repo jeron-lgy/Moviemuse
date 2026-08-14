@@ -22,6 +22,17 @@ SUBTITLE_END_PADDING_SECONDS = 0.2
 SUBTITLE_MIN_DURATION_SECONDS = 0.6
 SUBTITLE_MAX_DURATION_SECONDS = 12.0
 SUBTITLE_INTER_CUE_GAP_SECONDS = 0.08
+MANAGED_WHISPER_MODEL_FILES = ("config.json", "model.bin", "tokenizer.json")
+
+
+def managed_whisper_model_source(model_name: str, model_dir: Path | None) -> str:
+    """Prefer a Worker-managed flat model directory when it is complete."""
+    if not model_dir:
+        return model_name
+    candidate = model_dir / Path(str(model_name)).name
+    if candidate.is_dir() and all((candidate / name).is_file() for name in MANAGED_WHISPER_MODEL_FILES):
+        return str(candidate)
+    return model_name
 
 
 @dataclass
@@ -1006,7 +1017,8 @@ class SubtitleService:
 
     def _get_model(self, model_name: str) -> Any:
         model_dir = self.settings.model_dir
-        cache_key = (model_name, self.settings.device, self.settings.compute_type, str(model_dir or ""))
+        model_source = managed_whisper_model_source(model_name, model_dir)
+        cache_key = (model_source, self.settings.device, self.settings.compute_type, str(model_dir or ""))
         with self._model_lock:
             cached = self._model_cache.get(cache_key)
             if cached is not None:
@@ -1020,7 +1032,7 @@ class SubtitleService:
             if model_dir:
                 model_dir.mkdir(parents=True, exist_ok=True)
             loaded = WhisperModel(
-                model_name,
+                model_source,
                 device=self.settings.device,
                 compute_type=self.settings.compute_type,
                 download_root=str(model_dir) if model_dir else None,

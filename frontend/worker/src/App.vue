@@ -1,9 +1,9 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
-  Activity, Box, CheckCircle2, CircleMinus, Clock3, Copy, Download, ExternalLink,
-  FileText, FolderOpen, HardDrive, Home, Info, LockKeyhole, MoreHorizontal,
-  Pause, Play, Server, ShieldCheck, TriangleAlert, Video, X, XCircle
+  Activity, AlertCircle, Box, CheckCircle2, CircleMinus, Copy, Download, ExternalLink,
+  FileText, FolderOpen, HardDrive, Home, Info, LockKeyhole,
+  Pause, Play, RefreshCw, Trash2, Video, X
 } from '@lucide/vue'
 import { demoModels, demoStatus } from './demo'
 import logoUrl from './assets/moviemuse-worker-logo.png'
@@ -13,7 +13,9 @@ const page = ref(location.hash.replace('#/', '') || 'overview')
 const status = ref(demo ? demoStatus : null)
 const modelData = ref(demo ? demoModels : null)
 const loading = ref(!demo)
+const connected = ref(demo)
 const notice = ref('')
+const actionKey = ref('')
 const filter = ref('all')
 const expanded = ref(demo ? 'a6' : '')
 let timer
@@ -51,7 +53,9 @@ async function refresh() {
     ])
     status.value = nextStatus
     modelData.value = nextModels
+    connected.value = true
   } catch (error) {
+    connected.value = false
     notice.value = error.message
   } finally {
     loading.value = false
@@ -63,39 +67,60 @@ async function modelAction(model, action) {
     notice.value = '演示模式：操作不会修改本机文件'
     return
   }
+  const key = `${model.id}:${action}`
+  if (actionKey.value) return
   try {
+    if (action === 'update' && !confirm(`确定重新下载并更新 ${model.label} 吗？更新完成前不会替换现有模型。`)) return
+    if (action === 'remove' && !confirm(`确定删除未启用模型 ${model.label} 的本机文件吗？`)) return
+    actionKey.value = key
     if (action === 'download') await request(`/api/worker/models/${model.id}/download`, { method: 'POST' })
+    if (action === 'update') await request(`/api/worker/models/${model.id}/update`, { method: 'POST' })
     if (action === 'verify') await request(`/api/worker/models/${model.id}/verify`, { method: 'POST' })
     if (action === 'open') await request(`/api/worker/models/${model.id}/open-folder`, { method: 'POST' })
-    if (action === 'remove' && confirm(`确定删除未启用模型 ${model.label} 的本机文件吗？`)) {
-      await request(`/api/worker/models/${model.id}`, { method: 'DELETE' })
-    }
-    notice.value = action === 'download' ? '模型下载已开始' : '操作完成'
+    if (action === 'remove') await request(`/api/worker/models/${model.id}`, { method: 'DELETE' })
+    notice.value = action === 'download' ? '模型下载或修复已开始' : action === 'update' ? '模型更新已开始' : '操作完成'
     await refresh()
   } catch (error) { notice.value = error.message }
+  finally { actionKey.value = '' }
 }
 
 async function downloadAction(action) {
   const job = activeDownload.value
-  if (!job) return
+  const target = job || visibleDownload.value
+  if (!target) return
   if (demo) { notice.value = '演示模式：下载控制未实际执行'; return }
+  if (action === 'cancel' && !confirm('确定取消下载并清理尚未完成的临时文件吗？')) return
   try {
-    await request(`/api/worker/model-downloads/${job.id}/${action}`, { method: 'POST' })
+    await request(`/api/worker/model-downloads/${target.id}/${action}`, { method: 'POST' })
+    notice.value = action === 'pause' ? '正在暂停下载' : action === 'resume' ? '下载已继续' : '正在取消下载'
     await refresh()
   } catch (error) { notice.value = error.message }
+}
+
+async function copyText(value, success = '已复制') {
+  try {
+    await navigator.clipboard.writeText(String(value || ''))
+    notice.value = success
+  } catch (error) {
+    notice.value = `复制失败：${error.message}`
+  }
 }
 
 async function copyDiagnostics() {
   try {
     const data = demo ? status.value : await request('/api/worker/diagnostics')
-    await navigator.clipboard.writeText(JSON.stringify(data, null, 2))
-    notice.value = '诊断信息已复制'
+    await copyText(JSON.stringify(data, null, 2), '诊断信息已复制')
   } catch (error) { notice.value = `复制失败：${error.message}` }
 }
 
 const activities = computed(() => status.value?.activities || [])
 const currentJobs = computed(() => activities.value.filter(item => running.has(item.status) || waiting.has(item.status)).slice(0, 3))
 const activeDownload = computed(() => (modelData.value?.downloads || []).find(item => !['completed', 'failed', 'cancelled'].includes(item.state)))
+const visibleDownload = computed(() => {
+  if (activeDownload.value) return activeDownload.value
+  const latest = modelData.value?.downloads?.[0]
+  return latest?.state === 'failed' ? latest : null
+})
 const filteredActivities = computed(() => activities.value.filter(item => {
   if (filter.value === 'all') return true
   if (filter.value === 'running') return running.has(item.status)
@@ -129,6 +154,28 @@ function uptime(value) {
   const hours = Math.floor(Number(value || 0) / 3600)
   return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`
 }
+function duration(value) {
+  const seconds = Math.max(0, Math.round(Number(value || 0)))
+  if (!seconds) return '计算中...'
+  if (seconds < 60) return `约 ${seconds} 秒`
+  if (seconds < 3600) return `约 ${Math.ceil(seconds / 60)} 分钟`
+  return `约 ${Math.floor(seconds / 3600)} 小时 ${Math.ceil(seconds % 3600 / 60)} 分钟`
+}
+function modelJob(modelId) { return (modelData.value?.downloads || []).find(item => item.model_id === modelId && !['completed', 'cancelled'].includes(item.state)) }
+function modelStateText(model) {
+  const state = modelJob(model.id)?.state
+  if (state === 'queued') return '等待下载'
+  if (state === 'downloading') return '下载中'
+  if (state === 'pausing') return '正在暂停'
+  if (state === 'paused') return '已暂停'
+  if (state === 'cancelling') return '正在取消'
+  if (state === 'failed') return '下载失败'
+  if (model.installed && !model.verified) return '需要修复'
+  return model.installed ? '已安装' : '可下载'
+}
+function downloadStateText(state) {
+  return ({ queued: '等待下载', downloading: '正在下载', pausing: '正在暂停', paused: '已暂停', cancelling: '正在取消', failed: '下载失败' })[state] || state
+}
 function statusText(value) {
   if (running.has(value)) return '运行中'
   if (waiting.has(value)) return '等待中'
@@ -161,7 +208,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <strong>MovieMuse</strong><span>Worker</span>
       </div>
       <div class="top-divider" />
-      <div class="online"><i /> 在线</div>
+      <div class="online" :class="{ offline: !connected }"><i /> {{ connected ? '在线' : '连接异常' }}</div>
       <div class="top-divider" />
       <div class="hostname">主机名： {{ status?.hostname || '正在连接...' }}</div>
       <div class="managed"><LockKeyhole :size="17" /> 配置由 MovieMuse 控制端管理（只读）</div>
@@ -243,26 +290,34 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <div class="model-head"><span>模型名称</span><span>状态</span><span>大小</span><span>验证状态</span><span>操作</span></div>
           <div v-for="model in modelData?.models || []" :key="model.id" class="model-row">
             <div class="model-name"><strong>{{ model.label }}</strong><em v-if="model.active">当前使用</em><small v-if="model.active">由控制端选择</small></div>
-            <span class="status"><i :class="model.installed ? 'green' : model.available ? 'blue' : 'muted'" />{{ model.installed ? '已安装' : model.available ? '可用' : '未下载' }}</span>
+            <span class="status"><i :class="modelJob(model.id)?.state === 'failed' ? 'red' : modelJob(model.id) ? 'blue' : model.installed && model.verified ? 'green' : model.available ? 'blue' : 'muted'" />{{ modelStateText(model) }}</span>
             <span>{{ modelSize(model.actual_size_bytes || model.size_bytes) }}</span>
             <span class="verify"><CheckCircle2 v-if="model.verified" class="verified-icon" :size="19" /><CircleMinus v-else :size="19" />{{ model.verified ? '已验证' : '未验证' }}<small v-if="model.modified_at">{{ dateTime(model.modified_at) }}</small></span>
             <div class="model-actions">
-              <button v-if="!model.installed" class="primary compact" @click="modelAction(model, 'download')"><Download :size="17" />下载模型</button>
-              <button v-if="model.installed && !model.verified" class="mini" @click="modelAction(model, 'verify')">验证</button>
-              <button class="mini" @click="modelAction(model, 'open')"><FolderOpen :size="17" />打开文件夹</button>
-              <button v-if="!model.active && !model.verified" class="icon-button" title="更多模型操作" @click="model.installed ? modelAction(model, 'remove') : notice = '模型下载完成后可执行更多文件操作'"><MoreHorizontal :size="19" /></button>
+              <button v-if="!model.installed && !modelJob(model.id)" class="primary compact" :disabled="!!actionKey" @click="modelAction(model, 'download')"><Download :size="17" />下载模型</button>
+              <button v-if="model.installed && !model.verified && !modelJob(model.id)" class="primary compact" :disabled="!!actionKey" @click="modelAction(model, 'download')"><RefreshCw :size="16" />修复模型</button>
+              <button v-if="model.installed && model.verified && !model.active && !modelJob(model.id)" class="mini" :disabled="!!actionKey" @click="modelAction(model, 'update')"><RefreshCw :size="16" />更新</button>
+              <button v-if="model.installed && !model.verified" class="mini" :disabled="!!actionKey" @click="modelAction(model, 'verify')">验证</button>
+              <button class="mini" :disabled="!!actionKey" @click="modelAction(model, 'open')"><FolderOpen :size="17" />打开文件夹</button>
+              <button v-if="model.installed && !model.active && !modelJob(model.id)" class="icon-button" title="删除本机模型" :disabled="!!actionKey" @click="modelAction(model, 'remove')"><Trash2 :size="18" /></button>
             </div>
           </div>
         </article>
 
-        <article v-if="activeDownload" class="card download-card">
-          <div class="download-title"><h2>正在下载：{{ activeDownload.model_id }}</h2><a href="https://huggingface.co/docs/huggingface_hub/guides/download" target="_blank"> <ExternalLink :size="16" />手动安装指引</a></div>
+        <article v-if="visibleDownload" class="card download-card" :class="{ 'download-failed': visibleDownload.state === 'failed' }">
+          <div class="download-title"><h2>{{ downloadStateText(visibleDownload.state) }}：{{ visibleDownload.model_id }}</h2><a href="https://huggingface.co/docs/huggingface_hub/guides/download" target="_blank" rel="noreferrer"> <ExternalLink :size="16" />手动安装指引</a></div>
           <div class="download-body">
-            <label>下载进度</label>
-            <div class="download-progress"><div class="progress"><i :style="{ width: percent(activeDownload.progress) }" /></div><strong>{{ percent(activeDownload.progress) }}</strong></div>
-            <span>{{ bytes(activeDownload.downloaded_bytes) }} / {{ bytes(activeDownload.total_bytes) }}</span>
-            <div class="download-meta"><div><label>下载速度</label><strong>{{ demo ? '28.6 MB/s' : '下载中' }}</strong></div><div><label>剩余时间</label><strong>{{ demo ? '约 40 秒' : '计算中...' }}</strong></div><div><label>文件完整性</label><strong>校验中...</strong></div></div>
-            <div class="download-actions"><button class="secondary" @click="downloadAction(activeDownload.state === 'paused' ? 'resume' : 'pause')"><component :is="activeDownload.state === 'paused' ? Play : Pause" :size="20" />{{ activeDownload.state === 'paused' ? '继续' : '暂停' }}</button><button class="primary" @click="downloadAction('cancel')"><X :size="21" />取消</button></div>
+            <template v-if="visibleDownload.state !== 'failed'">
+              <label>下载进度</label>
+              <div class="download-progress"><div class="progress"><i :style="{ width: percent(visibleDownload.progress) }" /></div><strong>{{ percent(visibleDownload.progress) }}</strong></div>
+              <span>{{ bytes(visibleDownload.downloaded_bytes) }} / {{ bytes(visibleDownload.total_bytes) }}</span>
+              <div class="download-meta"><div><label>下载速度</label><strong>{{ visibleDownload.speed_bytes_per_second ? `${bytes(visibleDownload.speed_bytes_per_second)}/s` : visibleDownload.state === 'paused' ? '已暂停' : '准备中...' }}</strong></div><div><label>剩余时间</label><strong>{{ duration(visibleDownload.eta_seconds) }}</strong></div><div><label>当前文件</label><strong :title="visibleDownload.current_file">{{ visibleDownload.current_file || `${visibleDownload.files_completed || 0} / ${visibleDownload.files_total || 0} 个文件` }}</strong></div></div>
+              <div class="download-actions"><button class="secondary" :disabled="['pausing','cancelling','queued'].includes(visibleDownload.state)" @click="downloadAction(visibleDownload.state === 'paused' ? 'resume' : 'pause')"><component :is="visibleDownload.state === 'paused' ? Play : Pause" :size="20" />{{ visibleDownload.state === 'paused' ? '继续' : visibleDownload.state === 'pausing' ? '暂停中' : '暂停' }}</button><button class="primary" :disabled="visibleDownload.state === 'cancelling'" @click="downloadAction('cancel')"><X :size="21" />{{ visibleDownload.state === 'cancelling' ? '取消中' : '取消' }}</button></div>
+            </template>
+            <template v-else>
+              <div class="download-error"><AlertCircle :size="22" /><div><strong>模型下载没有完成</strong><p>{{ visibleDownload.error || '未知下载错误' }}</p></div></div>
+              <div class="download-actions"><button class="secondary" @click="downloadAction('resume')"><RefreshCw :size="18" />重新尝试</button><button class="danger-outline" @click="downloadAction('cancel')"><Trash2 :size="18" />清理临时文件</button></div>
+            </template>
           </div>
         </article>
         <div class="info-strip bottom"><span><Info :size="19" />下载完成后，请在 MovieMuse 控制端启用模型。</span></div>
@@ -284,7 +339,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
             </button>
             <div v-if="expanded === item.id" class="activity-detail">
               <dl><dt>任务 ID</dt><dd>{{ item.id }}</dd><dt>输入路径</dt><dd>{{ item.path || '—' }}</dd><dt>当前阶段</dt><dd>{{ item.stage || item.message || '—' }}</dd><dt>错误摘要</dt><dd :class="{ error: item.error }">{{ item.error || '无' }}</dd><dt>开始时间</dt><dd>{{ dateTime(item.started_at) }}</dd><dt>结束时间</dt><dd>{{ dateTime(item.finished_at) }}</dd></dl>
-              <div class="detail-actions"><button class="secondary" @click.stop="navigator.clipboard.writeText(item.error || item.message || '')"><Copy :size="17" />复制错误信息</button><button class="danger-outline" @click.stop="copyDiagnostics"><ExternalLink :size="17" />查看诊断</button></div>
+              <div class="detail-actions"><button class="secondary" @click.stop="copyText(item.error || item.message || '', '错误信息已复制')"><Copy :size="17" />复制错误信息</button><button class="danger-outline" @click.stop="copyDiagnostics"><Copy :size="17" />复制诊断</button></div>
             </div>
           </template>
           <div v-if="!filteredActivities.length" class="empty">暂无符合条件的任务</div>

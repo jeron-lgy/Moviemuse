@@ -3396,11 +3396,32 @@ def api_worker_models() -> dict[str, Any]:
 @app.post("/api/worker/models/{model_id}/download", dependencies=[Depends(require_worker_model_access)])
 def api_worker_download_model(model_id: str) -> dict[str, Any]:
     try:
-        return {"status": "accepted", "download": get_worker_model_service().start_download(model_id)}
+        service = get_subtitle_service()
+        manager = get_worker_model_service()
+        target = manager.model_dir / model_id
+        if target.exists() and Path(str(service.settings.default_model or "")).name == model_id:
+            raise PermissionError("当前生效模型由 MovieMuse 控制端管理，请先在控制端切换模型再修复")
+        return {"status": "accepted", "download": manager.start_download(model_id)}
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/worker/models/{model_id}/update", dependencies=[Depends(require_worker_model_access)])
+def api_worker_update_model(model_id: str) -> dict[str, Any]:
+    service = get_subtitle_service()
+    if Path(str(service.settings.default_model or "")).name == model_id:
+        raise HTTPException(status_code=409, detail="当前生效模型由 MovieMuse 控制端管理，请先在控制端切换模型再更新")
+    try:
+        return {
+            "status": "accepted",
+            "download": get_worker_model_service().start_download(model_id, replace=True),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/worker/model-downloads/{job_id}/{action}", dependencies=[Depends(require_worker_model_access)])
@@ -3417,6 +3438,8 @@ def api_worker_download_action(job_id: str, action: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="不支持的下载操作")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="下载任务不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"status": "ok", "download": job}
 
 
@@ -3442,9 +3465,14 @@ def api_worker_remove_model(model_id: str) -> dict[str, str]:
 
 @app.post("/api/worker/models/{model_id}/open-folder", dependencies=[Depends(require_worker_model_access)])
 def api_worker_open_model_folder(model_id: str) -> dict[str, str]:
-    path = get_worker_model_service().model_dir / model_id
+    manager = get_worker_model_service()
+    try:
+        manager.validate(model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    path = manager.model_dir / model_id
     if not path.exists():
-        path = get_worker_model_service().model_dir
+        path = manager.model_dir
     if os.name != "nt":
         raise HTTPException(status_code=501, detail="仅 Windows 算力端支持打开文件夹")
     os.startfile(str(path))  # type: ignore[attr-defined]

@@ -29,7 +29,7 @@ export const demoStatus = {
 export const demoModels = {
   active_model: 'large-v3-turbo',
   storage: demoStatus.storage,
-  downloads: [{ id: 'download1', model_id: 'large-v3', state: 'downloading', progress: 63, downloaded_bytes: 1.9 * 1024 ** 3, total_bytes: 3 * 1024 ** 3 }],
+  downloads: [{ id: 'download1', model_id: 'large-v3', state: 'downloading', progress: 63, downloaded_bytes: 1.9 * 1024 ** 3, total_bytes: 3 * 1024 ** 3, speed_bytes_per_second: 28.6 * 1024 ** 2, eta_seconds: 40, current_file: 'model.bin', files_completed: 4, files_total: 9 }],
   models: [
     { id: 'large-v3-turbo', label: 'large-v3-turbo', installed: true, verified: true, active: true, actual_size_bytes: 2.44 * 1024 ** 3, status: 'installed', modified_at: now - 1200 },
     { id: 'large-v3', label: 'large-v3', installed: true, verified: true, active: false, actual_size_bytes: 3 * 1024 ** 3, status: 'installed', modified_at: now - 56000 },
