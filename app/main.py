@@ -52,7 +52,8 @@ from .subtitle_service import (
     save_compute_config,
     translation_source_text,
 )
-from .worker_service import WorkerModelService, WorkerRuntimeControl
+from .worker_service import WorkerModelService, WorkerRuntimeControl, whisper_model_recommendation
+from .worker_update_service import WorkerSoftwareUpdateService
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -897,6 +898,7 @@ def run_move_job(job_id: str, paths: list[str]) -> None:
 subtitle_service: SubtitleService | None = None
 worker_model_service: WorkerModelService | None = None
 worker_runtime_control = WorkerRuntimeControl()
+worker_software_update_service: WorkerSoftwareUpdateService | None = None
 
 
 class SubtitleJobCreate(BaseModel):
@@ -932,6 +934,20 @@ def get_worker_model_service() -> WorkerModelService:
     if worker_model_service is None or worker_model_service.model_dir.resolve() != model_dir.resolve():
         worker_model_service = WorkerModelService(model_dir)
     return worker_model_service
+
+
+def get_worker_software_update_service() -> WorkerSoftwareUpdateService:
+    global worker_software_update_service
+    _, _, data_dir = settings()
+    current_version = worker_build_version()
+    cache_path = data_dir / "worker-software-update.json"
+    if (
+        worker_software_update_service is None
+        or worker_software_update_service.current_version != current_version
+        or worker_software_update_service.cache_path.resolve() != cache_path.resolve()
+    ):
+        worker_software_update_service = WorkerSoftwareUpdateService(current_version, cache_path)
+    return worker_software_update_service
 
 
 def reset_subtitle_service_if_idle() -> bool:
@@ -2096,6 +2112,7 @@ def local_node_status() -> dict[str, object]:
     all_transcode_items = transcode_jobs_payload()
     transcode_items = all_transcode_items[:10]
     active_transcode = [job for job in all_transcode_items if job.get("status") in {"queued", "running"}]
+    gpus = gpu_summary()
     return {
         "status": "ok",
         "online": True,
@@ -2116,9 +2133,11 @@ def local_node_status() -> dict[str, object]:
             "cpu": platform.processor() or platform.machine() or "未知 CPU",
             "cpu_count": os.cpu_count(),
             "memory": memory_summary(),
-            "gpus": gpu_summary(),
+            "gpus": gpus,
             "platform": platform.platform(),
         },
+        "model_recommendation": whisper_model_recommendation(gpus),
+        "software_update": get_worker_software_update_service().status(),
         "jobs": {
             "total": len(jobs),
             "active": len(active_jobs),
@@ -2245,6 +2264,7 @@ def worker_console_payload() -> dict[str, Any]:
     _, _, data_dir = settings()
     config = load_compute_config(data_dir)
     memory = memory_summary()
+    gpus = gpu_summary()
     activities = worker_activity_items()
     now = time.time()
     active_states = {"queued", "running", "translating"}
@@ -2264,8 +2284,10 @@ def worker_console_payload() -> dict[str, Any]:
             "cpu_count": os.cpu_count() or 0,
             "cpu_usage_percent": cpu_usage_percent(),
             "memory": memory,
-            "gpus": gpu_summary(),
+            "gpus": gpus,
         },
+        "model_recommendation": whisper_model_recommendation(gpus),
+        "software_update": get_worker_software_update_service().status(),
         "storage": model_service.storage(),
         "effective_config": {
             "model": service.settings.default_model,
@@ -3405,13 +3427,33 @@ def api_worker_runtime_action(action: str) -> dict[str, Any]:
 def api_worker_models() -> dict[str, Any]:
     service = get_subtitle_service()
     manager = get_worker_model_service()
+    gpus = gpu_summary()
     return {
         "models": manager.models(service.settings.default_model),
         "storage": manager.storage(),
         "downloads": manager.downloads(),
         "active_model": service.settings.default_model,
         "managed_by": "MovieMuse 控制端",
+        "recommendation": whisper_model_recommendation(gpus),
     }
+
+
+@app.post("/api/worker/models/check-updates", dependencies=[Depends(require_worker_model_access)])
+def api_worker_check_model_updates(force: bool = False) -> dict[str, Any]:
+    service = get_subtitle_service()
+    manager = get_worker_model_service()
+    result = manager.check_updates(force=force)
+    return {"status": "ok", **result, "models": manager.models(service.settings.default_model)}
+
+
+@app.get("/api/worker/software-update")
+def api_worker_software_update() -> dict[str, Any]:
+    return get_worker_software_update_service().status()
+
+
+@app.post("/api/worker/software-update/check", dependencies=[Depends(require_worker_model_access)])
+def api_worker_check_software_update(force: bool = False) -> dict[str, Any]:
+    return get_worker_software_update_service().check(force=force)
 
 
 @app.post("/api/worker/models/{model_id}/download", dependencies=[Depends(require_worker_model_access)])
@@ -3509,6 +3551,8 @@ def api_worker_diagnostics() -> dict[str, Any]:
         "compute_enabled": payload["compute_enabled"],
         "runtime_changed_at": payload["runtime_changed_at"],
         "build_version": payload["build_version"],
+        "software_update": payload["software_update"],
+        "model_recommendation": payload["model_recommendation"],
         "uptime_seconds": payload["uptime_seconds"],
         "hardware": payload["hardware"],
         "effective_config": payload["effective_config"],

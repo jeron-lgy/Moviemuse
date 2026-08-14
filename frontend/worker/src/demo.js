@@ -9,12 +9,14 @@ export const demoStatus = {
   controller_synced_at: now - 20,
   uptime_seconds: 223200,
   build_version: 'v2.1.0',
+  software_update: { current_version: 'v2.1.0', latest_version: 'v2.2.0', version_status: 'update_available', update_available: true, release_url: 'https://github.com/jeron-lgy/Moviemuse/releases', checked_at: now },
   hardware: {
     cpu_usage_percent: 18,
     memory: { total_bytes: 68719476736, available_bytes: 46600395162, used_percent: 32 },
     gpus: [{ name: 'NVIDIA GeForce RTX 5090', memory_total_mb: 32768, memory_used_mb: 8601, utilization_percent: 72, temperature_c: 57, driver: '576.40' }]
   },
   storage: { total_bytes: 511852429312, used_bytes: 41553879040, free_bytes: 470298550272, model_bytes: 41553879040 },
+  model_recommendation: { gpu_detected: true, gpu_name: 'NVIDIA GeForce RTX 5090', memory_total_mb: 32768, recommended_model: 'large-v3-turbo', recommended_label: 'large-v3-turbo', reason: '显存充足，推荐使用 large-v3-turbo 兼顾识别质量与速度', tier: 'high' },
   effective_config: { model: 'large-v3-turbo', subtitle_workers: 1, translation_workers: 2, transcode_workers: 1, source: 'controller' },
   counts: { running: 2, waiting: 3, completed_today: 18, failed_today: 1, active: 5 },
   last_error: '',
@@ -31,12 +33,13 @@ export const demoStatus = {
 export const demoModels = {
   active_model: 'large-v3-turbo',
   storage: demoStatus.storage,
+  recommendation: demoStatus.model_recommendation,
   downloads: [{ id: 'download1', model_id: 'large-v3', state: 'downloading', progress: 63, downloaded_bytes: 1.9 * 1024 ** 3, total_bytes: 3 * 1024 ** 3, speed_bytes_per_second: 28.6 * 1024 ** 2, eta_seconds: 40, current_file: 'model.bin', files_completed: 4, files_total: 9 }],
   models: [
-    { id: 'large-v3-turbo', label: 'large-v3-turbo', installed: true, verified: true, active: true, actual_size_bytes: 2.44 * 1024 ** 3, status: 'installed', modified_at: now - 1200 },
-    { id: 'large-v3', label: 'large-v3', installed: true, verified: true, active: false, actual_size_bytes: 3 * 1024 ** 3, status: 'installed', modified_at: now - 56000 },
-    { id: 'medium', label: 'medium', installed: false, available: true, verified: false, active: false, actual_size_bytes: 0, size_bytes: 1.42 * 1024 ** 3, status: 'available' },
-    { id: 'small', label: 'small', installed: false, verified: false, active: false, actual_size_bytes: 0, size_bytes: 244 * 1024 ** 2, status: 'not_downloaded' },
-    { id: 'base', label: 'base', installed: false, verified: false, active: false, actual_size_bytes: 0, size_bytes: 142 * 1024 ** 2, status: 'not_downloaded' }
+    { id: 'large-v3-turbo', label: 'large-v3-turbo', installed: true, verified: true, active: true, actual_size_bytes: 2.44 * 1024 ** 3, status: 'installed', modified_at: now - 1200, local_revision: '8f3a2d1c90', latest_revision: '9b4c3e2a11', version_status: 'update_available', version_checked_at: now },
+    { id: 'large-v3', label: 'large-v3', installed: true, verified: true, active: false, actual_size_bytes: 3 * 1024 ** 3, status: 'installed', modified_at: now - 56000, local_revision: '4ac11b82ef', latest_revision: '4ac11b82ef', version_status: 'up_to_date', version_checked_at: now },
+    { id: 'medium', label: 'medium', installed: false, available: true, verified: false, active: false, actual_size_bytes: 0, size_bytes: 1.42 * 1024 ** 3, status: 'available', version_status: 'not_installed' },
+    { id: 'small', label: 'small', installed: false, verified: false, active: false, actual_size_bytes: 0, size_bytes: 244 * 1024 ** 2, status: 'not_downloaded', version_status: 'not_installed' },
+    { id: 'base', label: 'base', installed: false, verified: false, active: false, actual_size_bytes: 0, size_bytes: 142 * 1024 ** 2, status: 'not_downloaded', version_status: 'not_installed' }
   ]
 }

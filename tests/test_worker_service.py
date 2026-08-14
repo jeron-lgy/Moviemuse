@@ -8,10 +8,26 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.worker_service import DownloadControl, WorkerModelService, WorkerRuntimeControl
+from app.worker_service import (
+    DownloadControl,
+    WorkerModelService,
+    WorkerRuntimeControl,
+    whisper_model_recommendation,
+)
 
 
 class WorkerModelServiceTests(unittest.TestCase):
+    def test_gpu_memory_recommends_matching_whisper_model(self) -> None:
+        high = whisper_model_recommendation([{"name": "RTX 5090", "memory_total_mb": 32768}])
+        medium = whisper_model_recommendation([{"name": "RTX 2060", "memory_total_mb": 6144}])
+        entry = whisper_model_recommendation([{"name": "GTX 1650", "memory_total_mb": 4096}])
+        cpu = whisper_model_recommendation([])
+
+        self.assertEqual(high["recommended_model"], "large-v3-turbo")
+        self.assertEqual(medium["recommended_model"], "medium")
+        self.assertEqual(entry["recommended_model"], "small")
+        self.assertEqual(cpu["recommended_model"], "base")
+
     def test_worker_runtime_starts_enabled_and_can_toggle(self) -> None:
         runtime = WorkerRuntimeControl()
 
@@ -75,6 +91,39 @@ class WorkerModelServiceTests(unittest.TestCase):
             service.remove("small", "large-v3")
 
             self.assertFalse((root / "small").exists())
+
+    def test_model_version_check_detects_available_update_and_uses_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            model_dir = self.create_model(root, "medium")
+            (model_dir / ".moviemuse-model.json").write_text(
+                '{"model_id":"medium","repo_id":"Systran/faster-whisper-medium","revision":"old-revision"}',
+                encoding="utf-8",
+            )
+            service = WorkerModelService(root)
+
+            with patch.object(service, "_remote_revision", return_value="new-revision") as remote:
+                service.check_updates(force=True)
+                service.check_updates(force=False)
+
+            model = next(item for item in service.models() if item["id"] == "medium")
+            self.assertEqual(model["version_status"], "update_available")
+            self.assertEqual(model["local_revision"], "old-revision")
+            self.assertEqual(model["latest_revision"], "new-revision")
+            self.assertEqual(remote.call_count, 1)
+
+    def test_external_model_without_manifest_reports_unknown_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self.create_model(root, "small")
+            service = WorkerModelService(root)
+
+            with patch.object(service, "_remote_revision", return_value="remote-revision"):
+                service.check_updates(force=True)
+
+            model = next(item for item in service.models() if item["id"] == "small")
+            self.assertEqual(model["version_status"], "local_version_unknown")
+            self.assertEqual(model["latest_revision"], "remote-revision")
 
     def test_incomplete_model_download_is_prepared_as_atomic_repair(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

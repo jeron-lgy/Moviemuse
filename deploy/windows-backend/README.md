@@ -58,11 +58,15 @@ Model actions in the Worker UI are real local operations:
 - Update is available only for inactive models. The model selected by MovieMuse must be switched in the controller before it can be replaced or removed.
 - Download speed, remaining time, current file, failures, retry, verification, local folder opening, and diagnostics are reported by the Worker API.
 
+The model page also detects NVIDIA GPU memory and recommends a matching Whisper model without changing the controller-selected model. Installed models compare their local Hugging Face revision with the latest repository revision. The overview compares the packaged `BUILD-INFO.txt` version with the latest Worker release tag. Results are cached for six hours, and failed network checks never prevent local compute work.
+
 The downloader honors the standard Hugging Face environment variables `HF_ENDPOINT` and `HF_TOKEN`. For example, a trusted mirror can be configured before startup with:
 
 ```powershell
 $env:HF_ENDPOINT='https://your-huggingface-mirror.example'
 ```
+
+Software version checks use the MovieMuse GitHub tags API by default. A different JSON release manifest with `version` (or `latest_version`) and optional `release_url` can be configured with `MOVIEMUSE_WORKER_UPDATE_URL`; private GitHub repositories can use `MOVIEMUSE_WORKER_UPDATE_TOKEN` or `GITHUB_TOKEN`.
 
 Whisper models are kept in a dedicated folder so they can be downloaded or replaced without touching app files:
 

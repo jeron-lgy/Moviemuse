@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Activity, AlertCircle, Box, CheckCircle2, CircleMinus, Copy, Download, ExternalLink,
-  FileText, FolderOpen, HardDrive, Home, Info, LockKeyhole,
+  Cpu, FileText, FolderOpen, HardDrive, Home, Info, LockKeyhole,
   Pause, Play, Power, PowerOff, RefreshCw, Trash2, Video, X
 } from '@lucide/vue'
 import { demoModels, demoStatus } from './demo'
@@ -17,14 +17,15 @@ const connected = ref(demo)
 const notice = ref('')
 const actionKey = ref('')
 const runtimeBusy = ref(false)
+const versionBusy = ref(false)
 const filter = ref('all')
 const expanded = ref(demo ? 'a6' : '')
 let timer
 
 const nav = [
   { id: 'overview', label: '概览', icon: Home },
-  { id: 'models', label: '模型', icon: Box },
-  { id: 'activity', label: '活动', icon: Activity }
+  { id: 'activity', label: '活动', icon: Activity },
+  { id: 'models', label: '模型', icon: Box }
 ]
 
 const completed = new Set(['completed', 'done', 'success'])
@@ -35,6 +36,7 @@ const running = new Set(['running', 'translating'])
 function go(next) {
   page.value = next
   location.hash = `/${next}`
+  if (next === 'models') checkVersions(false, true)
 }
 
 async function request(url, options) {
@@ -114,8 +116,33 @@ async function copyDiagnostics() {
   } catch (error) { notice.value = `复制失败：${error.message}` }
 }
 
+async function checkVersions(force = true, silent = false) {
+  if (demo) {
+    if (!silent) notice.value = '演示模式：版本信息已刷新'
+    return
+  }
+  if (versionBusy.value) return
+  versionBusy.value = true
+  try {
+    const suffix = `?force=${force ? 'true' : 'false'}`
+    const [models, software] = await Promise.all([
+      request(`/api/worker/models/check-updates${suffix}`, { method: 'POST' }),
+      request(`/api/worker/software-update/check${suffix}`, { method: 'POST' })
+    ])
+    modelData.value = { ...modelData.value, models: models.models || modelData.value?.models || [] }
+    status.value = { ...status.value, software_update: software }
+    if (!silent) notice.value = '模型和 Worker 软件版本检查完成'
+  } catch (error) {
+    if (!silent) notice.value = error.message
+  } finally {
+    versionBusy.value = false
+  }
+}
+
 const activities = computed(() => status.value?.activities || [])
 const computeEnabled = computed(() => status.value?.compute_enabled !== false)
+const softwareUpdate = computed(() => status.value?.software_update || {})
+const modelRecommendation = computed(() => modelData.value?.recommendation || status.value?.model_recommendation || {})
 const currentJobs = computed(() => activities.value.filter(item => running.has(item.status) || waiting.has(item.status)).slice(0, 3))
 const activeDownload = computed(() => (modelData.value?.downloads || []).find(item => !['completed', 'failed', 'cancelled'].includes(item.state)))
 const visibleDownload = computed(() => {
@@ -198,6 +225,23 @@ function modelStateText(model) {
   if (model.installed && !model.verified) return '需要修复'
   return model.installed ? '已安装' : '可下载'
 }
+function shortRevision(value) { return value ? String(value).slice(0, 8) : '—' }
+function modelVersionText(model) {
+  const labels = {
+    not_installed: '—', not_checked: '未检查', local_version_unknown: '本地版本未知',
+    up_to_date: '已是最新', update_available: '有可用更新', check_failed: '检查失败'
+  }
+  return labels[model.version_status] || '未检查'
+}
+function modelVersionClass(model) {
+  if (model.version_status === 'update_available') return 'update'
+  if (model.version_status === 'up_to_date') return 'latest'
+  if (model.version_status === 'check_failed') return 'error'
+  return ''
+}
+function softwareVersionText(value) {
+  return ({ not_checked: '尚未检查', development: '开发版本', up_to_date: '已是最新版本', update_available: `发现 ${softwareUpdate.value.latest_version || '新版本'}`, check_failed: '检查失败' })[value] || '尚未检查'
+}
 function downloadStateText(state) {
   return ({ queued: '等待下载', downloading: '正在下载', pausing: '正在暂停', paused: '已暂停', cancelling: '正在取消', failed: '下载失败' })[state] || state
 }
@@ -218,7 +262,7 @@ function statusClass(value) {
 function typeIcon(type) { return type === 'transcode' ? Video : type === 'translation' ? Activity : FileText }
 
 onMounted(() => {
-  refresh()
+  refresh().then(() => checkVersions(false, true))
   timer = window.setInterval(refresh, 4000)
   window.addEventListener('hashchange', () => { page.value = location.hash.replace('#/', '') || 'overview' })
 })
@@ -306,27 +350,33 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <h2>诊断摘要</h2>
           <div><label>控制端连接</label><strong class="ok"><CheckCircle2 :size="18" />已连接</strong></div>
           <div><label>最后错误</label><strong><CircleMinus :size="18" />{{ status?.last_error ? '有异常' : '无异常' }}</strong></div>
-          <div><label>构建版本</label><strong>{{ status?.build_version || 'dev' }}</strong></div>
+          <div class="software-version"><label>Worker 版本</label><strong>{{ status?.build_version || 'dev' }}</strong><small :class="{ update: softwareUpdate.update_available, error: softwareUpdate.version_status === 'check_failed' }">{{ softwareVersionText(softwareUpdate.version_status) }}</small><a v-if="softwareUpdate.update_available && softwareUpdate.release_url" :href="softwareUpdate.release_url" target="_blank" rel="noreferrer">查看新版 <ExternalLink :size="12" /></a></div>
           <div><label>诊断信息</label><button class="mini" @click="copyDiagnostics"><Copy :size="16" />复制诊断信息</button></div>
           <div class="actions"><button class="secondary" @click="go('activity')"><Activity :size="19" />查看活动</button><button class="primary" @click="go('models')"><Box :size="19" />打开模型中心</button></div>
         </article>
       </section>
 
       <section v-else-if="page === 'models'" class="page models-page">
-        <div class="page-title"><h1>Whisper 模型</h1></div>
+        <div class="page-title page-title-actions"><h1>Whisper 模型</h1><button class="secondary compact" :disabled="versionBusy" @click="checkVersions(true)"><RefreshCw :size="16" :class="{ spinning: versionBusy }" />{{ versionBusy ? '检查中' : '检查模型与软件更新' }}</button></div>
         <div class="storage-line"><HardDrive :size="18" /><span>存储空间</span><b>总计 {{ bytes(modelData?.storage?.total_bytes) }}</b><i /><b>已用 {{ bytes(modelData?.storage?.used_bytes) }} ({{ percent((modelData?.storage?.used_bytes || 0) / (modelData?.storage?.total_bytes || 1) * 100) }})</b><i /><b>可用 {{ bytes(modelData?.storage?.free_bytes) }}</b></div>
+        <article class="card recommendation-card">
+          <span class="recommendation-icon"><Cpu :size="22" /></span>
+          <div><label>显卡推荐</label><strong>{{ modelRecommendation.gpu_name || '未检测到 NVIDIA GPU' }}<small v-if="modelRecommendation.memory_total_mb"> · {{ modelSize(modelRecommendation.memory_total_mb * 1048576) }} 显存</small></strong><p>{{ modelRecommendation.reason || '正在检测显卡和显存信息' }}</p></div>
+          <div class="recommendation-model"><label>推荐模型</label><strong>{{ modelRecommendation.recommended_label || '—' }}</strong><small>仅作建议，模型仍由控制端启用</small></div>
+        </article>
         <h2 class="section-title">已安装的模型</h2>
         <article class="card model-table">
-          <div class="model-head"><span>模型名称</span><span>状态</span><span>大小</span><span>验证状态</span><span>操作</span></div>
+          <div class="model-head"><span>模型名称</span><span>状态</span><span>大小</span><span>验证状态</span><span>版本状态</span><span>操作</span></div>
           <div v-for="model in modelData?.models || []" :key="model.id" class="model-row">
-            <div class="model-name"><strong>{{ model.label }}</strong><em v-if="model.active">当前使用</em><small v-if="model.active">由控制端选择</small></div>
+            <div class="model-name"><strong>{{ model.label }}</strong><em v-if="model.active">当前使用</em><em v-else-if="model.id === modelRecommendation.recommended_model" class="recommended">显卡推荐</em><small v-if="model.active">由控制端选择</small></div>
             <span class="status"><i :class="modelJob(model.id)?.state === 'failed' ? 'red' : modelJob(model.id) ? 'blue' : model.installed && model.verified ? 'green' : model.available ? 'blue' : 'muted'" />{{ modelStateText(model) }}</span>
             <span>{{ modelSize(model.actual_size_bytes || model.size_bytes) }}</span>
             <span class="verify"><CheckCircle2 v-if="model.verified" class="verified-icon" :size="19" /><CircleMinus v-else :size="19" />{{ model.verified ? '已验证' : '未验证' }}<small v-if="model.modified_at">{{ dateTime(model.modified_at) }}</small></span>
+            <span class="version-state" :class="modelVersionClass(model)" :title="model.version_error || ''"><strong>{{ modelVersionText(model) }}</strong><small v-if="model.installed">{{ shortRevision(model.local_revision) }}<template v-if="model.version_status === 'update_available'"> → {{ shortRevision(model.latest_revision) }}</template></small><small v-if="model.active && model.version_status === 'update_available'">需先在控制端切换</small></span>
             <div class="model-actions">
               <button v-if="!model.installed && !modelJob(model.id)" class="primary compact" :disabled="!!actionKey" @click="modelAction(model, 'download')"><Download :size="17" />下载模型</button>
               <button v-if="model.installed && !model.verified && !modelJob(model.id)" class="primary compact" :disabled="!!actionKey" @click="modelAction(model, 'download')"><RefreshCw :size="16" />修复模型</button>
-              <button v-if="model.installed && model.verified && !model.active && !modelJob(model.id)" class="mini" :disabled="!!actionKey" @click="modelAction(model, 'update')"><RefreshCw :size="16" />更新</button>
+              <button v-if="model.installed && model.verified && !model.active && !modelJob(model.id) && model.version_status === 'update_available'" class="primary compact" :disabled="!!actionKey" @click="modelAction(model, 'update')"><RefreshCw :size="16" />更新</button>
               <button v-if="model.installed && !model.verified" class="mini" :disabled="!!actionKey" @click="modelAction(model, 'verify')">验证</button>
               <button class="mini" :disabled="!!actionKey" @click="modelAction(model, 'open')"><FolderOpen :size="17" />打开文件夹</button>
               <button v-if="model.installed && !model.active && !modelJob(model.id)" class="icon-button" title="删除本机模型" :disabled="!!actionKey" @click="modelAction(model, 'remove')"><Trash2 :size="18" /></button>

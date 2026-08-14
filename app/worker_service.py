@@ -25,6 +25,38 @@ MODEL_BY_ID = {item["id"]: item for item in MODEL_CATALOG}
 REQUIRED_MODEL_FILES = ("config.json", "model.bin", "tokenizer.json")
 ACTIVE_DOWNLOAD_STATES = {"queued", "downloading", "pausing", "paused", "cancelling"}
 TERMINAL_DOWNLOAD_STATES = {"completed", "failed", "cancelled"}
+MODEL_VERSION_CHECK_TTL_SECONDS = 6 * 60 * 60
+
+
+def whisper_model_recommendation(gpus: list[dict[str, Any]]) -> dict[str, Any]:
+    candidates = [item for item in gpus if isinstance(item, dict)]
+    gpu = max(candidates, key=lambda item: int(item.get("memory_total_mb") or 0), default={})
+    memory_mb = int(gpu.get("memory_total_mb") or 0)
+    if memory_mb >= 8 * 1024:
+        model_id = "large-v3-turbo"
+        reason = "显存充足，推荐使用 large-v3-turbo 兼顾识别质量与速度"
+        tier = "high"
+    elif memory_mb >= 6 * 1024:
+        model_id = "medium"
+        reason = "显存适中，推荐使用 medium 保持质量和稳定性"
+        tier = "medium"
+    elif memory_mb >= 4 * 1024:
+        model_id = "small"
+        reason = "显存有限，推荐使用 small 降低显存压力"
+        tier = "entry"
+    else:
+        model_id = "base"
+        reason = "未检测到足够的 NVIDIA 显存，推荐从 base 开始使用"
+        tier = "cpu" if not gpu else "low"
+    return {
+        "gpu_detected": bool(gpu),
+        "gpu_name": str(gpu.get("name") or ""),
+        "memory_total_mb": memory_mb,
+        "recommended_model": model_id,
+        "recommended_label": str(MODEL_BY_ID[model_id]["label"]),
+        "reason": reason,
+        "tier": tier,
+    }
 
 
 class WorkerRuntimeControl:
@@ -85,11 +117,118 @@ class WorkerModelService:
         self.model_dir = model_dir
         self.download_dir = model_dir / ".downloads"
         self.jobs_file = self.download_dir / "jobs.json"
+        self.version_checks_file = self.download_dir / "version-checks.json"
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._controls: dict[str, DownloadControl] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._version_checks = self._load_version_checks()
         self._load_jobs()
+
+    def _load_version_checks(self) -> dict[str, dict[str, Any]]:
+        try:
+            payload = json.loads(self.version_checks_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(payload, dict):
+            return {}
+        return {str(key): dict(value) for key, value in payload.items() if key in MODEL_BY_ID and isinstance(value, dict)}
+
+    def _persist_version_checks_locked(self) -> None:
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+        temporary = self.version_checks_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self._version_checks, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporary, self.version_checks_file)
+
+    def _model_manifest(self, model_id: str) -> dict[str, Any]:
+        path = self.model_dir / model_id / ".moviemuse-model.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(payload, dict) or str(payload.get("model_id") or model_id) != model_id:
+            return {}
+        return dict(payload)
+
+    def _version_payload(self, model_id: str, installed: bool) -> dict[str, Any]:
+        if not installed:
+            return {
+                "local_revision": "",
+                "latest_revision": "",
+                "version_status": "not_installed",
+                "version_checked_at": 0,
+                "version_error": "",
+            }
+        manifest = self._model_manifest(model_id)
+        local_revision = str(manifest.get("revision") or "")
+        with self._lock:
+            cached = dict(self._version_checks.get(model_id) or {})
+        if cached and str(cached.get("local_revision") or "") == local_revision:
+            return cached
+        return {
+            "local_revision": local_revision,
+            "latest_revision": "",
+            "version_status": "not_checked" if local_revision else "local_version_unknown",
+            "version_checked_at": 0,
+            "version_error": "",
+        }
+
+    @staticmethod
+    def _remote_revision(repo_id: str) -> str:
+        from huggingface_hub import HfApi
+
+        endpoint = os.getenv("HF_ENDPOINT", "https://huggingface.co").strip() or "https://huggingface.co"
+        token = os.getenv("HF_TOKEN", "").strip() or None
+        info = HfApi(endpoint=endpoint, token=token).model_info(repo_id, files_metadata=False)
+        revision = str(getattr(info, "sha", None) or "")
+        if not revision:
+            raise RuntimeError("模型仓库没有返回版本信息")
+        return revision
+
+    def check_updates(self, *, force: bool = False) -> dict[str, Any]:
+        now = time.time()
+        results: dict[str, dict[str, Any]] = {}
+        for item in MODEL_CATALOG:
+            model_id = str(item["id"])
+            installed = (self.model_dir / model_id).is_dir()
+            if not installed:
+                continue
+            current = self._version_payload(model_id, installed=True)
+            if (
+                not force
+                and float(current.get("version_checked_at") or 0) > now - MODEL_VERSION_CHECK_TTL_SECONDS
+                and current.get("version_status") != "not_checked"
+            ):
+                results[model_id] = current
+                continue
+            local_revision = str(current.get("local_revision") or "")
+            try:
+                latest_revision = self._remote_revision(str(item["repo_id"]))
+                if not local_revision:
+                    status = "local_version_unknown"
+                elif latest_revision == local_revision:
+                    status = "up_to_date"
+                else:
+                    status = "update_available"
+                result = {
+                    "local_revision": local_revision,
+                    "latest_revision": latest_revision,
+                    "version_status": status,
+                    "version_checked_at": now,
+                    "version_error": "",
+                }
+            except Exception as exc:
+                result = {
+                    **current,
+                    "version_status": "check_failed",
+                    "version_checked_at": now,
+                    "version_error": str(exc),
+                }
+            results[model_id] = result
+        with self._lock:
+            self._version_checks.update(results)
+            self._persist_version_checks_locked()
+        return {"models": self.models(), "checked_at": now}
 
     def _load_jobs(self) -> None:
         try:
@@ -181,6 +320,7 @@ class WorkerModelService:
             path = self.model_dir / model_id
             validation = self.validate(model_id)
             installed = path.is_dir()
+            version = self._version_payload(model_id, installed)
             job = jobs.get(model_id)
             result.append({
                 **item,
@@ -194,6 +334,7 @@ class WorkerModelService:
                 "modified_at": path.stat().st_mtime if installed else None,
                 "status": str(job.get("state")) if job else ("installed" if installed else "not_downloaded"),
                 "download": job,
+                **version,
             })
         return result
 
@@ -451,6 +592,16 @@ class WorkerModelService:
             }
             (staging / ".moviemuse-model.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             self._install_staging(job_id, staging, target, bool(job.get("replace_existing")))
+            with self._lock:
+                installed_revision = str(manifest["revision"] or "")
+                self._version_checks[str(job["model_id"])] = {
+                    "local_revision": installed_revision,
+                    "latest_revision": installed_revision,
+                    "version_status": "up_to_date" if installed_revision else "not_checked",
+                    "version_checked_at": time.time() if installed_revision else 0,
+                    "version_error": "",
+                }
+                self._persist_version_checks_locked()
             self._update(
                 job_id,
                 state="completed",
@@ -533,3 +684,6 @@ class WorkerModelService:
             raise ValueError("无效模型路径")
         if target.exists():
             shutil.rmtree(target)
+        with self._lock:
+            if self._version_checks.pop(model_id, None) is not None:
+                self._persist_version_checks_locked()
