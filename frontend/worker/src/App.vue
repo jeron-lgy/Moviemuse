@@ -1,0 +1,296 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import {
+  Activity, Box, CheckCircle2, CircleMinus, Clock3, Copy, Download, ExternalLink,
+  FileText, FolderOpen, HardDrive, Home, Info, LockKeyhole, MoreHorizontal,
+  Pause, Play, Server, ShieldCheck, TriangleAlert, Video, X, XCircle
+} from '@lucide/vue'
+import { demoModels, demoStatus } from './demo'
+import logoUrl from '../../../app/static/icons/android-chrome-192x192.png'
+
+const demo = new URLSearchParams(location.search).get('demo') === '1'
+const page = ref(location.hash.replace('#/', '') || 'overview')
+const status = ref(demo ? demoStatus : null)
+const modelData = ref(demo ? demoModels : null)
+const loading = ref(!demo)
+const notice = ref('')
+const filter = ref('all')
+const expanded = ref(demo ? 'a6' : '')
+let timer
+
+const nav = [
+  { id: 'overview', label: '概览', icon: Home },
+  { id: 'models', label: '模型', icon: Box },
+  { id: 'activity', label: '活动', icon: Activity }
+]
+
+const completed = new Set(['completed', 'done', 'success'])
+const failed = new Set(['failed', 'error', 'cancelled'])
+const waiting = new Set(['queued', 'waiting'])
+const running = new Set(['running', 'translating'])
+
+function go(next) {
+  page.value = next
+  location.hash = `/${next}`
+}
+
+async function request(url, options) {
+  const response = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options })
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    throw new Error(body.detail || `请求失败 (${response.status})`)
+  }
+  return response.json()
+}
+
+async function refresh() {
+  if (demo) return
+  try {
+    const [nextStatus, nextModels] = await Promise.all([
+      request('/api/worker/status'), request('/api/worker/models')
+    ])
+    status.value = nextStatus
+    modelData.value = nextModels
+  } catch (error) {
+    notice.value = error.message
+  } finally {
+    loading.value = false
+  }
+}
+
+async function modelAction(model, action) {
+  if (demo) {
+    notice.value = '演示模式：操作不会修改本机文件'
+    return
+  }
+  try {
+    if (action === 'download') await request(`/api/worker/models/${model.id}/download`, { method: 'POST' })
+    if (action === 'verify') await request(`/api/worker/models/${model.id}/verify`, { method: 'POST' })
+    if (action === 'open') await request(`/api/worker/models/${model.id}/open-folder`, { method: 'POST' })
+    if (action === 'remove' && confirm(`确定删除未启用模型 ${model.label} 的本机文件吗？`)) {
+      await request(`/api/worker/models/${model.id}`, { method: 'DELETE' })
+    }
+    notice.value = action === 'download' ? '模型下载已开始' : '操作完成'
+    await refresh()
+  } catch (error) { notice.value = error.message }
+}
+
+async function downloadAction(action) {
+  const job = activeDownload.value
+  if (!job) return
+  if (demo) { notice.value = '演示模式：下载控制未实际执行'; return }
+  try {
+    await request(`/api/worker/model-downloads/${job.id}/${action}`, { method: 'POST' })
+    await refresh()
+  } catch (error) { notice.value = error.message }
+}
+
+async function copyDiagnostics() {
+  try {
+    const data = demo ? status.value : await request('/api/worker/diagnostics')
+    await navigator.clipboard.writeText(JSON.stringify(data, null, 2))
+    notice.value = '诊断信息已复制'
+  } catch (error) { notice.value = `复制失败：${error.message}` }
+}
+
+const activities = computed(() => status.value?.activities || [])
+const currentJobs = computed(() => activities.value.filter(item => running.has(item.status) || waiting.has(item.status)).slice(0, 3))
+const activeDownload = computed(() => (modelData.value?.downloads || []).find(item => !['completed', 'failed', 'cancelled'].includes(item.state)))
+const filteredActivities = computed(() => activities.value.filter(item => {
+  if (filter.value === 'all') return true
+  if (filter.value === 'running') return running.has(item.status)
+  if (filter.value === 'waiting') return waiting.has(item.status)
+  if (filter.value === 'completed') return completed.has(item.status)
+  if (filter.value === 'failed') return failed.has(item.status)
+  return true
+}))
+
+function bytes(value, decimals = 1) {
+  const n = Number(value || 0)
+  if (!n) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const unit = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1)
+  return `${(n / 1024 ** unit).toFixed(decimals)} ${units[unit]}`
+}
+function modelSize(value) {
+  const n = Number(value || 0)
+  return n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`
+}
+function percent(value) { return `${Math.round(Number(value || 0))}%` }
+function dateTime(value) { return value ? new Date(Number(value) * 1000).toLocaleString('zh-CN', { hour12: false }).replaceAll('/', '-') : '—' }
+function elapsed(item) {
+  const start = Number(item.started_at || item.created_at || 0)
+  const end = Number(item.finished_at || Date.now() / 1000)
+  if (!start) return '—'
+  const seconds = Math.max(0, Math.round(end - start))
+  return `${String(Math.floor(seconds / 3600)).padStart(2, '0')}:${String(Math.floor(seconds % 3600 / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
+}
+function uptime(value) {
+  const hours = Math.floor(Number(value || 0) / 3600)
+  return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`
+}
+function statusText(value) {
+  if (running.has(value)) return '运行中'
+  if (waiting.has(value)) return '等待中'
+  if (completed.has(value)) return '已完成'
+  if (failed.has(value)) return '失败'
+  return value || '未知'
+}
+function statusClass(value) {
+  if (running.has(value)) return 'blue'
+  if (waiting.has(value)) return 'amber'
+  if (completed.has(value)) return 'green'
+  if (failed.has(value)) return 'red'
+  return 'muted'
+}
+function typeIcon(type) { return type === 'transcode' ? Video : type === 'translation' ? Activity : FileText }
+
+onMounted(() => {
+  refresh()
+  timer = window.setInterval(refresh, 4000)
+  window.addEventListener('hashchange', () => { page.value = location.hash.replace('#/', '') || 'overview' })
+})
+onBeforeUnmount(() => window.clearInterval(timer))
+</script>
+
+<template>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img :src="logoUrl" alt="MovieMuse" />
+        <strong>MovieMuse</strong><span>Worker</span>
+      </div>
+      <div class="top-divider" />
+      <div class="online"><i /> 在线</div>
+      <div class="top-divider" />
+      <div class="hostname">主机名： {{ status?.hostname || '正在连接...' }}</div>
+      <div class="managed"><LockKeyhole :size="17" /> 配置由 MovieMuse 控制端管理（只读）</div>
+    </header>
+
+    <aside class="sidebar">
+      <button v-for="item in nav" :key="item.id" :class="{ active: page === item.id }" @click="go(item.id)">
+        <component :is="item.icon" :size="21" /><span>{{ item.label }}</span>
+      </button>
+    </aside>
+
+    <main class="content" :class="{ loading }">
+      <div v-if="notice" class="toast" @click="notice = ''">{{ notice }}<X :size="15" /></div>
+
+      <section v-if="page === 'overview'" class="page overview-page">
+        <div class="page-title"><h1>算力端概览</h1><p>Windows GPU 计算节点的实时状态</p></div>
+        <div class="info-strip"><span><Info :size="19" />所有计算策略由 MovieMuse 控制端管理</span><span>最新同步：{{ dateTime(status?.controller_synced_at || status?.updated_at) }}</span></div>
+
+        <div class="grid-two top-cards">
+          <article class="card gpu-card">
+            <h2>GPU 状态</h2>
+            <h3>{{ status?.hardware?.gpus?.[0]?.name || '未检测到 NVIDIA GPU' }}</h3>
+            <div class="gpu-stats">
+              <div><label>利用率</label><strong class="accent">{{ percent(status?.hardware?.gpus?.[0]?.utilization_percent) }}</strong></div>
+              <div><label>显存</label><strong>{{ bytes((status?.hardware?.gpus?.[0]?.memory_used_mb || 0) * 1048576) }} / {{ bytes((status?.hardware?.gpus?.[0]?.memory_total_mb || 0) * 1048576, 0) }}</strong></div>
+              <div><label>温度</label><strong>{{ status?.hardware?.gpus?.[0]?.temperature_c || 0 }}°C</strong></div>
+              <div><label>驱动版本</label><strong>{{ status?.hardware?.gpus?.[0]?.driver || '—' }}</strong></div>
+            </div>
+            <div class="progress"><i :style="{ width: percent(status?.hardware?.gpus?.[0]?.utilization_percent) }" /></div>
+          </article>
+          <article class="card health-card">
+            <h2>系统健康</h2>
+            <div class="health-grid">
+              <div><label>CPU 利用率 <b class="dot blue-bg" /></label><strong>{{ percent(status?.hardware?.cpu_usage_percent) }}</strong></div>
+              <div><label>内存使用</label><strong>{{ bytes((status?.hardware?.memory?.total_bytes || 0) - (status?.hardware?.memory?.available_bytes || 0)) }} / {{ bytes(status?.hardware?.memory?.total_bytes || 0, 0) }}</strong></div>
+              <div><label>模型盘使用 <b class="dot green-bg" /></label><strong>{{ bytes(status?.storage?.used_bytes) }} / {{ bytes(status?.storage?.total_bytes, 0) }}</strong></div>
+              <div><label>运行时间</label><strong>{{ uptime(status?.uptime_seconds) }}</strong></div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card work-card">
+          <h2>当前工作</h2>
+          <div class="work-head"><span>任务</span><span>状态</span><span>进度</span><span>详情</span></div>
+          <div v-for="job in currentJobs" :key="job.id" class="work-row">
+            <div class="task-name"><span class="type-icon" :class="job.type"><component :is="typeIcon(job.type)" :size="21" /></span><span><strong>{{ job.type_label }}</strong><small>{{ job.model || job.name }}</small></span></div>
+            <span class="status"><i :class="statusClass(job.status)" />{{ statusText(job.status) }}</span>
+            <div class="inline-progress"><strong v-if="!waiting.has(job.status)">{{ percent(job.progress) }}</strong><strong v-else>—</strong><div v-if="!waiting.has(job.status)" class="progress"><i :style="{ width: percent(job.progress) }" /></div></div>
+            <span class="detail">{{ job.message || '—' }}</span>
+          </div>
+          <div v-if="!currentJobs.length" class="empty">当前没有运行中的任务</div>
+        </article>
+
+        <article class="card config-card">
+          <h2>生效配置（只读）</h2>
+          <div class="config-grid">
+            <div><label>当前模型</label><strong>{{ status?.effective_config?.model || '—' }}</strong><small>由控制端下发</small></div>
+            <div><label>字幕并发数</label><strong>{{ status?.effective_config?.subtitle_workers || 1 }}</strong><small>由控制端下发</small></div>
+            <div><label>翻译并发数</label><strong>{{ status?.effective_config?.translation_workers || 1 }}</strong><small>由控制端下发</small></div>
+            <div><label>转码并发数</label><strong>{{ status?.effective_config?.transcode_workers || 1 }}</strong><small>由控制端下发</small></div>
+          </div>
+        </article>
+
+        <article class="card diagnostic-card">
+          <h2>诊断摘要</h2>
+          <div><label>控制端连接</label><strong class="ok"><CheckCircle2 :size="18" />已连接</strong></div>
+          <div><label>最后错误</label><strong><CircleMinus :size="18" />{{ status?.last_error ? '有异常' : '无异常' }}</strong></div>
+          <div><label>构建版本</label><strong>{{ status?.build_version || 'dev' }}</strong></div>
+          <div><label>诊断信息</label><button class="mini" @click="copyDiagnostics"><Copy :size="16" />复制诊断信息</button></div>
+          <div class="actions"><button class="secondary" @click="go('activity')"><Activity :size="19" />查看活动</button><button class="primary" @click="go('models')"><Box :size="19" />打开模型中心</button></div>
+        </article>
+      </section>
+
+      <section v-else-if="page === 'models'" class="page models-page">
+        <div class="page-title"><h1>Whisper 模型</h1></div>
+        <div class="storage-line"><HardDrive :size="18" /><span>存储空间</span><b>总计 {{ bytes(modelData?.storage?.total_bytes) }}</b><i /><b>已用 {{ bytes(modelData?.storage?.used_bytes) }} ({{ percent((modelData?.storage?.used_bytes || 0) / (modelData?.storage?.total_bytes || 1) * 100) }})</b><i /><b>可用 {{ bytes(modelData?.storage?.free_bytes) }}</b></div>
+        <h2 class="section-title">已安装的模型</h2>
+        <article class="card model-table">
+          <div class="model-head"><span>模型名称</span><span>状态</span><span>大小</span><span>验证状态</span><span>操作</span></div>
+          <div v-for="model in modelData?.models || []" :key="model.id" class="model-row">
+            <div class="model-name"><strong>{{ model.label }}</strong><em v-if="model.active">当前使用</em><small v-if="model.active">由控制端选择</small></div>
+            <span class="status"><i :class="model.installed ? 'green' : model.available ? 'blue' : 'muted'" />{{ model.installed ? '已安装' : model.available ? '可用' : '未下载' }}</span>
+            <span>{{ modelSize(model.actual_size_bytes || model.size_bytes) }}</span>
+            <span class="verify"><CheckCircle2 v-if="model.verified" class="verified-icon" :size="19" /><CircleMinus v-else :size="19" />{{ model.verified ? '已验证' : '未验证' }}<small v-if="model.modified_at">{{ dateTime(model.modified_at) }}</small></span>
+            <div class="model-actions">
+              <button v-if="!model.installed" class="primary compact" @click="modelAction(model, 'download')"><Download :size="17" />下载模型</button>
+              <button v-if="model.installed && !model.verified" class="mini" @click="modelAction(model, 'verify')">验证</button>
+              <button class="mini" @click="modelAction(model, 'open')"><FolderOpen :size="17" />打开文件夹</button>
+              <button v-if="!model.active && !model.verified" class="icon-button" title="更多模型操作" @click="model.installed ? modelAction(model, 'remove') : notice = '模型下载完成后可执行更多文件操作'"><MoreHorizontal :size="19" /></button>
+            </div>
+          </div>
+        </article>
+
+        <article v-if="activeDownload" class="card download-card">
+          <div class="download-title"><h2>正在下载：{{ activeDownload.model_id }}</h2><a href="https://huggingface.co/docs/huggingface_hub/guides/download" target="_blank"> <ExternalLink :size="16" />手动安装指引</a></div>
+          <div class="download-body">
+            <label>下载进度</label>
+            <div class="download-progress"><div class="progress"><i :style="{ width: percent(activeDownload.progress) }" /></div><strong>{{ percent(activeDownload.progress) }}</strong></div>
+            <span>{{ bytes(activeDownload.downloaded_bytes) }} / {{ bytes(activeDownload.total_bytes) }}</span>
+            <div class="download-meta"><div><label>下载速度</label><strong>{{ demo ? '28.6 MB/s' : '下载中' }}</strong></div><div><label>剩余时间</label><strong>{{ demo ? '约 40 秒' : '计算中...' }}</strong></div><div><label>文件完整性</label><strong>校验中...</strong></div></div>
+            <div class="download-actions"><button class="secondary" @click="downloadAction(activeDownload.state === 'paused' ? 'resume' : 'pause')"><component :is="activeDownload.state === 'paused' ? Play : Pause" :size="20" />{{ activeDownload.state === 'paused' ? '继续' : '暂停' }}</button><button class="primary" @click="downloadAction('cancel')"><X :size="21" />取消</button></div>
+          </div>
+        </article>
+        <div class="info-strip bottom"><span><Info :size="19" />下载完成后，请在 MovieMuse 控制端启用模型。</span></div>
+      </section>
+
+      <section v-else class="page activity-page">
+        <div class="page-title"><h1>任务活动</h1><p>查看算力端当前处理和最近完成的任务</p></div>
+        <div class="count-line"><span>运行中 <b class="blue-text">{{ status?.counts?.running || 0 }}</b></span><i /><span>等待中 <b class="amber-text">{{ status?.counts?.waiting || 0 }}</b></span><i /><span>今日已完成 <b class="green-text">{{ status?.counts?.completed_today || 0 }}</b></span><i /><span>今日失败 <b class="red-text">{{ status?.counts?.failed_today || 0 }}</b></span></div>
+        <div class="filters"><button v-for="item in [['all','全部'],['running','运行中'],['waiting','等待中'],['completed','已完成'],['failed','失败']]" :key="item[0]" :class="{ active: filter === item[0] }" @click="filter = item[0]">{{ item[1] }}</button></div>
+        <article class="card activity-table">
+          <div class="activity-head"><span>任务</span><span>类型</span><span>状态</span><span>进度</span><span>耗时</span><span>更新时间</span></div>
+          <template v-for="item in filteredActivities" :key="item.id">
+            <button class="activity-row" :class="{ failed: failed.has(item.status), selected: expanded === item.id }" @click="expanded = expanded === item.id ? '' : item.id">
+              <span class="file-cell"><component :is="item.type === 'transcode' ? Video : FileText" :size="19" /><span>{{ item.name }}</span></span>
+              <span>{{ item.type_label }}</span>
+              <span class="status"><i :class="statusClass(item.status)" />{{ statusText(item.status) }}</span>
+              <span class="table-progress"><b>{{ waiting.has(item.status) ? '—' : percent(item.progress) }}</b><span v-if="!waiting.has(item.status)" class="progress"><i :class="statusClass(item.status)" :style="{ width: percent(item.progress) }" /></span></span>
+              <span>{{ elapsed(item) }}</span><span>{{ dateTime(item.updated_at) }}</span>
+            </button>
+            <div v-if="expanded === item.id" class="activity-detail">
+              <dl><dt>任务 ID</dt><dd>{{ item.id }}</dd><dt>输入路径</dt><dd>{{ item.path || '—' }}</dd><dt>当前阶段</dt><dd>{{ item.stage || item.message || '—' }}</dd><dt>错误摘要</dt><dd :class="{ error: item.error }">{{ item.error || '无' }}</dd><dt>开始时间</dt><dd>{{ dateTime(item.started_at) }}</dd><dt>结束时间</dt><dd>{{ dateTime(item.finished_at) }}</dd></dl>
+              <div class="detail-actions"><button class="secondary" @click.stop="navigator.clipboard.writeText(item.error || item.message || '')"><Copy :size="17" />复制错误信息</button><button class="danger-outline" @click.stop="copyDiagnostics"><ExternalLink :size="17" />查看诊断</button></div>
+            </div>
+          </template>
+          <div v-if="!filteredActivities.length" class="empty">暂无符合条件的任务</div>
+        </article>
+        <div class="info-strip bottom"><span><Info :size="19" />任务由 MovieMuse 控制端调度，算力端仅展示执行状态</span></div>
+      </section>
+    </main>
+  </div>
+</template>

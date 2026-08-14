@@ -44,8 +44,10 @@ Invoke-RestMethod http://127.0.0.1:18181/health
 Compute UI:
 
 ```text
-http://127.0.0.1:18181/terminal
+http://127.0.0.1:18181/worker
 ```
+
+The Worker UI shows local hardware, task activity, and Whisper model files. Compute settings are read-only here and remain controlled by MovieMuse.
 
 Whisper models are kept in a dedicated folder so they can be downloaded or replaced without touching app files:
 

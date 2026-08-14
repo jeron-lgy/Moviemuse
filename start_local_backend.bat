@@ -47,8 +47,8 @@ if exist "python\Lib\site-packages\nvidia\cuda_nvrtc\bin" set "PATH=%CD%\python\
 echo.
 echo MovieMuse local compute backend
 echo URL: http://%HOST%:%PORT%
-echo Web UI: disabled on compute worker
-echo Manage settings from the Unraid subtitle console.
+echo Worker UI: http://127.0.0.1:%PORT%/worker
+echo Compute settings remain managed by the MovieMuse console.
 echo WHISPER: %WHISPER_MODEL% / %WHISPER_DEVICE% / %WHISPER_COMPUTE_TYPE%
 echo MODELS: %WHISPER_MODEL_DIR%
 echo DATA: %APP_DATA_DIR%

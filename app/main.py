@@ -52,10 +52,16 @@ from .subtitle_service import (
     save_compute_config,
     translation_source_text,
 )
+from .worker_service import WorkerModelService
 
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIST = BASE_DIR.parent / "frontend" / "dist"
+WORKER_UI_DIST = next(
+    (path for path in (BASE_DIR.parent / "worker-ui", BASE_DIR.parent / "frontend" / "worker-dist") if path.exists()),
+    BASE_DIR.parent / "frontend" / "worker-dist",
+)
+PROCESS_STARTED_AT = time.time()
 SUBTITLE_FILE_KINDS = {"original_srt", "translated_srt", "bilingual_srt", "original_vtt", "translated_vtt"}
 SUBTITLE_REMOTE_JOBS_CACHE_FILE = "subtitle_remote_jobs_cache.json"
 
@@ -240,7 +246,8 @@ def remote_http_client(timeout: float | None = 30) -> httpx.Client:
 
 
 def frontend_api_token() -> str:
-    return os.getenv("SUBTITLE_API_TOKEN", "").strip()
+    _, _, data_dir = settings()
+    return str(load_compute_config(data_dir).get("subtitle_api_token") or os.getenv("SUBTITLE_API_TOKEN", "")).strip()
 
 
 POSTPROCESS_TERMINAL_STATUSES = {"completed", "failed", "ignored", "expired", "conflict"}
@@ -670,6 +677,8 @@ app = FastAPI(title="媒体工具箱")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 if FRONTEND_DIST.exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIST), name="frontend-assets")
+if WORKER_UI_DIST.exists():
+    app.mount("/worker-assets", StaticFiles(directory=WORKER_UI_DIST), name="worker-assets")
 move_jobs: dict[str, dict[str, Any]] = {}
 move_jobs_lock = threading.Lock()
 console_sessions: dict[str, dict[str, Any]] = {}
@@ -686,9 +695,12 @@ CONSOLE_AUTH_OPEN_PREFIXES = (
     "/api/subtitle/translate",
     "/api/transcode",
     "/api/compute",
+    "/api/worker",
     "/api/integrations/jellyfin",
     "/static",
     "/assets",
+    "/worker",
+    "/worker-assets",
     "/docs",
     "/openapi.json",
 )
@@ -746,6 +758,13 @@ def frontend_app_response() -> FileResponse:
     if frontend_index:
         return frontend_index
     raise HTTPException(status_code=404, detail="MovieMuse frontend is not built. Run the frontend build first.")
+
+
+def worker_app_response() -> FileResponse:
+    worker_index = WORKER_UI_DIST / "index.html"
+    if worker_index.exists():
+        return FileResponse(worker_index, headers={"Cache-Control": "no-store"})
+    raise HTTPException(status_code=404, detail="MovieMuse Worker UI is not built. Run npm run build:worker first.")
 
 
 transcode_jobs: dict[str, dict[str, Any]] = {}
@@ -876,6 +895,7 @@ def run_move_job(job_id: str, paths: list[str]) -> None:
             job["updated_at"] = time.time()
             job["finished_at"] = time.time()
 subtitle_service: SubtitleService | None = None
+worker_model_service: WorkerModelService | None = None
 
 
 class SubtitleJobCreate(BaseModel):
@@ -902,6 +922,15 @@ def get_subtitle_service() -> SubtitleService:
         _, _, data_dir = settings()
         subtitle_service = SubtitleService(load_subtitle_settings(data_dir))
     return subtitle_service
+
+
+def get_worker_model_service() -> WorkerModelService:
+    global worker_model_service
+    _, _, data_dir = settings()
+    model_dir = load_subtitle_settings(data_dir).model_dir or (data_dir / "whisper-models")
+    if worker_model_service is None or worker_model_service.model_dir.resolve() != model_dir.resolve():
+        worker_model_service = WorkerModelService(model_dir)
+    return worker_model_service
 
 
 def reset_subtitle_service_if_idle() -> bool:
@@ -1378,7 +1407,7 @@ def gpu_summary() -> list[dict[str, object]]:
         result = subprocess.run(
             [
                 nvidia_smi,
-                "--query-gpu=name,memory.total,memory.used,driver_version",
+                "--query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,driver_version",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -1394,7 +1423,7 @@ def gpu_summary() -> list[dict[str, object]]:
     gpus: list[dict[str, object]] = []
     for line in result.stdout.splitlines():
         parts = [part.strip() for part in line.split(",")]
-        if len(parts) < 4:
+        if len(parts) < 6:
             continue
         total = int(float(parts[1])) if parts[1].replace(".", "", 1).isdigit() else 0
         used = int(float(parts[2])) if parts[2].replace(".", "", 1).isdigit() else 0
@@ -1403,7 +1432,9 @@ def gpu_summary() -> list[dict[str, object]]:
                 "name": parts[0],
                 "memory_total_mb": total,
                 "memory_used_mb": used,
-                "driver": parts[3],
+                "utilization_percent": int(float(parts[3])) if parts[3].replace(".", "", 1).isdigit() else 0,
+                "temperature_c": int(float(parts[4])) if parts[4].replace(".", "", 1).isdigit() else 0,
+                "driver": parts[5],
                 "label": f"{parts[0]} · {total / 1024:.0f} GB",
             }
         )
@@ -2123,6 +2154,151 @@ def offline_backend_status(error: str) -> dict[str, object]:
     }
 
 
+def cpu_usage_percent() -> int:
+    if os.name == "nt":
+        try:
+            result = subprocess.run(
+                ["wmic", "cpu", "get", "LoadPercentage", "/value"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=True,
+            )
+            match = re.search(r"LoadPercentage=(\d+)", result.stdout)
+            if match:
+                return max(0, min(100, int(match.group(1))))
+        except Exception:
+            return 0
+    try:
+        load = os.getloadavg()[0]
+        return max(0, min(100, round(load / max(1, os.cpu_count() or 1) * 100)))
+    except (AttributeError, OSError):
+        return 0
+
+
+def worker_build_version() -> str:
+    configured = os.getenv("MOVIEMUSE_BUILD_VERSION", "").strip()
+    if configured:
+        return configured
+    build_info = BASE_DIR.parent / "BUILD-INFO.txt"
+    if build_info.exists():
+        try:
+            for line in build_info.read_text(encoding="utf-8", errors="ignore").splitlines():
+                key, _, value = line.partition("=")
+                if key.strip() == "version" and value.strip():
+                    return value.strip()
+        except OSError:
+            pass
+    return "dev"
+
+
+def worker_activity_items() -> list[dict[str, Any]]:
+    subtitle_items: list[dict[str, Any]] = []
+    for job in get_subtitle_service().list_jobs(limit=200):
+        raw = job_payload(job)
+        status = str(raw.get("status") or "queued")
+        task_type = "translation" if status == "translating" else "whisper"
+        subtitle_items.append({
+            "id": raw.get("id"),
+            "name": Path(str(raw.get("video_path") or "未命名任务")).name,
+            "path": raw.get("video_path") or "",
+            "type": task_type,
+            "type_label": "DeepSeek 翻译" if task_type == "translation" else "Whisper 识别",
+            "model": raw.get("translate_backend") if task_type == "translation" else raw.get("model"),
+            "status": status,
+            "progress": round(float(raw.get("progress") or 0) * 100, 1),
+            "message": raw.get("message") or "",
+            "error": raw.get("error") or "",
+            "created_at": raw.get("created_at"),
+            "started_at": raw.get("started_at"),
+            "finished_at": raw.get("finished_at"),
+            "updated_at": raw.get("updated_at"),
+            "stage": raw.get("message") or status,
+        })
+    transcode_items: list[dict[str, Any]] = []
+    for raw in transcode_jobs_payload():
+        transcode_items.append({
+            "id": raw.get("id"),
+            "name": Path(str(raw.get("input_path") or raw.get("video_path") or "未命名任务")).name,
+            "path": raw.get("input_path") or raw.get("video_path") or "",
+            "type": "transcode",
+            "type_label": "AV1 转码",
+            "model": raw.get("target_codec") or "AV1",
+            "status": raw.get("status") or "queued",
+            "progress": float(raw.get("progress_percent") or float(raw.get("progress") or 0) * 100),
+            "message": raw.get("message") or "",
+            "error": raw.get("error") or raw.get("stderr_tail") or "",
+            "created_at": raw.get("created_at"),
+            "started_at": raw.get("started_at"),
+            "finished_at": raw.get("finished_at"),
+            "updated_at": raw.get("updated_at"),
+            "stage": raw.get("message") or raw.get("status") or "",
+        })
+    return sorted(subtitle_items + transcode_items, key=lambda item: float(item.get("updated_at") or item.get("created_at") or 0), reverse=True)
+
+
+def worker_console_payload() -> dict[str, Any]:
+    service = get_subtitle_service()
+    model_service = get_worker_model_service()
+    _, _, data_dir = settings()
+    config = load_compute_config(data_dir)
+    memory = memory_summary()
+    activities = worker_activity_items()
+    now = time.time()
+    active_states = {"queued", "running", "translating"}
+    completed_states = {"completed", "done", "success"}
+    failed_states = {"failed", "error", "cancelled"}
+    return {
+        "status": "ok",
+        "online": True,
+        "hostname": platform.node() or "Windows Worker",
+        "updated_at": now,
+        "controller_synced_at": float(config.get("controller_synced_at") or 0),
+        "uptime_seconds": max(0, now - PROCESS_STARTED_AT),
+        "build_version": worker_build_version(),
+        "hardware": {
+            "cpu": platform.processor() or platform.machine() or "未知 CPU",
+            "cpu_count": os.cpu_count() or 0,
+            "cpu_usage_percent": cpu_usage_percent(),
+            "memory": memory,
+            "gpus": gpu_summary(),
+        },
+        "storage": model_service.storage(),
+        "effective_config": {
+            "model": service.settings.default_model,
+            "subtitle_workers": service.settings.max_workers,
+            "translation_workers": service.settings.translation_max_workers,
+            "transcode_workers": max(1, int(config.get("transcode_max_workers") or os.getenv("TRANSCODE_MAX_WORKERS", "1"))),
+            "device": service.settings.device,
+            "compute_type": service.settings.compute_type,
+            "source": "controller",
+        },
+        "activities": activities,
+        "counts": {
+            "running": sum(1 for item in activities if item["status"] in {"running", "translating"}),
+            "waiting": sum(1 for item in activities if item["status"] == "queued"),
+            "completed_today": sum(1 for item in activities if item["status"] in completed_states and float(item.get("finished_at") or 0) >= now - 86400),
+            "failed_today": sum(1 for item in activities if item["status"] in failed_states and float(item.get("finished_at") or item.get("updated_at") or 0) >= now - 86400),
+            "active": sum(1 for item in activities if item["status"] in active_states),
+        },
+        "last_error": next((item["error"] for item in activities if item.get("error")), ""),
+    }
+
+
+def require_worker_model_access(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> None:
+    expected = frontend_api_token()
+    client_host = str(request.client.host if request.client else "")
+    if not expected or client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        return
+    bearer = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else ""
+    if x_api_key != expected and bearer != expected:
+        raise HTTPException(status_code=401, detail="模型管理仅允许在算力端本机操作")
+
+
 def subtitle_backend_status() -> dict[str, object]:
     if not backend_url():
         status = local_node_status()
@@ -2411,7 +2587,7 @@ def dashboard_payload() -> dict[str, Any]:
 @app.get("/dashboard", response_class=HTMLResponse)
 def dashboard_page(request: Request, legacy: int = 0) -> Response:
     if compute_node_only():
-        return Response("MovieMuse compute node is running. Use the Unraid console to manage settings.", media_type="text/plain")
+        return RedirectResponse("/worker", status_code=307)
     return frontend_app_response()
 
 
@@ -2430,8 +2606,16 @@ def api_dashboard() -> dict[str, Any]:
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, view: str = "duplicates", legacy: int = 0) -> Response:
     if compute_node_only():
-        return Response("MovieMuse compute node is running. Use the Unraid console to manage settings.", media_type="text/plain")
+        return RedirectResponse("/worker", status_code=307)
     return frontend_app_response()
+
+
+@app.get("/worker", response_class=HTMLResponse)
+@app.get("/worker/{worker_path:path}", response_class=HTMLResponse)
+def worker_console(worker_path: str = "") -> Response:
+    if not compute_node_only():
+        raise HTTPException(status_code=404, detail="Worker 控制台仅在 Windows 算力端启用")
+    return worker_app_response()
 
 
 @app.get("/api/scan")
@@ -2592,7 +2776,7 @@ def create_subtitle_jobs_from_scan(paths: list[str] = Form(default=[])) -> Redir
 @app.get("/terminal", response_class=HTMLResponse)
 def terminal_console(saved: str = "", restart: str = "") -> RedirectResponse:
     if compute_node_only():
-        raise HTTPException(status_code=404, detail="Windows 算力端不提供 Web 控制台，请在 Unraid 字幕算力控制台管理设置。")
+        return RedirectResponse("/worker", status_code=307)
     return RedirectResponse("/subtitles", status_code=307)
 
 
@@ -3191,6 +3375,98 @@ def api_subtitle_node_status() -> dict[str, object]:
     return local_node_status()
 
 
+@app.get("/api/worker/status")
+def api_worker_status() -> dict[str, Any]:
+    return worker_console_payload()
+
+
+@app.get("/api/worker/models")
+def api_worker_models() -> dict[str, Any]:
+    service = get_subtitle_service()
+    manager = get_worker_model_service()
+    return {
+        "models": manager.models(service.settings.default_model),
+        "storage": manager.storage(),
+        "downloads": manager.downloads(),
+        "active_model": service.settings.default_model,
+        "managed_by": "MovieMuse 控制端",
+    }
+
+
+@app.post("/api/worker/models/{model_id}/download", dependencies=[Depends(require_worker_model_access)])
+def api_worker_download_model(model_id: str) -> dict[str, Any]:
+    try:
+        return {"status": "accepted", "download": get_worker_model_service().start_download(model_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/worker/model-downloads/{job_id}/{action}", dependencies=[Depends(require_worker_model_access)])
+def api_worker_download_action(job_id: str, action: str) -> dict[str, Any]:
+    manager = get_worker_model_service()
+    try:
+        if action == "pause":
+            job = manager.pause(job_id)
+        elif action == "resume":
+            job = manager.resume(job_id)
+        elif action == "cancel":
+            job = manager.cancel(job_id)
+        else:
+            raise HTTPException(status_code=404, detail="不支持的下载操作")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="下载任务不存在") from exc
+    return {"status": "ok", "download": job}
+
+
+@app.post("/api/worker/models/{model_id}/verify", dependencies=[Depends(require_worker_model_access)])
+def api_worker_verify_model(model_id: str) -> dict[str, Any]:
+    try:
+        return {"status": "ok", "verification": get_worker_model_service().validate(model_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/worker/models/{model_id}", dependencies=[Depends(require_worker_model_access)])
+def api_worker_remove_model(model_id: str) -> dict[str, str]:
+    service = get_subtitle_service()
+    try:
+        get_worker_model_service().remove(model_id, service.settings.default_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"status": "ok"}
+
+
+@app.post("/api/worker/models/{model_id}/open-folder", dependencies=[Depends(require_worker_model_access)])
+def api_worker_open_model_folder(model_id: str) -> dict[str, str]:
+    path = get_worker_model_service().model_dir / model_id
+    if not path.exists():
+        path = get_worker_model_service().model_dir
+    if os.name != "nt":
+        raise HTTPException(status_code=501, detail="仅 Windows 算力端支持打开文件夹")
+    os.startfile(str(path))  # type: ignore[attr-defined]
+    return {"status": "ok", "path": str(path)}
+
+
+@app.get("/api/worker/diagnostics")
+def api_worker_diagnostics() -> dict[str, Any]:
+    payload = worker_console_payload()
+    return {
+        "hostname": payload["hostname"],
+        "online": payload["online"],
+        "build_version": payload["build_version"],
+        "uptime_seconds": payload["uptime_seconds"],
+        "hardware": payload["hardware"],
+        "effective_config": payload["effective_config"],
+        "counts": payload["counts"],
+        "last_error": payload["last_error"],
+        "generated_at": payload["updated_at"],
+    }
+
+
 @app.get("/api/subtitle/backend/status")
 def api_subtitle_backend_status(sample_path: str | None = None) -> dict[str, object]:
     status = subtitle_backend_status()
@@ -3218,6 +3494,8 @@ async def api_save_compute_settings(request: Request) -> dict[str, object]:
     payload = await request.json()
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="设置内容格式不正确")
+    if compute_node_only():
+        payload["controller_synced_at"] = time.time()
     result = save_local_compute_settings(payload)
     service = get_subtitle_service()
     _, _, data_dir = settings()
@@ -11046,6 +11324,9 @@ def submit_jellyfin_transcode_job(resolved: dict[str, Any], target_codec: str | 
 def start_subscription_polling() -> None:
     global subscription_poll_thread
     apply_system_proxy_settings()
+    if compute_node_only():
+        get_subtitle_service()
+        return
     javdb.start()
     if subscription_poll_thread is None or not subscription_poll_thread.is_alive():
         subscription_poll_stop.clear()
@@ -11066,10 +11347,13 @@ def stop_subscription_polling() -> None:
     if poll_stopped:
         subscription_poll_thread = None
 
-    remaining = max(0.1, timeout - (time.monotonic() - started_at))
-    javlibrary_closed = javlibrary.close(timeout_ms=max(1000, min(3000, int(remaining * 1000))))
-    remaining = max(0.1, timeout - (time.monotonic() - started_at))
-    javdb_closed = javdb.close(timeout=min(5.0, remaining))
+    javlibrary_closed = True
+    javdb_closed = True
+    if not compute_node_only():
+        remaining = max(0.1, timeout - (time.monotonic() - started_at))
+        javlibrary_closed = javlibrary.close(timeout_ms=max(1000, min(3000, int(remaining * 1000))))
+        remaining = max(0.1, timeout - (time.monotonic() - started_at))
+        javdb_closed = javdb.close(timeout=min(5.0, remaining))
     subtitle_closed = True
     if subtitle_service is not None:
         remaining = max(0.1, timeout - (time.monotonic() - started_at))

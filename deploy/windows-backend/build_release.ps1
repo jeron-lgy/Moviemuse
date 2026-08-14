@@ -110,6 +110,26 @@ if ($LASTEXITCODE -ne 0 -or $appFiles.Count -eq 0) {
 foreach ($relativePath in $appFiles) {
     Copy-ReleaseFile $relativePath
 }
+if ($appFiles -notcontains "app/worker_service.py") {
+    Copy-ReleaseFile "app/worker_service.py"
+}
+
+$workerFrontendRoot = Join-Path $repoRoot "frontend"
+Write-Host "Building lightweight Worker UI..."
+Push-Location $workerFrontendRoot
+try {
+    & npm.cmd run build:worker
+    if ($LASTEXITCODE -ne 0) {
+        throw "Worker UI build failed with exit code $LASTEXITCODE."
+    }
+} finally {
+    Pop-Location
+}
+$workerUiSource = Join-Path $workerFrontendRoot "worker-dist"
+if (-not (Test-Path -LiteralPath (Join-Path $workerUiSource "index.html") -PathType Leaf)) {
+    throw "Worker UI build did not produce index.html."
+}
+Copy-Item -LiteralPath $workerUiSource -Destination (Join-Path $packageRoot "worker-ui") -Recurse -Force
 
 $modelRoot = Join-Path $packageRoot "data\local-backend\whisper-models"
 New-Item -ItemType Directory -Path $modelRoot -Force | Out-Null
@@ -126,17 +146,21 @@ The model folder must contain files such as model.bin, config.json and tokenizer
 MovieMuse Windows Worker $Version
 ================================
 
-1. Put the downloaded Whisper model folder under:
-   data\local-backend\whisper-models\large-v3-turbo
-
-2. Double-click:
+1. Double-click:
    start_windows_backend.bat
 
-3. The console window prints the LAN URL, for example:
+2. Open the local Worker UI:
+   http://127.0.0.1:18181/worker
+
+3. Download or verify Whisper model files in the Worker UI.
+
+4. The console window prints the LAN URL, for example:
    http://192.168.x.x:18181
 
-4. Enter that URL in the MovieMuse Web console.
+5. Enter that URL in the MovieMuse Web console.
    Configure the path map, for example /media=\\NAS\media.
+
+Compute settings and model activation remain controlled by MovieMuse.
 
 Optional local path lock:
   set COMPUTE_ALLOWED_MEDIA_DIRS=\\NAS\media
@@ -188,6 +212,9 @@ try {
         & (Join-Path $pythonRoot "python.exe") -c "import fastapi, faster_whisper, uvicorn; from app.main import app; print('worker_import_check=ok')"
         if ($LASTEXITCODE -ne 0) {
             throw "Windows worker import check failed with exit code $LASTEXITCODE."
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $packageRoot "worker-ui\index.html") -PathType Leaf)) {
+            throw "Worker UI is missing from the release package."
         }
     } finally {
         [Environment]::SetEnvironmentVariable("APP_DATA_DIR", $previousAppDataDir, "Process")
