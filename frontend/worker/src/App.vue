@@ -8,7 +8,9 @@ import {
 import { demoModels, demoStatus } from './demo'
 import logoUrl from './assets/moviemuse-worker-logo.png'
 
-const demo = new URLSearchParams(location.search).get('demo') === '1'
+// Demo fixtures are available only under the Vite development server. Production
+// Worker builds always use the real local API, even if a demo query is supplied.
+const demo = import.meta.env.DEV && new URLSearchParams(location.search).get('demo') === '1'
 const page = ref(location.hash.replace('#/', '') || 'overview')
 const status = ref(demo ? demoStatus : null)
 const modelData = ref(demo ? demoModels : null)

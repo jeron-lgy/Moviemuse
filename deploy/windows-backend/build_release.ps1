@@ -204,11 +204,13 @@ Assert-ReleaseTarget $validationRoot
 New-Item -ItemType Directory -Path $validationRoot -Force | Out-Null
 $previousAppDataDir = [Environment]::GetEnvironmentVariable("APP_DATA_DIR", "Process")
 $previousComputeNodeOnly = [Environment]::GetEnvironmentVariable("COMPUTE_NODE_ONLY", "Process")
+$previousAdminPassword = [Environment]::GetEnvironmentVariable("MOVIEMUSE_ADMIN_PASSWORD", "Process")
 try {
     Push-Location $packageRoot
     try {
         $env:APP_DATA_DIR = $validationRoot
         $env:COMPUTE_NODE_ONLY = "1"
+        $env:MOVIEMUSE_ADMIN_PASSWORD = "release-validation-only"
         & (Join-Path $pythonRoot "python.exe") -c "import fastapi, faster_whisper, uvicorn; from app.main import app; print('worker_import_check=ok')"
         if ($LASTEXITCODE -ne 0) {
             throw "Windows worker import check failed with exit code $LASTEXITCODE."
@@ -219,6 +221,7 @@ try {
     } finally {
         [Environment]::SetEnvironmentVariable("APP_DATA_DIR", $previousAppDataDir, "Process")
         [Environment]::SetEnvironmentVariable("COMPUTE_NODE_ONLY", $previousComputeNodeOnly, "Process")
+        [Environment]::SetEnvironmentVariable("MOVIEMUSE_ADMIN_PASSWORD", $previousAdminPassword, "Process")
         Pop-Location
     }
 } finally {
