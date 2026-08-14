@@ -6,7 +6,7 @@ import {
   Pause, Play, Server, ShieldCheck, TriangleAlert, Video, X, XCircle
 } from '@lucide/vue'
 import { demoModels, demoStatus } from './demo'
-import logoUrl from '../../../app/static/icons/android-chrome-192x192.png'
+import logoUrl from './assets/moviemuse-worker-logo.png'
 
 const demo = new URLSearchParams(location.search).get('demo') === '1'
 const page = ref(location.hash.replace('#/', '') || 'overview')
