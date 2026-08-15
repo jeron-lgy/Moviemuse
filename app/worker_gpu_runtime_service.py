@@ -21,6 +21,14 @@ REQUIRED_DLLS = (
     "cublas64_12.dll",
     "cublasLt64_12.dll",
     "cudnn64_9.dll",
+    "cudnn_adv64_9.dll",
+    "cudnn_cnn64_9.dll",
+    "cudnn_engines_precompiled64_9.dll",
+    "cudnn_engines_runtime_compiled64_9.dll",
+    "cudnn_engines_tensor_ir64_9.dll",
+    "cudnn_ext64_9.dll",
+    "cudnn_graph64_9.dll",
+    "cudnn_heuristic64_9.dll",
     "cudnn_ops64_9.dll",
 )
 
