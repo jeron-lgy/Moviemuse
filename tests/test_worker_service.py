@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from app.worker_service import (
     DownloadControl,
+    MODEL_BY_ID,
     WorkerModelService,
     WorkerRuntimeControl,
     whisper_model_recommendation,
@@ -17,6 +18,12 @@ from app.worker_service import (
 
 
 class WorkerModelServiceTests(unittest.TestCase):
+    def test_large_v3_turbo_uses_current_public_repository(self) -> None:
+        self.assertEqual(
+            MODEL_BY_ID["large-v3-turbo"]["repo_id"],
+            "dropbox-dash/faster-whisper-large-v3-turbo",
+        )
+
     def test_gpu_memory_recommends_matching_whisper_model(self) -> None:
         high = whisper_model_recommendation([{"name": "RTX 5090", "memory_total_mb": 32768}])
         medium = whisper_model_recommendation([{"name": "RTX 2060", "memory_total_mb": 6144}])
@@ -153,6 +160,31 @@ class WorkerModelServiceTests(unittest.TestCase):
 
             self.assertEqual(snapshot["state"], "paused")
             self.assertIn("重启", snapshot["error"])
+
+    def test_legacy_turbo_download_job_migrates_repository_and_retry_uses_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            service = WorkerModelService(root)
+            with patch.object(service, "_start_thread"):
+                job = service.start_download("large-v3-turbo")
+            service._update(
+                job["id"],
+                state="failed",
+                repo_id="Systran/faster-whisper-large-v3-turbo",
+                error="Repository Not Found",
+            )
+
+            restored = WorkerModelService(root)
+            migrated = restored.downloads()[0]
+            with patch.object(restored, "_start_thread"):
+                retried = restored.resume(migrated["id"])
+
+            expected = "dropbox-dash/faster-whisper-large-v3-turbo"
+            self.assertEqual(migrated["repo_id"], expected)
+            self.assertEqual(retried["repo_id"], expected)
+            persisted = restored.jobs_file.read_text(encoding="utf-8")
+            self.assertIn(expected, persisted)
+            self.assertNotIn("Systran/faster-whisper-large-v3-turbo", persisted)
 
     def test_partial_file_resumes_with_http_range(self) -> None:
         class FakeResponse:

@@ -15,7 +15,7 @@ import httpx
 
 
 MODEL_CATALOG: tuple[dict[str, Any], ...] = (
-    {"id": "large-v3-turbo", "repo_id": "Systran/faster-whisper-large-v3-turbo", "label": "large-v3-turbo", "size_bytes": 2_620_000_000},
+    {"id": "large-v3-turbo", "repo_id": "dropbox-dash/faster-whisper-large-v3-turbo", "label": "large-v3-turbo", "size_bytes": 1_621_665_983},
     {"id": "large-v3", "repo_id": "Systran/faster-whisper-large-v3", "label": "large-v3", "size_bytes": 3_220_000_000},
     {"id": "medium", "repo_id": "Systran/faster-whisper-medium", "label": "medium", "size_bytes": 1_530_000_000},
     {"id": "small", "repo_id": "Systran/faster-whisper-small", "label": "small", "size_bytes": 520_000_000},
@@ -250,6 +250,8 @@ class WorkerModelService:
                 catalog = MODEL_BY_ID.get(model_id)
                 if not catalog:
                     continue
+                if job.get("repo_id") != catalog["repo_id"]:
+                    changed = True
                 job["repo_id"] = catalog["repo_id"]
                 if str(job.get("state")) not in {"completed", "cancelled"}:
                     job["staging_dir"] = str(self.download_dir / f"{model_id}-{job_id}.partial")
@@ -643,6 +645,8 @@ class WorkerModelService:
                 raise KeyError(job_id)
             if self._jobs[job_id].get("state") not in {"paused", "pausing", "failed"}:
                 raise ValueError("当前下载状态不能继续")
+            model_id = str(self._jobs[job_id].get("model_id") or "")
+            self._jobs[job_id]["repo_id"] = self._catalog_item(model_id)["repo_id"]
             control.cancel.clear()
             control.pause.clear()
             self._jobs[job_id]["state"] = "downloading"

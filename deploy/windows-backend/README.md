@@ -92,7 +92,7 @@ Useful links:
 
 - https://github.com/SYSTRAN/faster-whisper
 - https://huggingface.co/Systran/faster-whisper-large-v3
-- https://huggingface.co/Systran/faster-whisper-large-v3-turbo
+- https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo
 
 ## Media path boundary
 

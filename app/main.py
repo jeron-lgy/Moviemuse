@@ -437,7 +437,7 @@ def whisper_model_options() -> list[dict[str, str]]:
             "id": "large-v3-turbo",
             "name": "large-v3-turbo",
             "note": "速度更快，适合批量补字幕时优先尝试。",
-            "url": "https://huggingface.co/Systran/faster-whisper-large-v3-turbo",
+            "url": "https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo",
         },
         {
             "id": "medium",
