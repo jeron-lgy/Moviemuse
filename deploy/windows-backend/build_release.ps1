@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v2.1.0",
+    [string]$Version = "v2.2.1",
     [string]$PythonVersion = "3.12.10"
 )
 
@@ -19,6 +19,11 @@ $archivePath = "$packageRoot.zip"
 $pythonArchive = Join-Path $cacheRoot "python-$PythonVersion-embed-amd64.zip"
 $pipZipApp = Join-Path $cacheRoot "pip.pyz"
 $requirementsFile = Join-Path $repoRoot "requirements-windows-worker.lock.txt"
+$desktopRequirementsFile = Join-Path $repoRoot "requirements-windows-desktop-build.lock.txt"
+$desktopLauncherSource = Join-Path $repoRoot "deploy\windows-backend\desktop_launcher.py"
+$desktopBuildRoot = Join-Path $outputRoot "_desktop-build"
+$desktopBuildVenv = Join-Path $desktopBuildRoot "venv"
+$desktopBuildPython = Join-Path $desktopBuildVenv "Scripts\python.exe"
 $pythonVersionParts = $PythonVersion.Split('.')
 if ($pythonVersionParts.Count -lt 2) {
     throw "PythonVersion must look like 3.12.10."
@@ -131,6 +136,80 @@ if (-not (Test-Path -LiteralPath (Join-Path $workerUiSource "index.html") -PathT
 }
 Copy-Item -LiteralPath $workerUiSource -Destination (Join-Path $packageRoot "worker-ui") -Recurse -Force
 
+Write-Host "Building native MovieMuse Worker desktop window..."
+if (-not (Test-Path -LiteralPath $desktopBuildPython -PathType Leaf)) {
+    New-Item -ItemType Directory -Path $desktopBuildRoot -Force | Out-Null
+    & py.exe -3.13 -m venv $desktopBuildVenv
+    if ($LASTEXITCODE -ne 0) {
+        throw "Desktop launcher build environment creation failed with exit code $LASTEXITCODE."
+    }
+}
+& $desktopBuildPython -m pip install `
+    --disable-pip-version-check `
+    --quiet `
+    -r $desktopRequirementsFile
+if ($LASTEXITCODE -ne 0) {
+    throw "Desktop launcher build dependency installation failed with exit code $LASTEXITCODE."
+}
+
+$numericVersion = $Version.TrimStart('v').Split('-', 2)[0].Split('.', 3)
+$versionTuple = "$([int]$numericVersion[0]), $([int]$numericVersion[1]), $([int]$numericVersion[2]), 0"
+$desktopVersionFile = Join-Path $desktopBuildRoot "MovieMuseWorker-version.txt"
+@"
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=($versionTuple),
+    prodvers=($versionTuple),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '080404B0',
+        [StringStruct('CompanyName', 'MovieMuse'),
+         StringStruct('FileDescription', 'MovieMuse Windows Worker'),
+         StringStruct('FileVersion', '$($Version.TrimStart('v'))'),
+         StringStruct('InternalName', 'MovieMuseWorker'),
+         StringStruct('LegalCopyright', 'MovieMuse'),
+         StringStruct('OriginalFilename', 'MovieMuseWorker.exe'),
+         StringStruct('ProductName', 'MovieMuse Worker'),
+         StringStruct('ProductVersion', '$($Version.TrimStart('v'))')])
+    ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
+"@ | Set-Content -LiteralPath $desktopVersionFile -Encoding UTF8
+
+$desktopWorkRoot = Join-Path $desktopBuildRoot "work"
+$desktopSpecRoot = Join-Path $desktopBuildRoot "spec"
+New-Item -ItemType Directory -Path $desktopWorkRoot -Force | Out-Null
+New-Item -ItemType Directory -Path $desktopSpecRoot -Force | Out-Null
+& $desktopBuildPython -m PyInstaller `
+    --noconfirm `
+    --clean `
+    --onefile `
+    --windowed `
+    --noupx `
+    --name MovieMuseWorker `
+    --icon (Join-Path $repoRoot "app\static\icons\favicon.ico") `
+    --version-file $desktopVersionFile `
+    --hidden-import webview.platforms.edgechromium `
+    --distpath $packageRoot `
+    --workpath $desktopWorkRoot `
+    --specpath $desktopSpecRoot `
+    $desktopLauncherSource
+if ($LASTEXITCODE -ne 0) {
+    throw "Desktop launcher build failed with exit code $LASTEXITCODE."
+}
+if (-not (Test-Path -LiteralPath (Join-Path $packageRoot "MovieMuseWorker.exe") -PathType Leaf)) {
+    throw "Desktop launcher build did not produce MovieMuseWorker.exe."
+}
+
 $modelRoot = Join-Path $packageRoot "data\local-backend\whisper-models"
 New-Item -ItemType Directory -Path $modelRoot -Force | Out-Null
 @"
@@ -147,14 +226,13 @@ MovieMuse Windows Worker $Version
 ================================
 
 1. Double-click:
-   start_windows_backend.bat
+   MovieMuseWorker.exe
 
-2. Open the local Worker UI:
-   http://127.0.0.1:18181/worker
+2. The Worker UI opens in its own desktop window. No command window or external browser is required.
 
 3. Download or verify Whisper model files in the Worker UI.
 
-4. The console window prints the LAN URL, for example:
+4. The LAN URL uses port 18181, for example:
    http://192.168.x.x:18181
 
 5. Enter that URL in the MovieMuse Web console.
@@ -172,6 +250,10 @@ Defaults:
   PORT=18181
 
 This package includes portable Python and Windows worker dependencies. Whisper models are not included.
+
+If Microsoft Edge WebView2 Runtime is missing, install it from Microsoft and launch MovieMuseWorker.exe again.
+
+The BAT files are retained only for command-line troubleshooting.
 "@ | Set-Content -LiteralPath (Join-Path $packageRoot "README-WINDOWS-WORKER.txt") -Encoding UTF8
 
 $commit = (git -C $repoRoot rev-parse HEAD).Trim()
@@ -183,6 +265,8 @@ source_commit=$commit
 source_dirty=$sourceDirty
 python=$PythonVersion
 requirements_sha256=$requirementsHash
+desktop_launcher=MovieMuseWorker.exe
+desktop_runtime=WebView2
 "@ | Set-Content -LiteralPath (Join-Path $packageRoot "BUILD-INFO.txt") -Encoding ASCII
 
 $forbidden = @(Get-ChildItem -LiteralPath $packageRoot -Recurse -File -Force | Where-Object {

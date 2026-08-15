@@ -4,7 +4,17 @@ This machine runs Whisper on the local GPU and exposes the API used by the Unrai
 
 ## Start
 
-Double click from the project root:
+The portable release uses a native desktop window. Extract the full zip and double-click:
+
+```text
+MovieMuseWorker.exe
+```
+
+The launcher silently starts the local FastAPI worker and hosts the existing Vue Worker UI in Microsoft Edge WebView2. It does not open a command window or an external browser. Closing the desktop window also stops the backend process started by that window.
+
+If a compatible MovieMuse Worker is already listening on port 18181, the desktop window connects to it instead of attempting a duplicate start. If another application owns the port, the desktop window shows a readable error page.
+
+For source-tree development only, double click from the project root:
 
 ```text
 start_windows_backend.bat
@@ -28,6 +38,8 @@ $env:SUBTITLE_PATH_MAP=''
 ```
 
 `start_windows_backend.bat` will create `.venv` and install `requirements.txt` automatically when dependencies are missing.
+
+The release contains no Whisper model weights. Models can be downloaded and verified from the desktop model page after the Worker starts.
 
 The recommended path mapping is controlled by the Unraid console through `SUBTITLE_PROXY_PATH_MAP`, for example:
 
@@ -92,10 +104,10 @@ Uploaded videos are limited to 8 GiB by default. Override `SUBTITLE_UPLOAD_MAX_B
 
 ## Build the portable release
 
-From the repository root:
+From the repository root on Windows with Python 3.13 available for the desktop-shell build:
 
 ```powershell
-.\deploy\windows-backend\build_release.ps1 -Version v2.1.0
+.\deploy\windows-backend\build_release.ps1 -Version v2.2.1
 ```
 
-The script creates a clean portable Python package and zip under `dist/`. It copies only tracked application files and rejects SQLite databases, settings, logs, credentials, and Whisper model files.
+The script creates `MovieMuseWorker.exe`, a clean portable Python runtime, and a zip under `dist/`. It copies only tracked application files and rejects SQLite databases, settings, logs, credentials, and Whisper model files.

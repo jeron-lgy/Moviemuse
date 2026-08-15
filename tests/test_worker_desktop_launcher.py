@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+from unittest import TestCase, mock
+
+
+MODULE_PATH = Path(__file__).resolve().parents[1] / "deploy" / "windows-backend" / "desktop_launcher.py"
+SPEC = importlib.util.spec_from_file_location("worker_desktop_launcher", MODULE_PATH)
+assert SPEC is not None and SPEC.loader is not None
+launcher = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(launcher)
+
+
+class WorkerDesktopLauncherTests(TestCase):
+    def test_configured_port_falls_back_for_invalid_values(self) -> None:
+        with mock.patch.dict(os.environ, {"PORT": "invalid"}):
+            self.assertEqual(launcher.configured_port(), 18181)
+        with mock.patch.dict(os.environ, {"PORT": "70000"}):
+            self.assertEqual(launcher.configured_port(), 18181)
+
+    def test_backend_environment_keeps_controller_authority(self) -> None:
+        root = Path("C:/MovieMuse-Worker")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            env = launcher._backend_environment(root, 18184)
+        self.assertEqual(env["COMPUTE_NODE_ONLY"], "1")
+        self.assertEqual(env["HOST"], "0.0.0.0")
+        self.assertEqual(env["PORT"], "18184")
+        self.assertEqual(env["WHISPER_MODEL"], "large-v3-turbo")
+        self.assertTrue(env["WHISPER_MODEL_DIR"].endswith("whisper-models"))
+
+    def test_error_page_escapes_runtime_details(self) -> None:
+        page = launcher._error_html("<failed>", "token=<secret>")
+        self.assertIn("&lt;failed&gt;", page)
+        self.assertIn("token=&lt;secret&gt;", page)
+        self.assertNotIn("token=<secret>", page)
+
+    def test_worker_url_never_enables_demo_mode(self) -> None:
+        self.assertEqual(launcher.worker_url(18181), "http://127.0.0.1:18181/worker")
+        self.assertNotIn("demo", launcher.worker_url(18181))
+
+    def test_worker_status_accepts_worker_started_before_runtime_switch(self) -> None:
+        payload = {
+            "status": "ok",
+            "hostname": "WINDOWS-WORKER",
+            "hardware": {"gpus": []},
+            "effective_config": {"source": "controller"},
+        }
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = __import__("json").dumps(payload).encode("utf-8")
+        response.__enter__.return_value = response
+        with mock.patch.object(launcher._url_opener, "open", return_value=response):
+            self.assertEqual(launcher._worker_status(18181), payload)

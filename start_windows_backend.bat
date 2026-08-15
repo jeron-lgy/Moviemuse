@@ -3,6 +3,11 @@ setlocal
 
 cd /d "%~dp0"
 
+if exist "MovieMuseWorker.exe" (
+  start "" "%~dp0MovieMuseWorker.exe"
+  exit /b 0
+)
+
 if "%WHISPER_MODEL%"=="" set "WHISPER_MODEL=large-v3-turbo"
 if "%WHISPER_MODEL_DIR%"=="" set "WHISPER_MODEL_DIR=%CD%\data\local-backend\whisper-models"
 if "%WHISPER_DEVICE%"=="" set "WHISPER_DEVICE=cuda"
