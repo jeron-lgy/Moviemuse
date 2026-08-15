@@ -144,6 +144,7 @@ async function checkVersions(force = true, silent = false) {
 const activities = computed(() => status.value?.activities || [])
 const computeEnabled = computed(() => status.value?.compute_enabled !== false)
 const softwareUpdate = computed(() => status.value?.software_update || {})
+const gpuRuntime = computed(() => status.value?.gpu_runtime || {})
 const modelRecommendation = computed(() => modelData.value?.recommendation || status.value?.model_recommendation || {})
 const currentJobs = computed(() => activities.value.filter(item => running.has(item.status) || waiting.has(item.status)).slice(0, 3))
 const activeDownload = computed(() => (modelData.value?.downloads || []).find(item => !['completed', 'failed', 'cancelled'].includes(item.state)))
@@ -174,6 +175,40 @@ async function toggleRuntime() {
   } finally {
     runtimeBusy.value = false
   }
+}
+
+async function installGpuRuntime() {
+  if (demo) { notice.value = '演示模式：不会下载 GPU 运行环境'; return }
+  if (gpuRuntime.value.status === 'installing') return
+  const downloadSize = bytes(gpuRuntime.value.estimated_download_bytes || 1240400000)
+  if (!confirm(`将下载约 ${downloadSize} 的 NVIDIA GPU 运行环境，安装后需要重启 MovieMuse Worker。是否继续？`)) return
+  try {
+    const result = await request('/api/worker/gpu-runtime/install', { method: 'POST' })
+    status.value = { ...status.value, gpu_runtime: result }
+    notice.value = 'GPU 运行环境已开始下载，可以留在此页面查看状态'
+  } catch (error) {
+    notice.value = error.message
+  }
+}
+
+function gpuRuntimeSource(source) {
+  return ({ local: 'Worker 本地运行库', bundled: '安装包内置运行库', system: 'Windows 系统运行库', mixed: '可用运行库组合' })[source] || '尚未安装'
+}
+
+function gpuRuntimeTitle(runtime) {
+  if (runtime.status === 'ready') return 'GPU 运行环境已就绪'
+  if (runtime.status === 'installing') return '正在安装 GPU 运行环境'
+  if (runtime.status === 'installed_restart_required') return '安装完成，需要重启'
+  if (runtime.status === 'failed') return 'GPU 运行环境安装失败'
+  return '需要安装 GPU 运行环境'
+}
+
+function gpuRuntimeMessage(runtime) {
+  if (runtime.status === 'ready') return `${gpuRuntimeSource(runtime.source)} · CUDA 12 / cuDNN 9 可用`
+  if (runtime.status === 'installing') return runtime.job?.message || '正在下载 cuBLAS 与 cuDNN'
+  if (runtime.status === 'installed_restart_required') return '请关闭当前窗口，再重新打开 MovieMuseWorker.exe'
+  if (runtime.status === 'failed') return runtime.job?.error || '请检查网络后重新尝试'
+  return `核心安装包不包含大型 NVIDIA 运行库，首次使用 GPU 识别前需下载约 ${bytes(runtime.estimated_download_bytes || 1240400000)}`
 }
 const filteredActivities = computed(() => activities.value.filter(item => {
   if (filter.value === 'all') return true
@@ -361,6 +396,18 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <section v-else-if="page === 'models'" class="page models-page">
         <div class="page-title page-title-actions"><h1>Whisper 模型</h1><button class="secondary compact" :disabled="versionBusy" @click="checkVersions(true)"><RefreshCw :size="16" :class="{ spinning: versionBusy }" />{{ versionBusy ? '检查中' : '检查模型与软件更新' }}</button></div>
         <div class="storage-line"><HardDrive :size="18" /><span>存储空间</span><b>总计 {{ bytes(modelData?.storage?.total_bytes) }}</b><i /><b>已用 {{ bytes(modelData?.storage?.used_bytes) }} ({{ percent((modelData?.storage?.used_bytes || 0) / (modelData?.storage?.total_bytes || 1) * 100) }})</b><i /><b>可用 {{ bytes(modelData?.storage?.free_bytes) }}</b></div>
+        <article class="card gpu-runtime-card" :class="`runtime-${gpuRuntime.status || 'missing'}`">
+          <span class="gpu-runtime-icon"><Cpu v-if="gpuRuntime.status !== 'installing'" :size="22" /><RefreshCw v-else class="spinning" :size="22" /></span>
+          <div class="gpu-runtime-copy"><label>NVIDIA 运行环境</label><strong>{{ gpuRuntimeTitle(gpuRuntime) }}</strong><p>{{ gpuRuntimeMessage(gpuRuntime) }}</p></div>
+          <div class="gpu-runtime-meta">
+            <label>{{ gpuRuntime.status === 'ready' ? '运行库来源' : '安装后占用' }}</label>
+            <strong>{{ gpuRuntime.status === 'ready' ? gpuRuntimeSource(gpuRuntime.source) : bytes(gpuRuntime.estimated_installed_bytes || 1826900000) }}</strong>
+          </div>
+          <button v-if="['missing','failed'].includes(gpuRuntime.status || 'missing')" class="primary compact" :disabled="!gpuRuntime.installable" @click="installGpuRuntime"><Download :size="17" />{{ gpuRuntime.status === 'failed' ? '重新安装' : '安装运行环境' }}</button>
+          <span v-else-if="gpuRuntime.status === 'installing'" class="runtime-state">请勿关闭窗口</span>
+          <span v-else-if="gpuRuntime.status === 'installed_restart_required'" class="runtime-state restart">重新打开后生效</span>
+          <span v-else class="runtime-state ready"><CheckCircle2 :size="17" />可用于 Whisper GPU 识别</span>
+        </article>
         <article class="card recommendation-card">
           <span class="recommendation-icon"><Cpu :size="22" /></span>
           <div><label>显卡推荐</label><strong>{{ modelRecommendation.gpu_name || '未检测到 NVIDIA GPU' }}<small v-if="modelRecommendation.memory_total_mb"> · {{ modelSize(modelRecommendation.memory_total_mb * 1048576) }} 显存</small></strong><p>{{ modelRecommendation.reason || '正在检测显卡和显存信息' }}</p></div>

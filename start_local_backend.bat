@@ -33,6 +33,9 @@ if "%PYTHON_EXE%"=="" (
 if exist ".venv\Lib\site-packages\nvidia\cublas\bin" set "PATH=%CD%\.venv\Lib\site-packages\nvidia\cublas\bin;%PATH%"
 if exist ".venv\Lib\site-packages\nvidia\cudnn\bin" set "PATH=%CD%\.venv\Lib\site-packages\nvidia\cudnn\bin;%PATH%"
 if exist ".venv\Lib\site-packages\nvidia\cuda_nvrtc\bin" set "PATH=%CD%\.venv\Lib\site-packages\nvidia\cuda_nvrtc\bin;%PATH%"
+if exist "%APP_DATA_DIR%\gpu-runtime\nvidia\cublas\bin" set "PATH=%APP_DATA_DIR%\gpu-runtime\nvidia\cublas\bin;%PATH%"
+if exist "%APP_DATA_DIR%\gpu-runtime\nvidia\cudnn\bin" set "PATH=%APP_DATA_DIR%\gpu-runtime\nvidia\cudnn\bin;%PATH%"
+if exist "%APP_DATA_DIR%\gpu-runtime\nvidia\cuda_nvrtc\bin" set "PATH=%APP_DATA_DIR%\gpu-runtime\nvidia\cuda_nvrtc\bin;%PATH%"
 set "PORTABLE_DEPS_REL="
 if exist "python\current-deps-path.txt" set /p PORTABLE_DEPS_REL=<"python\current-deps-path.txt"
 if not "%PORTABLE_DEPS_REL%"=="" (

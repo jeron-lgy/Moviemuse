@@ -53,6 +53,7 @@ from .subtitle_service import (
     translation_source_text,
 )
 from .worker_service import WorkerModelService, WorkerRuntimeControl, whisper_model_recommendation
+from .worker_gpu_runtime_service import WorkerGpuRuntimeService
 from .worker_update_service import WorkerSoftwareUpdateService
 
 
@@ -899,6 +900,7 @@ subtitle_service: SubtitleService | None = None
 worker_model_service: WorkerModelService | None = None
 worker_runtime_control = WorkerRuntimeControl()
 worker_software_update_service: WorkerSoftwareUpdateService | None = None
+worker_gpu_runtime_service: WorkerGpuRuntimeService | None = None
 
 
 class SubtitleJobCreate(BaseModel):
@@ -948,6 +950,19 @@ def get_worker_software_update_service() -> WorkerSoftwareUpdateService:
     ):
         worker_software_update_service = WorkerSoftwareUpdateService(current_version, cache_path)
     return worker_software_update_service
+
+
+def get_worker_gpu_runtime_service() -> WorkerGpuRuntimeService:
+    global worker_gpu_runtime_service
+    _, _, data_dir = settings()
+    package_root = BASE_DIR.parent
+    if (
+        worker_gpu_runtime_service is None
+        or worker_gpu_runtime_service.data_dir != data_dir.resolve()
+        or worker_gpu_runtime_service.package_root != package_root.resolve()
+    ):
+        worker_gpu_runtime_service = WorkerGpuRuntimeService(data_dir, package_root)
+    return worker_gpu_runtime_service
 
 
 def reset_subtitle_service_if_idle() -> bool:
@@ -2137,6 +2152,7 @@ def local_node_status() -> dict[str, object]:
             "platform": platform.platform(),
         },
         "model_recommendation": whisper_model_recommendation(gpus),
+        "gpu_runtime": get_worker_gpu_runtime_service().status(),
         "software_update": get_worker_software_update_service().status(),
         "jobs": {
             "total": len(jobs),
@@ -2287,6 +2303,7 @@ def worker_console_payload() -> dict[str, Any]:
             "gpus": gpus,
         },
         "model_recommendation": whisper_model_recommendation(gpus),
+        "gpu_runtime": get_worker_gpu_runtime_service().status(),
         "software_update": get_worker_software_update_service().status(),
         "storage": model_service.storage(),
         "effective_config": {
@@ -3451,6 +3468,21 @@ def api_worker_software_update() -> dict[str, Any]:
     return get_worker_software_update_service().status()
 
 
+@app.get("/api/worker/gpu-runtime")
+def api_worker_gpu_runtime() -> dict[str, Any]:
+    return get_worker_gpu_runtime_service().status()
+
+
+@app.post("/api/worker/gpu-runtime/install", dependencies=[Depends(require_worker_model_access)])
+def api_worker_install_gpu_runtime() -> dict[str, Any]:
+    try:
+        return get_worker_gpu_runtime_service().start_install()
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/worker/software-update/check", dependencies=[Depends(require_worker_model_access)])
 def api_worker_check_software_update(force: bool = False) -> dict[str, Any]:
     return get_worker_software_update_service().check(force=force)
@@ -3552,6 +3584,7 @@ def api_worker_diagnostics() -> dict[str, Any]:
         "runtime_changed_at": payload["runtime_changed_at"],
         "build_version": payload["build_version"],
         "software_update": payload["software_update"],
+        "gpu_runtime": payload["gpu_runtime"],
         "model_recommendation": payload["model_recommendation"],
         "uptime_seconds": payload["uptime_seconds"],
         "hardware": payload["hardware"],

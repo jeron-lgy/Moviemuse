@@ -102,7 +102,11 @@ def _backend_environment(root: Path, port: int) -> dict[str, str]:
     env["PORT"] = str(port)
     env["PYTHONUNBUFFERED"] = "1"
 
+    local_gpu_runtime = data_root / "gpu-runtime"
     nvidia_bins = [
+        local_gpu_runtime / "nvidia" / "cublas" / "bin",
+        local_gpu_runtime / "nvidia" / "cudnn" / "bin",
+        local_gpu_runtime / "nvidia" / "cuda_nvrtc" / "bin",
         root / "python" / "Lib" / "site-packages" / "nvidia" / "cublas" / "bin",
         root / "python" / "Lib" / "site-packages" / "nvidia" / "cudnn" / "bin",
         root / "python" / "Lib" / "site-packages" / "nvidia" / "cuda_nvrtc" / "bin",

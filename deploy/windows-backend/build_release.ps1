@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v2.2.1",
+    [string]$Version = "v2.3.0",
     [string]$PythonVersion = "3.12.10"
 )
 
@@ -19,6 +19,7 @@ $archivePath = "$packageRoot.zip"
 $pythonArchive = Join-Path $cacheRoot "python-$PythonVersion-embed-amd64.zip"
 $pipZipApp = Join-Path $cacheRoot "pip.pyz"
 $requirementsFile = Join-Path $repoRoot "requirements-windows-worker.lock.txt"
+$gpuRequirementsFile = Join-Path $repoRoot "requirements-windows-worker-gpu.lock.txt"
 $desktopRequirementsFile = Join-Path $repoRoot "requirements-windows-desktop-build.lock.txt"
 $desktopLauncherSource = Join-Path $repoRoot "deploy\windows-backend\desktop_launcher.py"
 $desktopBuildRoot = Join-Path $outputRoot "_desktop-build"
@@ -99,6 +100,7 @@ $rootFiles = @(
     "allow_windows_backend_firewall.bat"
     "install_windows_worker.bat"
     "requirements-windows-worker.lock.txt"
+    "requirements-windows-worker-gpu.lock.txt"
     "requirements.txt"
     "run_worker.py"
     "start_local_backend.bat"
@@ -230,12 +232,16 @@ MovieMuse Windows Worker $Version
 
 2. The Worker UI opens in its own desktop window. No command window or external browser is required.
 
-3. Download or verify Whisper model files in the Worker UI.
+3. Open the model page. If no compatible CUDA 12 / cuDNN 9 runtime is detected,
+   use "Install GPU runtime" once. The download is about 1.2 GB and is stored in
+   data\local-backend\gpu-runtime. Restart MovieMuseWorker.exe after installation.
 
-4. The LAN URL uses port 18181, for example:
+4. Download or verify Whisper model files in the Worker UI.
+
+5. The LAN URL uses port 18181, for example:
    http://192.168.x.x:18181
 
-5. Enter that URL in the MovieMuse Web console.
+6. Enter that URL in the MovieMuse Web console.
    Configure the path map, for example /media=\\NAS\media.
 
 Compute settings and model activation remain controlled by MovieMuse.
@@ -249,7 +255,9 @@ Defaults:
   WHISPER_COMPUTE_TYPE=float16
   PORT=18181
 
-This package includes portable Python and Windows worker dependencies. Whisper models are not included.
+This lightweight core package includes portable Python and Worker dependencies.
+Large NVIDIA cuBLAS/cuDNN libraries and Whisper models are not included. If compatible
+GPU runtime libraries already exist on Windows, the Worker reuses them instead of downloading copies.
 
 If Microsoft Edge WebView2 Runtime is missing, install it from Microsoft and launch MovieMuseWorker.exe again.
 
@@ -259,12 +267,15 @@ The BAT files are retained only for command-line troubleshooting.
 $commit = (git -C $repoRoot rev-parse HEAD).Trim()
 $sourceDirty = if (@(git -C $repoRoot status --porcelain).Count -gt 0) { "true" } else { "false" }
 $requirementsHash = (Get-FileHash -LiteralPath $requirementsFile -Algorithm SHA256).Hash.ToLowerInvariant()
+$gpuRequirementsHash = (Get-FileHash -LiteralPath $gpuRequirementsFile -Algorithm SHA256).Hash.ToLowerInvariant()
 @"
 version=$Version
 source_commit=$commit
 source_dirty=$sourceDirty
 python=$PythonVersion
 requirements_sha256=$requirementsHash
+gpu_requirements_sha256=$gpuRequirementsHash
+package_flavor=lightweight-online
 desktop_launcher=MovieMuseWorker.exe
 desktop_runtime=WebView2
 "@ | Set-Content -LiteralPath (Join-Path $packageRoot "BUILD-INFO.txt") -Encoding ASCII
@@ -301,6 +312,9 @@ try {
         }
         if (-not (Test-Path -LiteralPath (Join-Path $packageRoot "worker-ui\index.html") -PathType Leaf)) {
             throw "Worker UI is missing from the release package."
+        }
+        if (Test-Path -LiteralPath (Join-Path $sitePackages "nvidia")) {
+            throw "The lightweight release unexpectedly contains bundled NVIDIA runtime libraries."
         }
     } finally {
         [Environment]::SetEnvironmentVariable("APP_DATA_DIR", $previousAppDataDir, "Process")

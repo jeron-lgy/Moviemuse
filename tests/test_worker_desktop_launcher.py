@@ -30,6 +30,19 @@ class WorkerDesktopLauncherTests(TestCase):
         self.assertEqual(env["WHISPER_MODEL"], "large-v3-turbo")
         self.assertTrue(env["WHISPER_MODEL_DIR"].endswith("whisper-models"))
 
+    def test_backend_environment_loads_downloaded_gpu_runtime(self) -> None:
+        root = Path("C:/MovieMuse-Worker")
+        data_root = Path("C:/MovieMuse-Data")
+        cublas = data_root / "gpu-runtime" / "nvidia" / "cublas" / "bin"
+        cudnn = data_root / "gpu-runtime" / "nvidia" / "cudnn" / "bin"
+        with (
+            mock.patch.dict(os.environ, {"APP_DATA_DIR": str(data_root), "PATH": "C:/Windows/System32"}, clear=True),
+            mock.patch.object(Path, "is_dir", autospec=True, side_effect=lambda path: path in {cublas, cudnn}),
+        ):
+            env = launcher._backend_environment(root, 18181)
+        path_items = env["PATH"].split(os.pathsep)
+        self.assertEqual(path_items[:2], [str(cublas), str(cudnn)])
+
     def test_error_page_escapes_runtime_details(self) -> None:
         page = launcher._error_html("<failed>", "token=<secret>")
         self.assertIn("&lt;failed&gt;", page)

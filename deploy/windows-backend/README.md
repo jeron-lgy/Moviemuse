@@ -41,6 +41,8 @@ $env:SUBTITLE_PATH_MAP=''
 
 The release contains no Whisper model weights. Models can be downloaded and verified from the desktop model page after the Worker starts.
 
+Starting with v2.3.0, the default release is a lightweight online package. It also leaves the large NVIDIA cuBLAS and cuDNN runtime libraries out of the zip. The model page detects compatible CUDA 12 / cuDNN 9 DLLs already available to Windows and reuses them. If they are missing, click **安装运行环境** once; the Worker downloads about 1.2 GB into `data\local-backend\gpu-runtime` and asks you to restart the desktop app. This keeps application updates small while Whisper models and GPU libraries remain independently replaceable.
+
 The recommended path mapping is controlled by the Unraid console through `SUBTITLE_PROXY_PATH_MAP`, for example:
 
 ```yaml
