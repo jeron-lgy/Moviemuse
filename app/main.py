@@ -64,6 +64,9 @@ WORKER_UI_DIST = next(
     BASE_DIR.parent / "frontend" / "worker-dist",
 )
 PROCESS_STARTED_AT = time.time()
+WINDOWS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+WINDOWS_CPU_TIMES_LOCK = threading.Lock()
+WINDOWS_CPU_TIMES_PREVIOUS: tuple[int, int, int] | None = None
 SUBTITLE_FILE_KINDS = {"original_srt", "translated_srt", "bilingual_srt", "original_vtt", "translated_vtt"}
 SUBTITLE_REMOTE_JOBS_CACHE_FILE = "subtitle_remote_jobs_cache.json"
 
@@ -1448,6 +1451,7 @@ def gpu_summary() -> list[dict[str, object]]:
             errors="replace",
             timeout=4,
             check=True,
+            creationflags=WINDOWS_CREATE_NO_WINDOW,
         )
     except Exception:
         return []
@@ -1942,6 +1946,7 @@ def run_transcode_job_background(job_id: str) -> None:
             command,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            creationflags=WINDOWS_CREATE_NO_WINDOW,
         )
         chunks: queue.Queue[str | None] = queue.Queue()
         if process.stderr:
@@ -2191,21 +2196,53 @@ def offline_backend_status(error: str) -> dict[str, object]:
     }
 
 
+def cpu_usage_from_system_times(
+    previous: tuple[int, int, int],
+    current: tuple[int, int, int],
+) -> int:
+    idle_delta = current[0] - previous[0]
+    kernel_delta = current[1] - previous[1]
+    user_delta = current[2] - previous[2]
+    total_delta = kernel_delta + user_delta
+    if total_delta <= 0:
+        return 0
+    busy_delta = max(0, total_delta - idle_delta)
+    return max(0, min(100, round(busy_delta / total_delta * 100)))
+
+
+def windows_system_cpu_times() -> tuple[int, int, int] | None:
+    try:
+        import ctypes
+
+        class FileTime(ctypes.Structure):
+            _fields_ = [("low", ctypes.c_ulong), ("high", ctypes.c_ulong)]
+
+        idle = FileTime()
+        kernel = FileTime()
+        user = FileTime()
+        if not ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+        ):
+            return None
+
+        def value(item: FileTime) -> int:
+            return (int(item.high) << 32) | int(item.low)
+
+        return value(idle), value(kernel), value(user)
+    except Exception:
+        return None
+
+
 def cpu_usage_percent() -> int:
+    global WINDOWS_CPU_TIMES_PREVIOUS
     if os.name == "nt":
-        try:
-            result = subprocess.run(
-                ["wmic", "cpu", "get", "LoadPercentage", "/value"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=True,
-            )
-            match = re.search(r"LoadPercentage=(\d+)", result.stdout)
-            if match:
-                return max(0, min(100, int(match.group(1))))
-        except Exception:
+        current = windows_system_cpu_times()
+        if current is None:
             return 0
+        with WINDOWS_CPU_TIMES_LOCK:
+            previous = WINDOWS_CPU_TIMES_PREVIOUS
+            WINDOWS_CPU_TIMES_PREVIOUS = current
+        return cpu_usage_from_system_times(previous, current) if previous else 0
     try:
         load = os.getloadavg()[0]
         return max(0, min(100, round(load / max(1, os.cpu_count() or 1) * 100)))
@@ -10225,6 +10262,7 @@ def run_ffprobe(path: Path) -> dict[str, Any]:
         errors="replace",
         timeout=30,
         check=True,
+        creationflags=WINDOWS_CREATE_NO_WINDOW,
     )
     return json.loads(result.stdout or "{}")
 

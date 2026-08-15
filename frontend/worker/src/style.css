@@ -36,6 +36,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .brand strong { color: #f4a8b3; font-weight: 700; }.brand span { color: #a9a9b1; font-weight: 600; margin-left: -3px; }
 .top-divider { width: 1px; height: 21px; background: #3a3c43; }
 .online { display: flex; align-items: center; gap: 8px; font-weight: 600; }.online i { width: 10px; height: 10px; background: var(--green); border-radius: 50%; box-shadow: 0 0 10px #63c97855; }
+.online.connecting { color: var(--muted); }.online.connecting i { background: var(--blue); box-shadow: 0 0 10px #6fa8ee55; }
 .online.offline { color: var(--red); }.online.offline i { background: var(--red); box-shadow: 0 0 10px #ff5c6655; }
 .hostname, .managed { color: var(--muted); font-size: 13px; }.managed { margin-left: auto; display: flex; gap: 9px; align-items: center; }
 .runtime-toggle { min-width: 102px; height: 34px; padding: 0 13px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid #7a3d48; border-radius: 7px; color: #ff9cab; background: #4c283055; cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap; }.runtime-toggle:hover { border-color: var(--accent); background: #5b2d375f; }.runtime-toggle.stopped { color: #a5e6b1; border-color: #3f7650; background: #25442d66; }.runtime-toggle.stopped:hover { border-color: var(--green); background: #2d523766; }

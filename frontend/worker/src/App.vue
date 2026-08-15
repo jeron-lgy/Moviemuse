@@ -314,7 +314,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <strong>MovieMuse</strong><span>Worker</span>
       </div>
       <div class="top-divider" />
-      <div class="online" :class="{ offline: !connected }"><i /> {{ connected ? '在线' : '连接异常' }}</div>
+      <div class="online" :class="{ offline: !connected && !loading, connecting: loading }"><i /> {{ loading ? '正在连接' : connected ? '在线' : '连接异常' }}</div>
       <div class="top-divider" />
       <div class="hostname">主机名： {{ status?.hostname || '正在连接...' }}</div>
       <button class="runtime-toggle" :class="{ stopped: !computeEnabled }" :disabled="runtimeBusy || !connected" :title="computeEnabled ? '关闭后不再接收新任务，当前任务会继续完成' : '启动后恢复接收新任务'" @click="toggleRuntime">
@@ -385,7 +385,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
 
         <article class="card diagnostic-card">
           <h2>诊断摘要</h2>
-          <div><label>控制端连接</label><strong class="ok"><CheckCircle2 :size="18" />已连接</strong></div>
+          <div><label>控制端连接</label><strong class="ok"><CheckCircle2 :size="18" />{{ loading ? '正在连接' : connected ? '已连接' : '连接异常' }}</strong></div>
           <div><label>最后错误</label><strong><CircleMinus :size="18" />{{ status?.last_error ? '有异常' : '无异常' }}</strong></div>
           <div class="software-version"><label>Worker 版本</label><strong>{{ status?.build_version || 'dev' }}</strong><small :class="{ update: softwareUpdate.update_available, error: softwareUpdate.version_status === 'check_failed' }">{{ softwareVersionText(softwareUpdate.version_status) }}</small><a v-if="softwareUpdate.update_available && softwareUpdate.release_url" :href="softwareUpdate.release_url" target="_blank" rel="noreferrer">查看新版 <ExternalLink :size="12" /></a></div>
           <div><label>诊断信息</label><button class="mini" @click="copyDiagnostics"><Copy :size="16" />复制诊断信息</button></div>
