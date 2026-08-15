@@ -57,8 +57,8 @@
 
       <div class="toolbar">
         <div class="segmented">
-          <button type="button" :class="{ active: taskTab === 'current' }" @click="taskTab = 'current'">当前任务</button>
-          <button type="button" :class="{ active: taskTab === 'history' }" @click="taskTab = 'history'">历史任务</button>
+          <button type="button" :class="{ active: taskTab === 'current' }" @click="taskTab = 'current'">当前任务 {{ taskCounts.current }}</button>
+          <button type="button" :class="{ active: taskTab === 'history' }" @click="taskTab = 'history'">历史任务 {{ taskCounts.history }}</button>
         </div>
         <div v-if="taskTab === 'current'" class="state-tabs">
           <button v-for="state in statusTabs" :key="state.key" type="button" :class="{ active: taskStatusTab === state.key }" @click="taskStatusTab = state.key">
@@ -77,10 +77,10 @@
       />
 
       <div v-if="!visibleJobs.length" class="empty">这个状态暂时没有任务。</div>
-      <div v-if="pageCount > 1" class="pagination">
-        <BaseButton  type="button" :disabled="page <= 1" @click="page -= 1">上一页</BaseButton>
-        <span>{{ page }} / {{ pageCount }}</span>
-        <BaseButton  type="button" :disabled="page >= pageCount" @click="page += 1">下一页</BaseButton>
+      <div v-if="taskPagination.total" class="pagination">
+        <BaseButton type="button" :disabled="page <= 1 || loading" @click="changeTaskPage(page - 1)">上一页</BaseButton>
+        <span>第 {{ page }} / {{ pageCount }} 页 · 显示 {{ taskPagination.start }}–{{ taskPagination.end }} / 共 {{ taskPagination.total }} 条</span>
+        <BaseButton type="button" :disabled="page >= pageCount || loading" @click="changeTaskPage(page + 1)">下一页</BaseButton>
       </div>
     </BaseCard>
 
@@ -289,6 +289,8 @@ const taskStatusTab = ref('all')
 const page = ref(1)
 const jobs = ref([])
 const postprocessTasks = ref([])
+const taskCounts = reactive({ current: 0, history: 0, running: 0, waiting: 0, detached: 0, failed: 0, completed: 0, total: 0 })
+const taskPagination = reactive({ page: 1, page_size: PAGE_SIZE, page_count: 1, total: 0, start: 0, end: 0 })
 const backendStatus = ref({})
 const computeDialog = ref(false)
 const translateDialog = ref(false)
@@ -413,31 +415,18 @@ const adaptedPostprocessJobs = computed(() => postprocessTasks.value.map(adaptPo
 const adaptedJobs = computed(() => [...adaptedPostprocessJobs.value, ...adaptedSubtitleJobs.value].sort((a, b) => Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)))
 const runningStatusKeys = ['running', 'translating']
 const waitingStatusKeys = ['queued', 'translation_queued']
-const activeStatusKeys = [...runningStatusKeys, ...waitingStatusKeys, 'detached']
 const cancellableStatusKeys = [...runningStatusKeys, ...waitingStatusKeys]
-const runningJobs = computed(() => adaptedJobs.value.filter((job) => runningStatusKeys.includes(job.statusKey)))
-const waitingJobs = computed(() => adaptedJobs.value.filter((job) => waitingStatusKeys.includes(job.statusKey)))
-const failedJobs = computed(() => adaptedJobs.value.filter((job) => job.statusKey === 'failed'))
-const detachedJobs = computed(() => adaptedJobs.value.filter((job) => job.statusKey === 'detached'))
-const completedJobs = computed(() => adaptedJobs.value.filter((job) => job.statusKey === 'completed'))
-const activeJobs = computed(() => adaptedJobs.value.filter((job) => activeStatusKeys.includes(job.statusKey)))
-const currentJobs = computed(() => adaptedJobs.value.filter((job) => activeStatusKeys.includes(job.statusKey) || job.statusKey === 'failed'))
-const historyJobs = computed(() => adaptedJobs.value.filter((job) => ['completed', 'failed', 'detached'].includes(job.statusKey)))
-const runningCount = computed(() => runningJobs.value.length)
-const waitingCount = computed(() => waitingJobs.value.length)
-const failedCount = computed(() => failedJobs.value.length)
-const detachedCount = computed(() => detachedJobs.value.length)
 const statusTabs = computed(() => [
-  { key: 'all', label: '全部', count: currentJobs.value.length, items: currentJobs.value },
-  { key: 'running', label: '运行中', count: runningCount.value, items: runningJobs.value },
-  { key: 'waiting', label: '等待中', count: waitingCount.value, items: waitingJobs.value },
-  { key: 'detached', label: '已清理', count: detachedCount.value, items: detachedJobs.value },
-  { key: 'failed', label: '失败', count: failedCount.value, items: failedJobs.value },
-  { key: 'completed', label: '已完成', count: completedJobs.value.length, items: completedJobs.value }
+  { key: 'all', label: '全部', count: taskCounts.current },
+  { key: 'running', label: '运行中', count: taskCounts.running },
+  { key: 'waiting', label: '等待中', count: taskCounts.waiting },
+  { key: 'detached', label: '已清理', count: taskCounts.detached },
+  { key: 'failed', label: '失败', count: taskCounts.failed },
+  { key: 'completed', label: '已完成', count: taskCounts.completed }
 ])
-const visibleJobs = computed(() => taskTab.value === 'history' ? historyJobs.value : (statusTabs.value.find((state) => state.key === taskStatusTab.value)?.items || []))
-const pageCount = computed(() => Math.max(1, Math.ceil(visibleJobs.value.length / PAGE_SIZE)))
-const visiblePagedJobs = computed(() => visibleJobs.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE))
+const visibleJobs = computed(() => adaptedJobs.value)
+const pageCount = computed(() => Math.max(1, Number(taskPagination.page_count || 1)))
+const visiblePagedJobs = computed(() => visibleJobs.value)
 const selectedJobs = computed(() => adaptedJobs.value.filter((job) => selectedIds.has(job.id)))
 const runnableSelectedJobs = computed(() => selectedJobs.value.filter((job) => job.canRun))
 const allVisibleSelected = computed(() => visiblePagedJobs.value.length > 0 && visiblePagedJobs.value.every((job) => selectedIds.has(job.id)))
@@ -486,14 +475,12 @@ async function loadConsole() {
   try {
     const [consolePayload, postprocessPayload] = await Promise.all([
       api('/api/subtitle/console'),
-      api('/api/postprocess/tasks?limit=200')
+      api(taskCenterUrl())
     ])
     if (generation !== refreshGeneration) return
     Object.assign(connection, consolePayload.connection || {})
     computeEnabled.value = !!connection.subtitle_backend_url
     Object.assign(settings, consolePayload.compute_settings || {})
-    jobs.value = consolePayload.jobs || []
-    postprocessTasks.value = postprocessPayload.tasks || []
     applyPostprocessPayload(postprocessPayload)
     backendStatus.value = postprocessPayload.worker_status || consolePayload.backend_status || {}
   } catch (error) {
@@ -518,13 +505,8 @@ const standardEncodingPresets = [
 async function refreshAll() {
   if (isCompareView) return
   const generation = ++refreshGeneration
-  const [subtitlePayload, postprocessPayload] = await Promise.all([
-    api('/api/subtitle/jobs?limit=0'),
-    api('/api/postprocess/tasks?limit=200')
-  ])
+  const postprocessPayload = await api(taskCenterUrl())
   if (generation !== refreshGeneration) return
-  jobs.value = subtitlePayload.jobs || []
-  postprocessTasks.value = postprocessPayload.tasks || []
   applyPostprocessPayload(postprocessPayload)
   backendStatus.value = postprocessPayload.worker_status || backendStatus.value
 }
@@ -679,10 +661,33 @@ function transcodeFormatLabel(codec) {
 }
 
 function applyPostprocessPayload(payload = {}) {
-  postprocessTasks.value = payload.tasks || []
+  const items = Array.isArray(payload.items) ? payload.items : []
+  postprocessTasks.value = items.filter((item) => item?.source_type === 'postprocess').map((item) => item.raw)
+  jobs.value = items.filter((item) => item?.source_type === 'subtitle').map((item) => item.raw)
+  Object.assign(taskCounts, payload.counts || {})
+  Object.assign(taskPagination, payload.pagination || {})
+  page.value = Number(taskPagination.page || 1)
   if (!transcodeDialog.value && !savingTranscode.value) {
     Object.assign(postprocessSettings, normalizePostprocessSettings(payload.settings || {}))
   }
+}
+
+function taskCenterUrl() {
+  const params = new URLSearchParams({
+    scope: taskTab.value,
+    category: taskTab.value === 'history' ? 'all' : taskStatusTab.value,
+    page: String(page.value),
+    page_size: String(PAGE_SIZE)
+  })
+  return `/api/task-center?${params.toString()}`
+}
+
+async function changeTaskPage(nextPage) {
+  const target = Math.max(1, Math.min(pageCount.value, Number(nextPage || 1)))
+  if (target === page.value) return
+  page.value = target
+  selectedIds.clear()
+  await refreshAll()
 }
 
 async function runPostprocessQueue() {
@@ -1164,7 +1169,7 @@ function clearRefreshTimer() {
 
 function nextRefreshDelay() {
   if (document.hidden) return HIDDEN_POLL_MS
-  return activeJobs.value.length ? ACTIVE_POLL_MS : IDLE_POLL_MS
+  return Number(taskCounts.running || 0) + Number(taskCounts.waiting || 0) > 0 ? ACTIVE_POLL_MS : IDLE_POLL_MS
 }
 
 function scheduleRefresh() {
@@ -1185,7 +1190,15 @@ function handleVisibilityChange() {
   scheduleRefresh()
 }
 
-watch([taskTab, taskStatusTab], () => { page.value = 1 })
+watch([taskTab, taskStatusTab], async () => {
+  page.value = 1
+  selectedIds.clear()
+  try {
+    await refreshAll()
+  } catch (error) {
+    errorMessage.value = error.message || '读取任务列表失败'
+  }
+})
 
 onMounted(async () => {
   if (isCompareView) return

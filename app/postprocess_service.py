@@ -348,7 +348,14 @@ class PostprocessService:
             row = conn.execute("SELECT * FROM postprocess_tasks WHERE id = ?", (task_id,)).fetchone()
         return row_to_task(row) if row else None
 
-    def list_tasks(self, *, limit: int = 100, statuses: list[str] | None = None, order: str = "desc") -> list[dict[str, Any]]:
+    def list_tasks(
+        self,
+        *,
+        limit: int | None = 100,
+        offset: int = 0,
+        statuses: list[str] | None = None,
+        order: str = "desc",
+    ) -> list[dict[str, Any]]:
         params: list[Any] = []
         where = ""
         if statuses:
@@ -356,10 +363,13 @@ class PostprocessService:
             where = f"WHERE status IN ({placeholders})"
             params.extend(statuses)
         direction = "ASC" if str(order or "").lower() == "asc" else "DESC"
-        params.append(max(1, min(500, int(limit or 100))))
+        pagination = ""
+        if limit is not None:
+            pagination = "LIMIT ? OFFSET ?"
+            params.extend((max(1, min(500, int(limit or 100))), max(0, int(offset or 0))))
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM postprocess_tasks {where} ORDER BY created_at {direction} LIMIT ?",
+                f"SELECT * FROM postprocess_tasks {where} ORDER BY created_at {direction} {pagination}",
                 params,
             ).fetchall()
         return [row_to_task(row) for row in rows]

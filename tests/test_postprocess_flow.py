@@ -2033,6 +2033,53 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(payload["recovered_finished"], [])
         self.assertEqual(post.get_task(task["id"])["status"], "transcoding")
 
+    def test_task_center_uses_full_counts_and_server_side_pagination(self) -> None:
+        post = self.main.get_postprocess_service()
+        for index in range(25):
+            post.create_task(av_id=f"COMPLETE-{index:02d}", task_type="subscription", status="completed")
+        for index in range(3):
+            post.create_task(av_id=f"FAILED-{index:02d}", task_type="subscription", status="failed")
+
+        with patch.object(self.main, "backend_url", return_value=True), patch.object(
+            self.main,
+            "subtitle_jobs_payload_from_remote_or_cache",
+            return_value={"jobs": []},
+        ), patch.object(self.main, "subtitle_backend_status", return_value={"online": True}):
+            completed = self.main.api_task_center(scope="current", category="completed", page=2, page_size=10)
+            current = self.main.api_task_center(scope="current", category="all", page=1, page_size=10)
+
+        self.assertEqual(completed["counts"]["total"], 28)
+        self.assertEqual(completed["counts"]["current"], 3)
+        self.assertEqual(completed["counts"]["history"], 28)
+        self.assertEqual(completed["counts"]["completed"], 25)
+        self.assertEqual(completed["counts"]["failed"], 3)
+        self.assertEqual(completed["pagination"], {
+            "page": 2,
+            "page_size": 10,
+            "page_count": 3,
+            "total": 25,
+            "start": 11,
+            "end": 20,
+        })
+        self.assertEqual(len(completed["items"]), 10)
+        self.assertTrue(all(item["status_key"] == "completed" for item in completed["items"]))
+        self.assertEqual(current["pagination"]["total"], 3)
+        self.assertEqual(len(current["items"]), 3)
+
+    def test_postprocess_task_listing_supports_offsets_and_unbounded_reads(self) -> None:
+        post = self.main.get_postprocess_service()
+        for index in range(12):
+            post.create_task(av_id=f"PAGE-{index:02d}", task_type="subscription", status="completed")
+
+        first = post.list_tasks(limit=5, offset=0)
+        second = post.list_tasks(limit=5, offset=5)
+        all_tasks = post.list_tasks(limit=None)
+
+        self.assertEqual(len(first), 5)
+        self.assertEqual(len(second), 5)
+        self.assertEqual(len(all_tasks), 12)
+        self.assertFalse({item["id"] for item in first} & {item["id"] for item in second})
+
     def test_task_events_are_visible_in_system_logs(self) -> None:
         post = self.main.get_postprocess_service()
         task = post.create_task(av_id="TEST-005", task_type="subscription", status="created")
