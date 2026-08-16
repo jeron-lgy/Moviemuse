@@ -2308,6 +2308,10 @@ def worker_activity_items() -> list[dict[str, Any]]:
         })
     transcode_items: list[dict[str, Any]] = []
     for raw in transcode_jobs_payload():
+        status = str(raw.get("status") or "queued")
+        error = str(raw.get("error") or "")
+        if not error and status in {"failed", "error"}:
+            error = str(raw.get("stderr_tail") or "")
         transcode_items.append({
             "id": raw.get("id"),
             "name": Path(str(raw.get("input_path") or raw.get("video_path") or "未命名任务")).name,
@@ -2315,10 +2319,10 @@ def worker_activity_items() -> list[dict[str, Any]]:
             "type": "transcode",
             "type_label": "AV1 转码",
             "model": raw.get("target_codec") or "AV1",
-            "status": raw.get("status") or "queued",
+            "status": status,
             "progress": float(raw.get("progress_percent") or float(raw.get("progress") or 0) * 100),
             "message": raw.get("message") or "",
-            "error": raw.get("error") or raw.get("stderr_tail") or "",
+            "error": error,
             "created_at": raw.get("created_at"),
             "started_at": raw.get("started_at"),
             "finished_at": raw.get("finished_at"),
@@ -2380,7 +2384,14 @@ def worker_console_payload() -> dict[str, Any]:
             "failed_today": sum(1 for item in activities if item["status"] in failed_states and float(item.get("finished_at") or item.get("updated_at") or 0) >= now - 86400),
             "active": sum(1 for item in activities if item["status"] in active_states),
         },
-        "last_error": next((item["error"] for item in activities if item.get("error")), ""),
+        "last_error": next(
+            (
+                item["error"]
+                for item in activities
+                if item.get("status") in {"failed", "error"} and item.get("error")
+            ),
+            "",
+        ),
     }
 
 
