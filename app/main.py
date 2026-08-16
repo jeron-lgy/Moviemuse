@@ -3584,7 +3584,11 @@ def test_subtitle_backend(
     target = subtitle_backend_url.strip().rstrip("/")
     if not target:
         raise HTTPException(status_code=400, detail="请先填写 Windows 算力端地址")
-    headers = {"X-API-Key": subtitle_backend_token.strip()} if subtitle_backend_token.strip() else {}
+    token = subtitle_backend_token.strip()
+    if is_secret_placeholder(token):
+        _, _, data_dir = settings()
+        token = str(load_compute_config(data_dir).get("subtitle_backend_token", "")).strip()
+    headers = {"X-API-Key": token} if token else {}
     try:
         with remote_http_client(timeout=8.0) as client:
             response = client.get(f"{target}/api/subtitle/node/status", headers=headers)

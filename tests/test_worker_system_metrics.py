@@ -48,6 +48,33 @@ class WorkerSystemMetricsTests(TestCase):
         self.assertTrue(status["pairing_required"])
         self.assertEqual(status["status"], "pairing_required")
 
+    def test_backend_connection_test_restores_masked_pairing_token(self) -> None:
+        response = mock.MagicMock()
+        response.json.return_value = {"hardware": {}, "settings": {}, "jobs": []}
+        client = mock.MagicMock()
+        client.get.return_value = response
+        context = mock.MagicMock()
+        context.__enter__.return_value = client
+
+        with (
+            mock.patch.object(
+                self.main,
+                "load_compute_config",
+                return_value={"subtitle_backend_token": "paired-token"},
+            ),
+            mock.patch.object(self.main, "remote_http_client", return_value=context),
+        ):
+            result = self.main.test_subtitle_backend(
+                subtitle_backend_url="http://192.168.2.46:18181",
+                subtitle_backend_token=self.main.SECRET_PLACEHOLDER,
+            )
+
+        self.assertTrue(result["online"])
+        client.get.assert_called_once_with(
+            "http://192.168.2.46:18181/api/subtitle/node/status",
+            headers={"X-API-Key": "paired-token"},
+        )
+
     def test_cpu_usage_uses_system_time_deltas(self) -> None:
         usage = self.main.cpu_usage_from_system_times(
             (100, 1_000, 1_000),
