@@ -17,6 +17,22 @@ export const demoStatus = {
   },
   storage: { total_bytes: 511852429312, used_bytes: 41553879040, free_bytes: 470298550272, model_bytes: 41553879040 },
   model_recommendation: { gpu_detected: true, gpu_name: 'NVIDIA GeForce RTX 5090', memory_total_mb: 32768, recommended_model: 'large-v3-turbo', recommended_label: 'large-v3-turbo', reason: '显存充足，推荐使用 large-v3-turbo 兼顾识别质量与速度', tier: 'high' },
+  gpu_runtime: { status: 'ready', source: 'local', missing: [], restart_required: false },
+  readiness: {
+    status: 'ready', ready: true, summary: '环境正常，可以接收任务', blocking_count: 0, warning_count: 0, checked_at: now - 8,
+    next_action: { id: 'none', label: '已准备就绪' },
+    checks: [
+      { id: 'compute', label: '算力开关', status: 'pass', summary: '正在接收新任务' },
+      { id: 'controller', label: '控制端配置', status: 'pass', summary: '已接收 MovieMuse 配置' },
+      { id: 'gpu', label: 'NVIDIA 显卡', status: 'pass', summary: 'GeForce RTX 5090' },
+      { id: 'gpu_runtime', label: 'CUDA / cuDNN', status: 'pass', summary: 'GPU 运行环境可用' },
+      { id: 'ffmpeg', label: 'FFmpeg / NVENC', status: 'pass', summary: 'AV1 NVENC 可用' },
+      { id: 'path_map', label: '路径映射', status: 'pass', summary: '已配置 1 个 Windows 映射' },
+      { id: 'media_read', label: '媒体目录', status: 'pass', summary: '共享目录可读取' },
+      { id: 'media_write', label: '输出权限', status: 'pass', summary: '共享目录可创建输出文件' },
+      { id: 'model', label: 'Whisper 模型', status: 'pass', summary: 'large-v3-turbo 已验证' }
+    ]
+  },
   effective_config: { model: 'large-v3-turbo', subtitle_workers: 1, translation_workers: 2, transcode_workers: 1, source: 'controller' },
   counts: { running: 2, waiting: 3, completed_today: 18, failed_today: 1, active: 5 },
   last_error: '',

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Activity, AlertCircle, Box, CheckCircle2, CircleMinus, Copy, Download, ExternalLink,
   Cpu, FileText, FolderOpen, HardDrive, Home, Info, LockKeyhole,
-  Pause, Play, Power, PowerOff, RefreshCw, Trash2, Video, X
+  Pause, Play, Power, PowerOff, RefreshCw, ShieldCheck, Trash2, Video, X
 } from '@lucide/vue'
 import { demoModels, demoStatus } from './demo'
 import logoUrl from './assets/moviemuse-worker-logo.png'
@@ -20,6 +20,7 @@ const notice = ref('')
 const actionKey = ref('')
 const runtimeBusy = ref(false)
 const versionBusy = ref(false)
+const readinessBusy = ref(false)
 const filter = ref('all')
 const expanded = ref(demo ? 'a6' : '')
 let timer
@@ -146,6 +147,8 @@ const computeEnabled = computed(() => status.value?.compute_enabled !== false)
 const softwareUpdate = computed(() => status.value?.software_update || {})
 const gpuRuntime = computed(() => status.value?.gpu_runtime || {})
 const modelRecommendation = computed(() => modelData.value?.recommendation || status.value?.model_recommendation || {})
+const readiness = computed(() => status.value?.readiness || {})
+const readinessChecks = computed(() => readiness.value?.checks || [])
 const currentJobs = computed(() => activities.value.filter(item => running.has(item.status) || waiting.has(item.status)).slice(0, 3))
 const activeDownload = computed(() => (modelData.value?.downloads || []).find(item => !['completed', 'failed', 'cancelled'].includes(item.state)))
 const visibleDownload = computed(() => {
@@ -189,6 +192,46 @@ async function installGpuRuntime() {
   } catch (error) {
     notice.value = error.message
   }
+}
+
+async function runReadiness(silent = false) {
+  if (demo) {
+    if (!silent) notice.value = '演示模式：自动体检已刷新'
+    return
+  }
+  if (readinessBusy.value || !connected.value) return
+  readinessBusy.value = true
+  try {
+    const result = await request('/api/worker/readiness/scan', { method: 'POST' })
+    status.value = { ...status.value, readiness: result }
+    if (!silent) notice.value = result.summary || '自动体检完成'
+  } catch (error) {
+    if (!silent) notice.value = error.message
+  } finally {
+    readinessBusy.value = false
+  }
+}
+
+async function runReadinessAction() {
+  const action = readiness.value?.next_action?.id
+  if (!action || action === 'scan' || action === 'none') return runReadiness()
+  if (action === 'start') {
+    await toggleRuntime()
+    return runReadiness(true)
+  }
+  if (action === 'gpu_runtime') return installGpuRuntime()
+  if (action === 'models') {
+    const recommended = (modelData.value?.models || []).find(item => item.id === modelRecommendation.value?.recommended_model)
+    if (recommended && !recommended.installed) return modelAction(recommended, 'download')
+    return go('models')
+  }
+  if (action === 'controller') notice.value = '请在 MovieMuse 控制端检查算力端地址与路径映射，然后重新保存。'
+  else if (action === 'driver') notice.value = '请安装或更新 NVIDIA 驱动，完成后重新体检。'
+  else if (action === 'reinstall') notice.value = '当前 Worker 组件不完整，请使用新版安装包覆盖安装。'
+}
+
+function readinessStatusText(value) {
+  return ({ pass: '正常', warning: '需确认', fail: '未通过' })[value] || '待检测'
 }
 
 function gpuRuntimeSource(source) {
@@ -299,7 +342,7 @@ function statusClass(value) {
 function typeIcon(type) { return type === 'transcode' ? Video : type === 'translation' ? Activity : FileText }
 
 onMounted(() => {
-  refresh().then(() => checkVersions(false, true))
+  refresh().then(() => Promise.all([checkVersions(false, true), runReadiness(true)]))
   timer = window.setInterval(refresh, 4000)
   window.addEventListener('hashchange', () => { page.value = location.hash.replace('#/', '') || 'overview' })
 })
@@ -334,32 +377,30 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <div v-if="notice" class="toast" @click="notice = ''">{{ notice }}<X :size="15" /></div>
 
       <section v-if="page === 'overview'" class="page overview-page">
-        <div class="page-title"><h1>算力端概览</h1><p>Windows GPU 计算节点的实时状态</p></div>
+        <div class="page-title page-title-actions"><div><h1>算力端概览</h1><p>先确认环境是否就绪，再交给 MovieMuse 控制端调度</p></div><button class="secondary compact" :disabled="readinessBusy || !connected" @click="runReadiness()"><RefreshCw :size="16" :class="{ spinning: readinessBusy }" />{{ readinessBusy ? '检测中' : '重新体检' }}</button></div>
         <div v-if="!computeEnabled" class="info-strip runtime-stopped"><span><PowerOff :size="18" />算力执行已关闭：管理页面和模型维护仍可使用，新任务会被拒绝</span><button @click="toggleRuntime"><Power :size="16" />立即启动</button></div>
-        <div class="info-strip"><span><Info :size="19" />所有计算策略由 MovieMuse 控制端管理</span><span>最新同步：{{ dateTime(status?.controller_synced_at || status?.updated_at) }}</span></div>
+        <article class="card readiness-hero" :class="`readiness-${readiness.status || 'not_checked'}`">
+          <span class="readiness-hero-icon"><RefreshCw v-if="readinessBusy || readiness.status === 'checking'" class="spinning" :size="27" /><ShieldCheck v-else-if="readiness.ready" :size="29" /><AlertCircle v-else :size="29" /></span>
+          <div class="readiness-copy"><label>{{ readiness.ready ? '可以接收任务' : readiness.status === 'not_checked' ? '等待自动体检' : '暂时不能接收任务' }}</label><h2>{{ readiness.summary || '正在读取算力环境' }}</h2><p>控制端配置 {{ status?.controller_synced_at ? '已同步' : '未同步' }} · 最近检测 {{ dateTime(readiness.checked_at) }}</p></div>
+          <button v-if="readiness.next_action?.id !== 'none'" class="primary" :disabled="readinessBusy" @click="runReadinessAction"><component :is="readiness.next_action?.id === 'start' ? Power : readiness.next_action?.id === 'gpu_runtime' || readiness.next_action?.id === 'models' ? Download : RefreshCw" :size="18" />{{ readiness.next_action?.label || '立即处理' }}</button>
+          <span v-else class="readiness-complete"><CheckCircle2 :size="18" />无需处理</span>
+        </article>
 
-        <div class="grid-two top-cards">
-          <article class="card gpu-card">
-            <h2>GPU 状态</h2>
-            <h3>{{ status?.hardware?.gpus?.[0]?.name || '未检测到 NVIDIA GPU' }}</h3>
-            <div class="gpu-stats">
-              <div><label>利用率</label><strong class="accent">{{ percent(status?.hardware?.gpus?.[0]?.utilization_percent) }}</strong></div>
-              <div><label>显存</label><strong>{{ bytes((status?.hardware?.gpus?.[0]?.memory_used_mb || 0) * 1048576) }} / {{ bytes((status?.hardware?.gpus?.[0]?.memory_total_mb || 0) * 1048576, 0) }}</strong></div>
-              <div><label>温度</label><strong>{{ status?.hardware?.gpus?.[0]?.temperature_c || 0 }}°C</strong></div>
-              <div><label>驱动版本</label><strong>{{ status?.hardware?.gpus?.[0]?.driver || '—' }}</strong></div>
-            </div>
-            <div class="progress"><i :style="{ width: percent(status?.hardware?.gpus?.[0]?.utilization_percent) }" /></div>
+        <div class="readiness-grid">
+          <article v-for="item in readinessChecks" :key="item.id" class="card readiness-check" :class="`check-${item.status}`" :title="item.detail || item.summary">
+            <span class="check-icon"><CheckCircle2 v-if="item.status === 'pass'" :size="18" /><AlertCircle v-else-if="item.status === 'fail'" :size="18" /><CircleMinus v-else :size="18" /></span>
+            <div><label>{{ item.label }}</label><strong>{{ item.summary }}</strong></div>
+            <small>{{ readinessStatusText(item.status) }}</small>
           </article>
-          <article class="card health-card">
-            <h2>系统健康</h2>
-            <div class="health-grid">
-              <div><label>CPU 利用率 <b class="dot blue-bg" /></label><strong>{{ percent(status?.hardware?.cpu_usage_percent) }}</strong></div>
-              <div><label>内存使用</label><strong>{{ bytes((status?.hardware?.memory?.total_bytes || 0) - (status?.hardware?.memory?.available_bytes || 0)) }} / {{ bytes(status?.hardware?.memory?.total_bytes || 0, 0) }}</strong></div>
-              <div><label>模型盘使用 <b class="dot green-bg" /></label><strong>{{ bytes(status?.storage?.used_bytes) }} / {{ bytes(status?.storage?.total_bytes, 0) }}</strong></div>
-              <div><label>运行时间</label><strong>{{ uptime(status?.uptime_seconds) }}</strong></div>
-            </div>
-          </article>
+          <article v-if="!readinessChecks.length" class="card readiness-check check-pending"><span class="check-icon"><RefreshCw :size="18" /></span><div><label>环境体检</label><strong>正在准备检测项目</strong></div><small>待检测</small></article>
         </div>
+
+        <article class="card recommendation-card overview-recommendation">
+          <span class="recommendation-icon"><Cpu :size="22" /></span>
+          <div><label>显卡与推荐模型</label><strong>{{ modelRecommendation.gpu_name || '未检测到 NVIDIA GPU' }}<small v-if="modelRecommendation.memory_total_mb"> · {{ modelSize(modelRecommendation.memory_total_mb * 1048576) }} 显存</small></strong><p>{{ modelRecommendation.reason || '正在检测显卡和显存信息' }}</p></div>
+          <div class="recommendation-model"><label>建议下载</label><strong>{{ modelRecommendation.recommended_label || '—' }}</strong><small>实际启用仍由控制端决定</small></div>
+          <button class="secondary compact" @click="go('models')"><Box :size="17" />模型中心</button>
+        </article>
 
         <article class="card work-card">
           <h2>当前工作</h2>
@@ -373,23 +414,11 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <div v-if="!currentJobs.length" class="empty">当前没有运行中的任务</div>
         </article>
 
-        <article class="card config-card">
-          <h2>生效配置（只读）</h2>
-          <div class="config-grid">
-            <div><label>当前模型</label><strong>{{ status?.effective_config?.model || '—' }}</strong><small>由控制端下发</small></div>
-            <div><label>字幕并发数</label><strong>{{ status?.effective_config?.subtitle_workers || 1 }}</strong><small>由控制端下发</small></div>
-            <div><label>翻译并发数</label><strong>{{ status?.effective_config?.translation_workers || 1 }}</strong><small>由控制端下发</small></div>
-            <div><label>转码并发数</label><strong>{{ status?.effective_config?.transcode_workers || 1 }}</strong><small>由控制端下发</small></div>
-          </div>
-        </article>
-
-        <article class="card diagnostic-card">
-          <h2>诊断摘要</h2>
-          <div><label>控制端连接</label><strong class="ok"><CheckCircle2 :size="18" />{{ loading ? '正在连接' : connected ? '已连接' : '连接异常' }}</strong></div>
-          <div><label>最后错误</label><strong><CircleMinus :size="18" />{{ status?.last_error ? '有异常' : '无异常' }}</strong></div>
-          <div class="software-version"><label>Worker 版本</label><strong>{{ status?.build_version || 'dev' }}</strong><small :class="{ update: softwareUpdate.update_available, error: softwareUpdate.version_status === 'check_failed' }">{{ softwareVersionText(softwareUpdate.version_status) }}</small><a v-if="softwareUpdate.update_available && softwareUpdate.release_url" :href="softwareUpdate.release_url" target="_blank" rel="noreferrer">查看新版 <ExternalLink :size="12" /></a></div>
-          <div><label>诊断信息</label><button class="mini" @click="copyDiagnostics"><Copy :size="16" />复制诊断信息</button></div>
-          <div class="actions"><button class="secondary" @click="go('activity')"><Activity :size="19" />查看活动</button><button class="primary" @click="go('models')"><Box :size="19" />打开模型中心</button></div>
+        <article class="card overview-footer">
+          <div><label>当前模型</label><strong>{{ status?.effective_config?.model || '—' }}</strong><small>由 MovieMuse 控制端启用</small></div>
+          <div><label>Worker 版本</label><strong>{{ status?.build_version || 'dev' }}</strong><small :class="{ update: softwareUpdate.update_available, error: softwareUpdate.version_status === 'check_failed' }">{{ softwareVersionText(softwareUpdate.version_status) }}</small></div>
+          <div><label>最近错误</label><strong :class="{ error: status?.last_error }">{{ status?.last_error ? '有异常，请查看活动' : '无异常' }}</strong><small>{{ status?.last_error ? String(status.last_error).slice(0, 72) : `已运行 ${uptime(status?.uptime_seconds)}` }}</small></div>
+          <div class="actions"><button class="mini" @click="copyDiagnostics"><Copy :size="16" />复制诊断</button><button class="secondary compact" @click="go('activity')"><Activity :size="18" />查看活动</button></div>
         </article>
       </section>
 

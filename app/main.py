@@ -55,6 +55,7 @@ from .subtitle_service import (
 )
 from .worker_service import WorkerModelService, WorkerRuntimeControl, whisper_model_recommendation
 from .worker_gpu_runtime_service import WorkerGpuRuntimeService
+from .worker_readiness_service import WorkerReadinessService
 from .worker_update_service import WorkerSoftwareUpdateService
 
 
@@ -919,6 +920,7 @@ worker_model_service: WorkerModelService | None = None
 worker_runtime_control = WorkerRuntimeControl()
 worker_software_update_service: WorkerSoftwareUpdateService | None = None
 worker_gpu_runtime_service: WorkerGpuRuntimeService | None = None
+worker_readiness_service = WorkerReadinessService()
 
 
 class SubtitleJobCreate(BaseModel):
@@ -2333,6 +2335,8 @@ def worker_console_payload() -> dict[str, Any]:
     config = load_compute_config(data_dir)
     memory = memory_summary()
     gpus = gpu_summary()
+    gpu_runtime = get_worker_gpu_runtime_service().status()
+    model_recommendation = whisper_model_recommendation(gpus)
     activities = worker_activity_items()
     now = time.time()
     active_states = {"queued", "running", "translating"}
@@ -2354,9 +2358,10 @@ def worker_console_payload() -> dict[str, Any]:
             "memory": memory,
             "gpus": gpus,
         },
-        "model_recommendation": whisper_model_recommendation(gpus),
-        "gpu_runtime": get_worker_gpu_runtime_service().status(),
+        "model_recommendation": model_recommendation,
+        "gpu_runtime": gpu_runtime,
         "software_update": get_worker_software_update_service().status(),
+        "readiness": worker_readiness_service.snapshot(),
         "storage": model_service.storage(),
         "effective_config": {
             "model": service.settings.default_model,
@@ -2377,6 +2382,27 @@ def worker_console_payload() -> dict[str, Any]:
         },
         "last_error": next((item["error"] for item in activities if item.get("error")), ""),
     }
+
+
+def scan_worker_readiness() -> dict[str, Any]:
+    service = get_subtitle_service()
+    model_service = get_worker_model_service()
+    _, _, data_dir = settings()
+    config = load_compute_config(data_dir)
+    gpus = gpu_summary()
+    gpu_runtime = get_worker_gpu_runtime_service().status()
+    recommendation = whisper_model_recommendation(gpus)
+    models = model_service.models(service.settings.default_model)
+    return worker_readiness_service.scan(
+        settings=service.settings,
+        compute_enabled=bool(worker_runtime_control.snapshot().get("compute_enabled")),
+        controller_synced_at=float(config.get("controller_synced_at") or 0),
+        gpus=gpus,
+        gpu_runtime=gpu_runtime,
+        models=models,
+        recommended_model=str(recommendation.get("recommended_label") or recommendation.get("recommended_model") or ""),
+        ffmpeg_bin=os.getenv("FFMPEG_BIN", "ffmpeg"),
+    )
 
 
 def require_worker_model_access(
@@ -3493,6 +3519,18 @@ def api_worker_status() -> dict[str, Any]:
     return worker_console_payload()
 
 
+@app.get("/api/worker/readiness")
+def api_worker_readiness() -> dict[str, Any]:
+    return worker_readiness_service.snapshot()
+
+
+@app.post("/api/worker/readiness/scan", dependencies=[Depends(require_worker_model_access)])
+def api_worker_readiness_scan() -> dict[str, Any]:
+    if not compute_node_only():
+        raise HTTPException(status_code=404, detail="自动体检仅在 Windows 算力端启用")
+    return scan_worker_readiness()
+
+
 @app.post("/api/worker/runtime/{action}", dependencies=[Depends(require_worker_model_access)])
 def api_worker_runtime_action(action: str) -> dict[str, Any]:
     if action == "start":
@@ -3650,6 +3688,7 @@ def api_worker_diagnostics() -> dict[str, Any]:
         "software_update": payload["software_update"],
         "gpu_runtime": payload["gpu_runtime"],
         "model_recommendation": payload["model_recommendation"],
+        "readiness": payload["readiness"],
         "uptime_seconds": payload["uptime_seconds"],
         "hardware": payload["hardware"],
         "effective_config": payload["effective_config"],
