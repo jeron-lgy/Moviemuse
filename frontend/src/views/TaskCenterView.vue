@@ -535,6 +535,7 @@ async function saveConnection() {
   })
   Object.assign(connection, result.connection || {})
   backendStatus.value = result.backend_status || backendStatus.value
+  return result
 }
 
 async function saveSettings(closeDialog = true) {
@@ -547,6 +548,7 @@ async function saveSettings(closeDialog = true) {
     backendStatus.value = payload.backend_status || backendStatus.value
     notice.value = payload.warning || '翻译后端设置已保存。'
     if (closeDialog) translateDialog.value = false
+    return payload
   } catch (error) {
     errorMessage.value = error.message || '保存翻译设置失败'
   } finally {
@@ -562,11 +564,16 @@ async function saveComputeAll() {
       throw new Error(computeCallbackWarning.value)
     }
     refreshGeneration += 1
-    await saveConnection()
-    await saveSettings(false)
+    const connectionResult = await saveConnection()
+    const settingsResult = await saveSettings(false)
+    if (!settingsResult) return
     computeDialog.value = false
     await loadConsole()
-    notice.value = '算力端设置已保存。'
+    notice.value = connectionResult.sync_warning
+      || settingsResult?.warning
+      || (connectionResult.settings_synced ? '算力端设置已保存，并已同步控制端配置。' : '算力端设置已保存。')
+  } catch (error) {
+    errorMessage.value = error.message || '保存算力端设置失败'
   } finally {
     savingCompute.value = false
   }

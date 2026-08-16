@@ -230,9 +230,14 @@ class SubtitleServiceTest(unittest.TestCase):
         with self.service.lock:
             self.service.jobs[job.id] = job
 
-        def fake_translate(segments, _source_language, _target_language, _backend):
+        progress_updates: list[tuple[int, int]] = []
+
+        def fake_translate(segments, _source_language, _target_language, _backend, progress_callback=None):
             for segment in segments:
                 segment.translated_text = "中文译文"
+            if progress_callback:
+                progress_callback(len(segments), len(segments))
+                progress_updates.append((len(segments), len(segments)))
 
         original_translate = self.service._translate_segments
         self.service._translate_segments = fake_translate
@@ -255,6 +260,7 @@ class SubtitleServiceTest(unittest.TestCase):
         self.assertEqual(Path(current.bilingual_srt or "").name, "Movie.Name.bilingual.zh-CN.srt")
         self.assertEqual(read_srt(original_srt)[0].text, "原文です")
         self.assertEqual(read_srt(Path(current.translated_srt or ""))[0].text, "中文译文")
+        self.assertEqual(progress_updates, [(1, 1)])
         self.assertEqual(
             read_srt(Path(current.bilingual_srt or ""))[0].text,
             "中文译文\n原文です",

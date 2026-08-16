@@ -11,6 +11,7 @@ import threading
 import time
 import json
 import secrets
+import stat
 import uuid
 import hashlib
 import base64
@@ -623,6 +624,20 @@ REMOTE_COMPUTE_SETTING_KEYS = {
 
 def remote_compute_settings_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {key: payload[key] for key in REMOTE_COMPUTE_SETTING_KEYS if key in payload}
+
+
+def current_remote_compute_settings_payload() -> dict[str, Any]:
+    """Build the authoritative Worker settings from the controller's saved config."""
+    _, _, data_dir = settings()
+    config = load_compute_config(data_dir)
+    saved_settings = load_subtitle_settings(data_dir)
+    return remote_compute_settings_payload(compute_settings_payload(saved_settings, config))
+
+
+def sync_remote_compute_settings() -> dict[str, Any]:
+    if not backend_url():
+        return {"status": "skipped", "reason": "local_compute"}
+    return remote_post_json("/api/compute/settings", current_remote_compute_settings_payload())
 
 
 def overlay_saved_console_settings(visible_settings: Any, console_config: dict[str, Any] | None = None) -> dict[str, object]:
@@ -3053,9 +3068,21 @@ async def api_save_subtitle_connection(request: Request) -> dict[str, object]:
             "subtitle_backend_token": token,
         }
     )
+    synced = False
+    sync_warning = ""
+    remote_settings: dict[str, Any] | None = None
+    if backend_url():
+        try:
+            remote_settings = sync_remote_compute_settings()
+            synced = True
+        except HTTPException as exc:
+            sync_warning = f"算力端连接已保存，但控制端配置暂未同步: {exc.detail}"
     saved_token = str(load_compute_config(data_dir).get("subtitle_backend_token", ""))
     return {
         "status": "ok",
+        "settings_synced": synced,
+        "sync_warning": sync_warning,
+        "remote_settings": redact_secret_response(remote_settings),
         "connection": {
             "subtitle_backend_url": backend_url(),
             "subtitle_backend_token": SECRET_PLACEHOLDER if saved_token else "",
@@ -9507,6 +9534,38 @@ def build_postprocess_original_output_path(task: dict[str, Any], settings_payloa
     return str(output_dir / filename)
 
 
+def prepare_remote_output_path(path: str) -> dict[str, object]:
+    """Prepare only the exact Worker output directory for group-writable SMB access."""
+    target = Path(path)
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    result: dict[str, object] = {
+        "path": str(target),
+        "directory": str(parent),
+        "directory_created": True,
+        "permissions_changed": False,
+    }
+    if os.name == "nt":
+        return result
+    try:
+        parent_mode = stat.S_IMODE(parent.stat().st_mode)
+        desired_parent_mode = parent_mode | stat.S_IWGRP | stat.S_IXGRP | stat.S_ISGID
+        if desired_parent_mode != parent_mode:
+            parent.chmod(desired_parent_mode)
+            result["permissions_changed"] = True
+        result["directory_mode"] = oct(stat.S_IMODE(parent.stat().st_mode))
+        if target.exists() and target.is_file() and target.stat().st_size == 0:
+            target_mode = stat.S_IMODE(target.stat().st_mode)
+            desired_target_mode = target_mode | stat.S_IWGRP
+            if desired_target_mode != target_mode:
+                target.chmod(desired_target_mode)
+                result["permissions_changed"] = True
+            result["empty_output_mode"] = oct(stat.S_IMODE(target.stat().st_mode))
+    except OSError as exc:
+        raise RuntimeError(f"无法为 Windows 算力端准备输出目录 {parent}: {exc}") from exc
+    return result
+
+
 def avoid_output_conflict(path: str, task_id: str) -> str:
     target = Path(path)
     if not output_path_conflicts(str(target), task_id):
@@ -10144,6 +10203,8 @@ def dispatch_postprocess_task(task: dict[str, Any]) -> dict[str, Any]:
             "callback_token": frontend_api_token() if remote_worker else "",
         }
         if remote_worker:
+            output_preparation = prepare_remote_output_path(output_path)
+            payload["output_preparation"] = output_preparation
             result = remote_post_json("/api/transcode/jobs", payload, timeout=60)
         else:
             payload["job_id"] = uuid.uuid4().hex
@@ -11848,6 +11909,26 @@ def api_postprocess_task_events(task_id: str, limit: int = 200) -> dict[str, obj
     return {"task": task, "events": post.list_events(task_id, limit=limit)}
 
 
+def rollback_postprocess_dispatch(task_id: str, exc: Exception, message_prefix: str = "算力端派发失败") -> dict[str, object]:
+    post = get_postprocess_service()
+    detail = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+    message = f"{message_prefix}: {detail}" if detail else message_prefix
+    task = post.update_task(
+        task_id,
+        status="ready_to_run",
+        error_code="worker_dispatch_failed",
+        error_message=message,
+    )
+    post.add_event(
+        task_id,
+        "error",
+        "worker_dispatch_failed",
+        "算力端派发失败，任务已退回可执行队列",
+        {"error": message},
+    )
+    return {"task_id": task_id, "status": "ready_to_run", "error": message, "task": task}
+
+
 @app.post("/api/postprocess/tasks/{task_id}/run")
 def api_run_postprocess_task(task_id: str) -> dict[str, object]:
     post = get_postprocess_service()
@@ -11870,7 +11951,10 @@ def api_run_postprocess_task(task_id: str) -> dict[str, object]:
     claimed = claim_postprocess_task_for_dispatch(task)
     if not claimed:
         return {"status": "skipped", "reason": "status_changed", "task": post.get_task(task_id)}
-    return dispatch_postprocess_task(claimed)
+    try:
+        return dispatch_postprocess_task(claimed)
+    except Exception as exc:
+        return rollback_postprocess_dispatch(task_id, exc)
 
 
 def reset_postprocess_task_for_retry(task: dict[str, Any]) -> str:
@@ -12456,17 +12540,8 @@ def run_selected_postprocess_tasks(task_ids: list[str]) -> dict[str, object]:
             continue
         try:
             updated.append(dispatch_postprocess_task(claimed))
-        except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code if exc.response is not None else 0
-            message = f"算力端接口返回 {status_code}: {exc.response.text[:200] if exc.response is not None else exc}"
-            post.update_task(str(task["id"]), status="ready_to_run", error_code="worker_dispatch_failed", error_message=message)
-            post.add_event(str(task["id"]), "error", "worker_dispatch_failed", "批量运行派发失败，任务保留可重试", {"error": message})
-            updated.append({"task_id": task["id"], "status": "ready_to_run", "error": message})
         except Exception as exc:
-            message = str(exc)
-            post.update_task(str(task["id"]), status="waiting_worker", error_code="worker_dispatch_failed", error_message=message)
-            post.add_event(str(task["id"]), "error", "worker_dispatch_failed", "批量运行派发失败，任务退回等待队列", {"error": message})
-            updated.append({"task_id": task["id"], "status": "waiting_worker", "error": message})
+            updated.append(rollback_postprocess_dispatch(str(task["id"]), exc, "批量运行派发失败"))
     for task in worker_candidates[available_slots:]:
         if task.get("status") == "waiting_worker":
             post.update_task(str(task["id"]), status="ready_to_run", error_code="", error_message="")
@@ -12594,17 +12669,8 @@ def run_postprocess_queue() -> dict[str, object]:
         try:
             result = dispatch_postprocess_task(claimed)
             updated.append(result)
-        except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code if exc.response is not None else 0
-            message = f"算力端接口返回 {status_code}: {exc.response.text[:200] if exc.response is not None else exc}"
-            post.update_task(task["id"], status="ready_to_run", error_code="worker_dispatch_failed", error_message=message)
-            post.add_event(task["id"], "error", "worker_dispatch_failed", "算力端派发失败，任务保留可重试", {"error": message})
-            updated.append({"task_id": task["id"], "status": "ready_to_run", "error": message})
         except Exception as exc:
-            message = str(exc)
-            post.update_task(task["id"], status="waiting_worker", error_code="worker_dispatch_failed", error_message=message)
-            post.add_event(task["id"], "error", "worker_dispatch_failed", "算力端派发失败，任务退回等待队列", {"error": message})
-            updated.append({"task_id": task["id"], "status": "waiting_worker", "error": message})
+            updated.append(rollback_postprocess_dispatch(str(task["id"]), exc))
     for task in worker_candidates[available_slots:]:
         if task.get("status") == "waiting_worker":
             post.update_task(task["id"], status="ready_to_run")

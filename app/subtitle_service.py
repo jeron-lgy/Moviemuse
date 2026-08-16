@@ -12,7 +12,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .path_policy import configured_compute_roots, require_path_within
 
@@ -835,6 +835,15 @@ class SubtitleService:
                 flush=True,
             )
 
+    def _recognition_heartbeat(self, job_id: str, stop_event: threading.Event, started_at: float) -> None:
+        while not stop_event.wait(10):
+            current = self.get_job(job_id)
+            if not current or current.status != "running" or self._is_cancelled(job_id):
+                return
+            elapsed = max(0, int(time.monotonic() - started_at))
+            minutes, seconds = divmod(elapsed, 60)
+            self._update(job_id, message=f"正在识别语音 · 已运行 {minutes:02d}:{seconds:02d}")
+
     def _run_job(self, job_id: str) -> None:
         job = self.get_job(job_id)
         if not job or self._is_cancelled(job_id):
@@ -851,39 +860,56 @@ class SubtitleService:
             if self._is_cancelled(job_id):
                 return
             self._update(job_id, progress=0.08, message="正在识别语音")
-            segments_iter, info = model.transcribe(
-                str(video_path),
-                language=job.source_language,
-                vad_filter=True,
-                vad_parameters={
-                    "min_silence_duration_ms": 500,
-                    "speech_pad_ms": 200,
-                },
-                beam_size=5,
-                word_timestamps=True,
-                condition_on_previous_text=False,
-                hallucination_silence_threshold=2.0,
+            recognition_started = time.monotonic()
+            recognition_stop = threading.Event()
+            recognition_heartbeat = threading.Thread(
+                target=self._recognition_heartbeat,
+                args=(job_id, recognition_stop, recognition_started),
+                name=f"subtitle-recognition-heartbeat-{job_id[:8]}",
+                daemon=True,
             )
-            segments: list[SubtitleSegment] = []
-            duration = float(getattr(info, "duration", 0.0) or 0.0)
-            detected_language = getattr(info, "language", None)
-            for raw_segment in segments_iter:
-                if self._is_cancelled(job_id):
-                    return
-                text = " ".join(str(raw_segment.text).split())
-                if text:
-                    word_bounds = subtitle_word_bounds(raw_segment)
-                    start, end = word_bounds or (float(raw_segment.start), float(raw_segment.end))
-                    segments.append(
-                        SubtitleSegment(
-                            start=start,
-                            end=end,
-                            text=text,
-                            timing_from_words=word_bounds is not None,
+            recognition_heartbeat.start()
+            try:
+                segments_iter, info = model.transcribe(
+                    str(video_path),
+                    language=job.source_language,
+                    vad_filter=True,
+                    vad_parameters={
+                        "min_silence_duration_ms": 500,
+                        "speech_pad_ms": 200,
+                    },
+                    beam_size=5,
+                    word_timestamps=True,
+                    condition_on_previous_text=False,
+                    hallucination_silence_threshold=2.0,
+                )
+                segments: list[SubtitleSegment] = []
+                duration = float(getattr(info, "duration", 0.0) or 0.0)
+                detected_language = getattr(info, "language", None)
+                for raw_segment in segments_iter:
+                    if self._is_cancelled(job_id):
+                        return
+                    text = " ".join(str(raw_segment.text).split())
+                    if text:
+                        word_bounds = subtitle_word_bounds(raw_segment)
+                        start, end = word_bounds or (float(raw_segment.start), float(raw_segment.end))
+                        segments.append(
+                            SubtitleSegment(
+                                start=start,
+                                end=end,
+                                text=text,
+                                timing_from_words=word_bounds is not None,
+                            )
                         )
-                    )
-                if duration:
-                    self._update(job_id, progress=min(0.78, 0.10 + (float(raw_segment.end) / duration) * 0.68))
+                    if duration:
+                        processed = max(0.0, min(duration, float(raw_segment.end)))
+                        self._update(
+                            job_id,
+                            progress=min(0.78, 0.10 + (processed / duration) * 0.68),
+                            message=f"正在识别语音 · 已处理 {srt_timestamp(processed).split(',')[0]} / {srt_timestamp(duration).split(',')[0]}",
+                        )
+            finally:
+                recognition_stop.set()
 
             if self._is_cancelled(job_id):
                 return
@@ -963,11 +989,27 @@ class SubtitleService:
                 original_srt=str(original_srt),
                 original_vtt=str(self._existing_original_vtt(job)) if self._existing_original_vtt(job) else job.original_vtt,
             )
+            last_reported = {"completed": -1}
+
+            def report_translation_progress(completed: int, total: int) -> None:
+                total = max(1, int(total))
+                completed = max(0, min(total, int(completed)))
+                report_step = max(1, total // 50)
+                if completed < total and completed - last_reported["completed"] < report_step:
+                    return
+                last_reported["completed"] = completed
+                self._update(
+                    job_id,
+                    progress=min(0.98, 0.86 + (completed / total) * 0.12),
+                    message=f"正在翻译字幕 ({job.translate_backend}) · {completed}/{total} 段",
+                )
+
             self._translate_segments(
                 segments,
                 job.detected_language or job.source_language or "auto",
                 job.target_language,
                 job.translate_backend,
+                progress_callback=report_translation_progress,
             )
             if self._is_cancelled(job_id):
                 return
@@ -1087,29 +1129,37 @@ class SubtitleService:
         source_language: str,
         target_language: str,
         translate_backend: str = "google",
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> None:
         if not segments:
             return
+        total = len(segments)
+        if progress_callback:
+            progress_callback(0, total)
         if source_language == target_language:
             for segment in segments:
                 segment.translated_text = segment.text
+            if progress_callback:
+                progress_callback(total, total)
             return
         backend = (translate_backend or "google").lower()
         if backend == "none":
             for segment in segments:
                 segment.translated_text = segment.text
+            if progress_callback:
+                progress_callback(total, total)
             return
         if backend == "google":
-            self._translate_with_google(segments, source_language, target_language)
+            self._translate_with_google(segments, source_language, target_language, progress_callback)
             return
         if backend == "deepl":
-            self._translate_with_deepl(segments, source_language, target_language)
+            self._translate_with_deepl(segments, source_language, target_language, progress_callback)
             return
         if backend in {"deepseek", "openai"}:
-            self._translate_with_openai(segments, source_language, target_language)
+            self._translate_with_openai(segments, source_language, target_language, progress_callback)
             return
         if backend == "ollama":
-            self._translate_with_ollama(segments, source_language, target_language)
+            self._translate_with_ollama(segments, source_language, target_language, progress_callback)
             return
 
         errors: list[str] = []
@@ -1123,7 +1173,7 @@ class SubtitleService:
                 errors.append(f"{name}: 未配置")
                 continue
             try:
-                runner(segments, source_language, target_language)
+                runner(segments, source_language, target_language, progress_callback)
                 return
             except Exception as exc:
                 errors.append(f"{name}: {exc}")
@@ -1202,7 +1252,11 @@ class SubtitleService:
         return replace(self.settings, **values)
 
     def _translate_with_google(
-        self, segments: list[SubtitleSegment], source_language: str, target_language: str
+        self,
+        segments: list[SubtitleSegment],
+        source_language: str,
+        target_language: str,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> None:
         import httpx
 
@@ -1223,7 +1277,7 @@ class SubtitleService:
             "Accept": "application/json,text/plain,*/*",
         }
         with httpx.Client(timeout=60, headers=headers, follow_redirects=True) as client:
-            for segment in segments:
+            for index, segment in enumerate(segments, start=1):
                 segment_errors: list[str] = []
                 for endpoint in endpoints:
                     try:
@@ -1249,11 +1303,17 @@ class SubtitleService:
                 if not segment.translated_text:
                     segment.translated_text = segment.text
                     errors.extend(segment_errors[:1])
+                if progress_callback:
+                    progress_callback(index, len(segments))
         if translated_count == 0 and errors:
             raise RuntimeError("Google 免费翻译不可用：" + "；".join(errors[:3]))
 
     def _translate_with_deepl(
-        self, segments: list[SubtitleSegment], source_language: str, target_language: str
+        self,
+        segments: list[SubtitleSegment],
+        source_language: str,
+        target_language: str,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> None:
         import httpx
 
@@ -1263,7 +1323,7 @@ class SubtitleService:
         source = "" if source_language == "auto" else self._deepl_lang(source_language)
         headers = {"Authorization": f"DeepL-Auth-Key {self.settings.deepl_api_key}"}
         with httpx.Client(timeout=120) as client:
-            for segment in segments:
+            for index, segment in enumerate(segments, start=1):
                 data = {
                     "text": segment.text,
                     "target_lang": target,
@@ -1274,6 +1334,8 @@ class SubtitleService:
                 response.raise_for_status()
                 translations = response.json().get("translations") or []
                 segment.translated_text = (translations[0].get("text", "") if translations else "").strip() or segment.text
+                if progress_callback:
+                    progress_callback(index, len(segments))
 
     @staticmethod
     def _deepl_lang(language: str) -> str:
@@ -1282,7 +1344,11 @@ class SubtitleService:
         return aliases.get(value, value or "ZH")
 
     def _translate_with_ollama(
-        self, segments: list[SubtitleSegment], source_language: str, target_language: str
+        self,
+        segments: list[SubtitleSegment],
+        source_language: str,
+        target_language: str,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> None:
         import httpx
 
@@ -1290,7 +1356,7 @@ class SubtitleService:
             raise RuntimeError("Ollama 未配置 OLLAMA_URL")
         endpoint = f"{self.settings.ollama_url}/api/generate"
         with httpx.Client(timeout=180) as client:
-            for segment in segments:
+            for index, segment in enumerate(segments, start=1):
                 prompt = (
                     f"Translate the subtitle from {source_language} to {target_language}. "
                     "Return only the translated subtitle text, no explanation.\n\n"
@@ -1306,8 +1372,16 @@ class SubtitleService:
                 )
                 response.raise_for_status()
                 segment.translated_text = str(response.json().get("response", "")).strip() or segment.text
+                if progress_callback:
+                    progress_callback(index, len(segments))
 
-    def _translate_with_openai(self, segments: list[SubtitleSegment], source_language: str, target_language: str) -> None:
+    def _translate_with_openai(
+        self,
+        segments: list[SubtitleSegment],
+        source_language: str,
+        target_language: str,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> None:
         import httpx
 
         base_url = normalize_openai_base_url(self.settings.openai_base_url)
@@ -1327,10 +1401,12 @@ class SubtitleService:
         batches = [(start, segments[start : start + batch_size]) for start in range(0, len(segments), batch_size)]
 
         limits = httpx.Limits(max_connections=max_concurrency, max_keepalive_connections=max_concurrency)
+        completed = 0
         with httpx.Client(timeout=180, limits=limits) as client:
             if max_concurrency == 1 or len(batches) <= 1:
-                translated_batches = [
-                    self._translate_openai_batch_resilient(
+                translated_batches = []
+                for start, batch in batches:
+                    result = self._translate_openai_batch_resilient(
                         client,
                         endpoint,
                         headers,
@@ -1341,8 +1417,10 @@ class SubtitleService:
                         segments[max(0, start - context_lines) : start],
                         segments[start + len(batch) : start + len(batch) + context_lines],
                     )
-                    for start, batch in batches
-                ]
+                    translated_batches.append(result)
+                    completed += len(result[1])
+                    if progress_callback:
+                        progress_callback(completed, len(segments))
             else:
                 workers = min(max_concurrency, len(batches))
                 translated_batches = []
@@ -1363,7 +1441,11 @@ class SubtitleService:
                         for start, batch in batches
                     ]
                     for future in as_completed(futures):
-                        translated_batches.append(future.result())
+                        result = future.result()
+                        translated_batches.append(result)
+                        completed += len(result[1])
+                        if progress_callback:
+                            progress_callback(completed, len(segments))
 
         for start, translations in sorted(translated_batches, key=lambda item: item[0]):
             batch = segments[start : start + len(translations)]

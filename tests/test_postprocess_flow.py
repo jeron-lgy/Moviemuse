@@ -1970,6 +1970,40 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(result["status"], "waiting_worker")
         self.assertEqual(updated["status"], "waiting_worker")
 
+    def test_single_worker_dispatch_failure_returns_task_to_ready_queue(self) -> None:
+        input_path = self.root / "dispatch-failure.mp4"
+        input_path.write_bytes(b"video")
+        post = self.main.get_postprocess_service()
+        post.update_settings({"auto_transcode_enabled": True})
+        task = post.create_task(av_id="TEST-DISPATCH-FAIL", task_type="subscription", status="ready_to_run")
+        post.update_task(task["id"], input_path=str(input_path))
+
+        with patch.object(self.main, "subtitle_backend_status", return_value={"status": "ok", "online": True}), \
+            patch.object(
+                self.main,
+                "dispatch_postprocess_task",
+                side_effect=self.main.HTTPException(status_code=400, detail="媒体目录未授权"),
+            ):
+            result = self.main.api_run_postprocess_task(task["id"])
+
+        updated = post.get_task(task["id"])
+        self.assertEqual(result["status"], "ready_to_run")
+        self.assertEqual(updated["status"], "ready_to_run")
+        self.assertEqual(updated["error_code"], "worker_dispatch_failed")
+        self.assertIn("媒体目录未授权", updated["error_message"])
+        self.assertTrue(any(event["stage"] == "worker_dispatch_failed" for event in post.list_events(task["id"])))
+
+    def test_prepare_remote_output_path_creates_only_target_directory(self) -> None:
+        target = self.root / "worker-output" / "TEST-PERM" / "movie.mkv"
+
+        result = self.main.prepare_remote_output_path(str(target))
+
+        self.assertTrue(target.parent.is_dir())
+        self.assertFalse(target.exists())
+        self.assertEqual(result["directory"], str(target.parent))
+        if os.name != "nt":
+            self.assertTrue(target.parent.stat().st_mode & 0o020)
+
     def test_repeated_offline_run_keeps_one_compact_worker_event(self) -> None:
         post = self.main.get_postprocess_service()
         post.update_settings({"auto_transcode_enabled": True})

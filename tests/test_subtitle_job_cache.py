@@ -110,6 +110,34 @@ class SubtitleJobCacheTest(unittest.TestCase):
         self.assertEqual(payload["subtitle_path_map"], r"/media=\\NAS\media")
         self.assertNotIn("subtitle_backend_url", payload)
 
+    def test_connection_sync_uses_saved_controller_path_map(self) -> None:
+        self.main.save_console_compute_config(
+            {
+                "subtitle_backend_url": "http://worker:18181",
+                "subtitle_backend_token": "worker-token",
+                "subtitle_path_map": r"/media=\\NAS\media",
+                "whisper_model": "large-v3-turbo",
+            }
+        )
+        captured: dict[str, object] = {}
+
+        def fake_remote_post(path: str, payload: dict[str, object], timeout: float = 30) -> dict[str, object]:
+            captured.update({"path": path, "payload": payload, "timeout": timeout})
+            return {"status": "ok"}
+
+        with patch.object(self.main, "backend_url", return_value="http://worker:18181"), \
+            patch.object(self.main, "remote_post_json", side_effect=fake_remote_post):
+            result = self.main.sync_remote_compute_settings()
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(captured["path"], "/api/compute/settings")
+        payload = captured["payload"]
+        assert isinstance(payload, dict)
+        self.assertEqual(payload["subtitle_path_map"], r"/media=\\NAS\media")
+        self.assertEqual(payload["whisper_model"], "large-v3-turbo")
+        self.assertNotIn("subtitle_backend_url", payload)
+        self.assertNotIn("subtitle_backend_token", payload)
+
     def test_subtitle_upload_rejects_file_over_configured_limit(self) -> None:
         with patch.dict(os.environ, {"SUBTITLE_UPLOAD_MAX_BYTES": str(1024 ** 2)}), \
             patch.object(self.main, "backend_url", return_value=""), \
