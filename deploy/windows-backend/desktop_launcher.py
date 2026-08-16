@@ -21,6 +21,7 @@ APP_TITLE = "MovieMuse Worker"
 DEFAULT_PORT = 18181
 STARTUP_TIMEOUT_SECONDS = 45.0
 SINGLE_INSTANCE_NAME = "Local\\MovieMuseWorkerDesktop"
+LEGACY_MIGRATION_EXCLUDED_DIRECTORIES = {"logs", "webview"}
 
 _backend_process: subprocess.Popen[bytes] | None = None
 _backend_log_handle: Any | None = None
@@ -111,6 +112,16 @@ def _legacy_data_candidates(root: Path) -> list[Path]:
     return candidates
 
 
+def _has_migratable_legacy_data(candidate: Path) -> bool:
+    try:
+        return any(
+            not (item.is_dir() and item.name.lower() in LEGACY_MIGRATION_EXCLUDED_DIRECTORIES)
+            for item in candidate.iterdir()
+        )
+    except OSError:
+        return False
+
+
 def _migrate_legacy_data(root: Path, data_root: Path) -> None:
     target = data_root.resolve()
     marker = target / ".migrated-from-package-data"
@@ -120,7 +131,11 @@ def _migrate_legacy_data(root: Path, data_root: Path) -> None:
         (
             candidate.resolve()
             for candidate in _legacy_data_candidates(root)
-            if candidate.is_dir() and candidate.resolve() != target and any(candidate.iterdir())
+            if (
+                candidate.is_dir()
+                and candidate.resolve() != target
+                and _has_migratable_legacy_data(candidate)
+            )
         ),
         None,
     )
@@ -128,6 +143,8 @@ def _migrate_legacy_data(root: Path, data_root: Path) -> None:
         return
     target.mkdir(parents=True, exist_ok=True)
     for source in legacy.iterdir():
+        if source.is_dir() and source.name.lower() in LEGACY_MIGRATION_EXCLUDED_DIRECTORIES:
+            continue
         destination = target / source.name
         if source.is_dir():
             shutil.copytree(source, destination, dirs_exist_ok=True)
@@ -391,7 +408,10 @@ def main() -> None:
         import webview
 
         root = package_root()
-        storage_path = root / "data" / "local-backend" / "webview"
+        # Keep WebView2's live profile outside the release directory. Besides
+        # surviving upgrades, this prevents the migration process from trying
+        # to copy its own locked Cookies database during startup.
+        storage_path = _default_data_root(root, os.environ) / "webview"
         storage_path.mkdir(parents=True, exist_ok=True)
         window = webview.create_window(
             APP_TITLE,

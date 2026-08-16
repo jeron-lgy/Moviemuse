@@ -66,15 +66,37 @@ class WorkerDesktopLauncherTests(TestCase):
             launcher._migrate_legacy_data(root, target)
             self.assertEqual((target / "whisper-models" / "large-v3-turbo" / "model.bin").read_bytes(), b"model")
 
+    def test_legacy_worker_data_skips_live_webview_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="moviemuse-worker-transient-migration-") as temporary:
+            root = Path(temporary) / "release"
+            legacy = root / "data" / "local-backend"
+            target = Path(temporary) / "local-app-data" / "MovieMuse Worker"
+            (legacy / "webview" / "EBWebView" / "Default" / "Network").mkdir(parents=True)
+            (legacy / "webview" / "EBWebView" / "Default" / "Network" / "Cookies").write_bytes(b"locked")
+            (legacy / "logs").mkdir()
+            (legacy / "logs" / "worker-backend.log").write_text("old log", encoding="utf-8")
+            (legacy / "compute_settings.json").write_text("{}", encoding="utf-8")
+
+            launcher._migrate_legacy_data(root, target)
+
+            self.assertTrue((target / "compute_settings.json").is_file())
+            self.assertFalse((target / "webview").exists())
+            self.assertFalse((target / "logs").exists())
+            self.assertTrue((target / ".migrated-from-package-data").is_file())
+
     def test_legacy_worker_data_is_discovered_in_sibling_release(self) -> None:
         with tempfile.TemporaryDirectory(prefix="moviemuse-worker-sibling-migration-") as temporary:
             releases = Path(temporary)
             old_root = releases / "Moviemuse-Windows-Worker-v2.3.3-win64"
-            new_root = releases / "Moviemuse-Windows-Worker-v2.4.0-win64"
+            transient_root = releases / "Moviemuse-Windows-Worker-v2.4.0-win64"
             target = releases / "local-app-data" / "MovieMuse Worker"
             runtime = old_root / "data" / "local-backend" / "gpu-runtime" / "runtime.dll"
             runtime.parent.mkdir(parents=True)
             runtime.write_bytes(b"runtime")
+            transient_webview = transient_root / "data" / "local-backend" / "webview"
+            transient_webview.mkdir(parents=True)
+            (transient_webview / "Cookies").write_bytes(b"transient")
+            new_root = releases / "Moviemuse-Windows-Worker-v2.4.1-win64"
             new_root.mkdir(parents=True)
 
             launcher._migrate_legacy_data(new_root, target)
