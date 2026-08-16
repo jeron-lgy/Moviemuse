@@ -11,9 +11,9 @@
     <section class="service-grid">
       <BaseCard as="button" class="service-card" type="button" @click="computeDialog = true">
         <span>算力端</span>
-        <strong>{{ backendOnline ? '在线' : '离线' }}</strong>
-        <em :class="{ on: backendOnline }">{{ connection.subtitle_backend_url || '本机模式 / 未配置地址' }}</em>
-        <i :class="{ on: backendOnline }"></i>
+        <strong>{{ backendStateLabel }}</strong>
+        <em :class="{ on: backendOnline, warn: backendPairingRequired }">{{ connection.subtitle_backend_url || '本机模式 / 未配置地址' }}</em>
+        <i :class="{ on: backendOnline, warn: backendPairingRequired }"></i>
       </BaseCard>
       <BaseCard as="button" class="service-card" type="button" @click="translateDialog = true">
         <span>翻译后端</span>
@@ -88,8 +88,8 @@
       <div class="compute-settings">
         <section class="settings-section">
           <BaseSwitch v-model="computeEnabled" label="启用 Windows 算力端" />
-          <div class="worker-connection-summary" :class="{ online: backendOnline }">
-            <div><strong>{{ backendOnline ? '算力端已连接' : computeEnabled ? '等待连接算力端' : '算力端未启用' }}</strong><span>{{ backendStatus.readiness?.summary || connection.subtitle_backend_url || '可以自动扫描同一局域网中的 Worker' }}</span></div>
+          <div class="worker-connection-summary" :class="{ online: backendOnline, pairing: backendPairingRequired }">
+            <div><strong>{{ workerConnectionTitle }}</strong><span>{{ backendPairingRequired ? '网络已经连通，请输入 Worker 显示的六位配对码' : backendStatus.readiness?.summary || connection.subtitle_backend_url || '可以自动扫描同一局域网中的 Worker' }}</span></div>
             <BaseButton type="button" :disabled="discoveringWorkers" @click="discoverWorkers">{{ discoveringWorkers ? '扫描中…' : '自动扫描' }}</BaseButton>
           </div>
           <div v-if="discoveredWorkers.length" class="worker-discovery-list">
@@ -100,10 +100,10 @@
           </div>
           <div class="form-grid compact-grid">
             <FormField label="算力端地址" wide>
-              <input v-model.trim="connection.subtitle_backend_url" placeholder="自动扫描失败时可手动填写 http://WINDOWS-IP:18181">
+              <input v-model.trim="connection.subtitle_backend_url" placeholder="可手动填写 192.168.2.46:18181 或完整 http:// 地址" @input="selectedWorker = null">
             </FormField>
-            <FormField v-if="selectedWorker" label="六位配对码" wide hint="配对码显示在 Windows Worker 概览页；API Token 会自动生成并安全保存。">
-              <div class="pairing-input"><input v-model.trim="pairingCode" inputmode="numeric" maxlength="6" placeholder="000000"><BaseButton variant="primary" type="button" :disabled="pairingWorker || pairingCode.length !== 6" @click="pairSelectedWorker">{{ pairingWorker ? '配对中…' : '配对并连接' }}</BaseButton></div>
+            <FormField v-if="computeEnabled" label="六位配对码" wide hint="自动扫描或手动填写地址都可以配对；API Token 会自动生成并安全保存。">
+              <div class="pairing-input"><input v-model.trim="pairingCode" inputmode="numeric" maxlength="6" placeholder="000000"><BaseButton variant="primary" type="button" :disabled="pairingWorker || pairingCode.length !== 6 || !connection.subtitle_backend_url" @click="pairSelectedWorker">{{ pairingWorker ? '配对中…' : '使用此地址配对' }}</BaseButton></div>
             </FormField>
           </div>
         </section>
@@ -383,7 +383,14 @@ const providerFields = {
 
 const activeProvider = computed(() => providerCards.find((item) => item.value === settings.default_translate_backend))
 const activeProviderFields = computed(() => providerFields[settings.default_translate_backend] || providerFields.google)
-const backendOnline = computed(() => !!backendStatus.value.online)
+const backendPairingRequired = computed(() => !!backendStatus.value.pairing_required)
+const backendOnline = computed(() => !!backendStatus.value.online && !backendPairingRequired.value)
+const backendStateLabel = computed(() => backendPairingRequired.value ? '待配对' : backendOnline.value ? '在线' : '离线')
+const workerConnectionTitle = computed(() => {
+  if (!computeEnabled.value) return '算力端未启用'
+  if (backendPairingRequired.value) return '算力端等待配对'
+  return backendOnline.value ? '算力端已连接' : '等待连接算力端'
+})
 const computeCallbackWarning = computed(() => {
   if (!computeEnabled.value) return ''
   const value = String(settings.console_public_url || '').trim()
@@ -584,13 +591,16 @@ function selectWorker(worker) {
 }
 
 async function pairSelectedWorker() {
-  if (!selectedWorker.value?.url) return
+  let workerUrl = String(connection.subtitle_backend_url || '').trim().replace(/\/+$/, '')
+  if (!workerUrl) return
+  if (!/^https?:\/\//i.test(workerUrl)) workerUrl = `http://${workerUrl}`
+  connection.subtitle_backend_url = workerUrl
   pairingWorker.value = true
   errorMessage.value = ''
   try {
     if (!settings.console_public_url) settings.console_public_url = window.location.origin
     const result = await postJson('/api/subtitle/pair', {
-      worker_url: selectedWorker.value.url,
+      worker_url: workerUrl,
       pairing_code: pairingCode.value
     })
     Object.assign(connection, result.connection || {})
@@ -1383,6 +1393,10 @@ h1 {
   color: var(--mm-primary);
 }
 
+.service-card em.warn {
+  color: var(--mm-warning);
+}
+
 .service-card i {
   position: absolute;
   top: 28px;
@@ -1397,6 +1411,11 @@ h1 {
 .service-card i.on {
   background: var(--mm-primary);
   box-shadow: 0 0 0 10px var(--mm-primary-soft);
+}
+
+.service-card i.warn {
+  background: var(--mm-warning);
+  box-shadow: 0 0 0 10px var(--mm-warning-soft);
 }
 
 .task-panel {
@@ -1585,6 +1604,11 @@ h1 {
 
 .worker-connection-summary.online {
   border-color: rgba(72, 190, 112, 0.42);
+}
+
+.worker-connection-summary.pairing {
+  border-color: var(--mm-warning-border);
+  background: var(--mm-warning-soft);
 }
 
 .worker-connection-summary div,

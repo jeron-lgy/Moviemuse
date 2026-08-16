@@ -30,6 +30,24 @@ class WorkerSystemMetricsTests(TestCase):
 
         self.assertEqual(str(network), "192.168.2.0/24")
 
+    def test_controller_reports_reachable_worker_as_waiting_for_pairing(self) -> None:
+        with (
+            mock.patch.object(self.main, "backend_url", return_value="http://192.168.2.46:18181"),
+            mock.patch.object(
+                self.main,
+                "remote_get_with_timeout",
+                side_effect=self.main.HTTPException(status_code=401, detail="字幕 API token 不正确"),
+            ),
+            mock.patch.object(self.main, "load_subtitle_jobs_cache", return_value={}),
+            mock.patch.object(self.main, "console_settings_payload", return_value={}),
+        ):
+            status = self.main.subtitle_backend_status()
+
+        self.assertFalse(status["online"])
+        self.assertTrue(status["reachable"])
+        self.assertTrue(status["pairing_required"])
+        self.assertEqual(status["status"], "pairing_required")
+
     def test_cpu_usage_uses_system_time_deltas(self) -> None:
         usage = self.main.cpu_usage_from_system_times(
             (100, 1_000, 1_000),

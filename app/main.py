@@ -2591,6 +2591,15 @@ def subtitle_backend_status() -> dict[str, object]:
         status["backend_url"] = backend_url()
         return status
     except HTTPException as exc:
+        if exc.status_code == 401:
+            status = offline_backend_status("算力端已找到，但尚未完成安全配对")
+            status.update({
+                "status": "pairing_required",
+                "reachable": True,
+                "pairing_required": True,
+                "auth_error": str(exc.detail),
+            })
+            return status
         return offline_backend_status(str(exc.detail))
 
 
@@ -3582,6 +3591,11 @@ def test_subtitle_backend(
             response.raise_for_status()
             payload = response.json()
     except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 401:
+            raise HTTPException(
+                status_code=401,
+                detail="算力端已找到，但尚未配对。请填写 Worker 概览页显示的六位配对码。",
+            ) from exc
         raise HTTPException(status_code=exc.response.status_code, detail=f"算力端返回错误: {exc.response.text}") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"无法连接算力端: {exc}") from exc
