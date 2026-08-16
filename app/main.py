@@ -17,6 +17,9 @@ import hashlib
 import base64
 import codecs
 import struct
+import ipaddress
+import socket
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -342,6 +345,7 @@ def remote_settings() -> dict[str, Any]:
         "whisper_device": "cuda",
         "whisper_compute_type": "float16",
         "subtitle_max_workers": 1,
+        "subtitle_workers_auto": True,
         "translation_max_workers": 1,
         "subtitle_output_dir": os.getenv("SUBTITLE_OUTPUT_DIR", ""),
         "subtitle_path_map": "",
@@ -546,6 +550,7 @@ def compute_settings_payload(settings_obj: Any, config: dict[str, Any] | None = 
         "whisper_device": value("whisper_device", "device", "cuda"),
         "whisper_compute_type": value("whisper_compute_type", "compute_type", "float16"),
         "subtitle_max_workers": value("subtitle_max_workers", "max_workers", 1),
+        "subtitle_workers_auto": bool(config.get("subtitle_workers_auto", True)),
         "translation_max_workers": value("translation_max_workers", "translation_max_workers", 1),
         "subtitle_output_dir": str(value("subtitle_output_dir", "default_output_dir", "") or ""),
         "subtitle_path_map": config.get("subtitle_path_map", ""),
@@ -575,6 +580,7 @@ SAVED_COMPUTE_SETTING_KEYS = {
     "whisper_device",
     "whisper_compute_type",
     "subtitle_max_workers",
+    "subtitle_workers_auto",
     "translation_max_workers",
     "subtitle_output_dir",
     "subtitle_path_map",
@@ -600,8 +606,6 @@ SAVED_COMPUTE_SETTING_KEYS = {
 
 REMOTE_COMPUTE_SETTING_KEYS = {
     "whisper_model",
-    "whisper_device",
-    "whisper_compute_type",
     "subtitle_max_workers",
     "translation_max_workers",
     "subtitle_path_map",
@@ -622,9 +626,71 @@ REMOTE_COMPUTE_SETTING_KEYS = {
     "ollama_model",
 }
 
+WORKER_LOCAL_SETTING_KEYS = {
+    "whisper_model_dir",
+    "whisper_device",
+    "whisper_compute_type",
+}
+
+
+def worker_safe_concurrency_limits(gpus: list[dict[str, Any]] | None = None) -> dict[str, int]:
+    candidates = gpus if gpus is not None else gpu_summary()
+    memory_mb = max(
+        (int(item.get("memory_total_mb") or 0) for item in candidates if isinstance(item, dict)),
+        default=0,
+    )
+    cpu_count = max(1, int(os.cpu_count() or 1))
+    return {
+        "subtitle": 2 if memory_mb >= 20 * 1024 else 1,
+        "translation": max(1, min(2, cpu_count // 4)),
+        "transcode": 2 if memory_mb >= 16 * 1024 else 1,
+    }
+
+
+def normalize_worker_compute_payload(payload: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Apply controller requests without allowing them to replace Worker-local decisions."""
+    normalized = {key: value for key, value in payload.items() if key not in WORKER_LOCAL_SETTING_KEYS}
+    gpus = gpu_summary()
+    limits = worker_safe_concurrency_limits(gpus)
+    device = "cuda" if gpus else "cpu"
+    compute_type = "float16" if gpus else "int8"
+    for key, limit_name in (
+        ("subtitle_max_workers", "subtitle"),
+        ("translation_max_workers", "translation"),
+    ):
+        raw = normalized.get(key, current.get(f"controller_requested_{key}", current.get(key, 1)))
+        try:
+            requested = max(1, int(raw))
+        except (TypeError, ValueError):
+            requested = 1
+        normalized[f"controller_requested_{key}"] = requested
+        normalized[key] = min(requested, limits[limit_name])
+    normalized.update({
+        "whisper_device": device,
+        "whisper_compute_type": compute_type,
+        "worker_safe_subtitle_max_workers": limits["subtitle"],
+        "worker_safe_translation_max_workers": limits["translation"],
+        "worker_safe_transcode_max_workers": limits["transcode"],
+    })
+    return normalized
+
+
+def migrate_compute_config_ownership() -> None:
+    _, _, data_dir = settings()
+    current = load_compute_config(data_dir)
+    if compute_node_only():
+        migrated = {**current, **normalize_worker_compute_payload(current, current)}
+    else:
+        migrated = {key: value for key, value in current.items() if key not in WORKER_LOCAL_SETTING_KEYS}
+    if migrated != current:
+        save_compute_config(data_dir, migrated)
+
 
 def remote_compute_settings_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    return {key: payload[key] for key in REMOTE_COMPUTE_SETTING_KEYS if key in payload}
+    result = {key: payload[key] for key in REMOTE_COMPUTE_SETTING_KEYS if key in payload}
+    if bool(payload.get("subtitle_workers_auto")):
+        result["subtitle_max_workers"] = 999
+    return result
 
 
 def current_remote_compute_settings_payload() -> dict[str, Any]:
@@ -675,6 +741,8 @@ def save_local_compute_settings(payload: dict[str, Any]) -> dict[str, object]:
     _, _, data_dir = settings()
     config = load_compute_config(data_dir)
     payload = restore_secret_placeholders(payload, config)
+    if compute_node_only():
+        payload = normalize_worker_compute_payload(payload, config)
     config.update(payload)
     save_compute_config(data_dir, config)
     restarted = reset_subtitle_service_if_idle()
@@ -689,6 +757,9 @@ def save_console_compute_config(payload: dict[str, Any]) -> dict[str, Any]:
     _, _, data_dir = settings()
     config = load_compute_config(data_dir)
     payload = restore_secret_placeholders(payload, config)
+    for key in WORKER_LOCAL_SETTING_KEYS:
+        config.pop(key, None)
+        payload.pop(key, None)
     config.update(payload)
     save_compute_config(data_dir, config)
     return config
@@ -921,6 +992,49 @@ worker_runtime_control = WorkerRuntimeControl()
 worker_software_update_service: WorkerSoftwareUpdateService | None = None
 worker_gpu_runtime_service: WorkerGpuRuntimeService | None = None
 worker_readiness_service = WorkerReadinessService()
+worker_pairing_lock = threading.RLock()
+worker_pairing_state: dict[str, Any] = {}
+WORKER_PAIRING_TTL_SECONDS = 10 * 60
+
+
+def worker_pairing_payload(*, include_code: bool = False) -> dict[str, Any]:
+    now = time.time()
+    with worker_pairing_lock:
+        if float(worker_pairing_state.get("expires_at") or 0) <= now:
+            worker_pairing_state.update({
+                "code": f"{secrets.randbelow(1_000_000):06d}",
+                "expires_at": now + WORKER_PAIRING_TTL_SECONDS,
+            })
+        payload = {
+            "paired": bool(frontend_api_token()),
+            "expires_at": float(worker_pairing_state["expires_at"]),
+        }
+        if include_code:
+            payload["code"] = str(worker_pairing_state["code"])
+        return payload
+
+
+def consume_worker_pairing_code(code: str) -> bool:
+    expected = worker_pairing_payload(include_code=True)
+    candidate = re.sub(r"\D", "", str(code or ""))
+    if len(candidate) != 6 or not secrets.compare_digest(candidate, str(expected.get("code") or "")):
+        return False
+    with worker_pairing_lock:
+        worker_pairing_state.clear()
+    return True
+
+
+def worker_pairing_attempt_allowed() -> bool:
+    now = time.time()
+    with worker_pairing_lock:
+        failures = [float(value) for value in worker_pairing_state.get("failures", []) if float(value) > now - 60]
+        worker_pairing_state["failures"] = failures
+        return len(failures) < 8
+
+
+def record_worker_pairing_failure() -> None:
+    with worker_pairing_lock:
+        worker_pairing_state.setdefault("failures", []).append(time.time())
 
 
 class SubtitleJobCreate(BaseModel):
@@ -1008,6 +1122,8 @@ def require_subtitle_token(
 ) -> None:
     expected = frontend_api_token()
     if not expected:
+        if compute_node_only():
+            raise HTTPException(status_code=401, detail="算力端尚未与 MovieMuse 配对")
         return
     bearer = ""
     if authorization and authorization.lower().startswith("bearer "):
@@ -2141,6 +2257,7 @@ def backend_path_preview(sample_path: str | None = None, remote_status: dict[str
 
 def local_node_status() -> dict[str, object]:
     service = get_subtitle_service()
+    model_service = get_worker_model_service()
     _, _, data_dir = settings()
     config = load_compute_config(data_dir)
     compute_settings = compute_settings_payload(service.settings, config)
@@ -2150,6 +2267,7 @@ def local_node_status() -> dict[str, object]:
     transcode_items = all_transcode_items[:10]
     active_transcode = [job for job in all_transcode_items if job.get("status") in {"queued", "running"}]
     gpus = gpu_summary()
+    safe_limits = worker_safe_concurrency_limits(gpus)
     return {
         "status": "ok",
         "online": True,
@@ -2164,7 +2282,11 @@ def local_node_status() -> dict[str, object]:
             "max_workers": service.settings.max_workers,
             "default_output_dir": str(service.settings.default_output_dir) if service.settings.default_output_dir else "",
             "translation_backends": translation_backend_options(service.settings),
-            "local_models": local_model_dirs(service.settings.model_dir),
+            "local_models": [
+                {"name": item["id"], "size": item.get("actual_size_bytes") or item.get("size_bytes") or 0}
+                for item in model_service.models(service.settings.default_model)
+                if item.get("installed") and item.get("verified")
+            ],
         }),
         "hardware": {
             "cpu": platform.processor() or platform.machine() or "未知 CPU",
@@ -2176,6 +2298,15 @@ def local_node_status() -> dict[str, object]:
         "model_recommendation": whisper_model_recommendation(gpus),
         "gpu_runtime": get_worker_gpu_runtime_service().status(),
         "software_update": get_worker_software_update_service().status(),
+        "readiness": worker_readiness_service.snapshot(),
+        "effective_config": {
+            "model": service.settings.default_model,
+            "device": service.settings.device,
+            "compute_type": service.settings.compute_type,
+            "subtitle_workers": service.settings.max_workers,
+            "translation_workers": service.settings.translation_max_workers,
+            "safe_limits": safe_limits,
+        },
         "jobs": {
             "total": len(jobs),
             "active": len(active_jobs),
@@ -2341,6 +2472,7 @@ def worker_console_payload() -> dict[str, Any]:
     gpus = gpu_summary()
     gpu_runtime = get_worker_gpu_runtime_service().status()
     model_recommendation = whisper_model_recommendation(gpus)
+    safe_limits = worker_safe_concurrency_limits(gpus)
     activities = worker_activity_items()
     now = time.time()
     active_states = {"queued", "running", "translating"}
@@ -2371,9 +2503,14 @@ def worker_console_payload() -> dict[str, Any]:
             "model": service.settings.default_model,
             "subtitle_workers": service.settings.max_workers,
             "translation_workers": service.settings.translation_max_workers,
-            "transcode_workers": max(1, int(config.get("transcode_max_workers") or os.getenv("TRANSCODE_MAX_WORKERS", "1"))),
+            "transcode_workers": safe_limits["transcode"],
             "device": service.settings.device,
             "compute_type": service.settings.compute_type,
+            "requested": {
+                "subtitle_workers": int(config.get("controller_requested_subtitle_max_workers") or service.settings.max_workers),
+                "translation_workers": int(config.get("controller_requested_translation_max_workers") or service.settings.translation_max_workers),
+            },
+            "safe_limits": safe_limits,
             "source": "controller",
         },
         "activities": activities,
@@ -2423,8 +2560,10 @@ def require_worker_model_access(
 ) -> None:
     expected = frontend_api_token()
     client_host = str(request.client.host if request.client else "")
-    if not expected or client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
+    if client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
         return
+    if not expected:
+        raise HTTPException(status_code=401, detail="算力端尚未与 MovieMuse 配对")
     bearer = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else ""
     if x_api_key != expected and bearer != expected:
         raise HTTPException(status_code=401, detail="模型管理仅允许在算力端本机操作")
@@ -3089,6 +3228,109 @@ def api_subtitle_console() -> dict[str, object]:
     return subtitle_console_payload()
 
 
+def worker_discovery_network(host: str) -> ipaddress.IPv4Network:
+    candidate = str(host or "").strip()
+    if not candidate:
+        candidate = str(urlparse(console_public_url()).hostname or "")
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        try:
+            address = ipaddress.ip_address(socket.gethostbyname(candidate))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="无法确定局域网地址，请手动填写算力端地址") from exc
+    if not isinstance(address, ipaddress.IPv4Address) or not (address.is_private or address.is_loopback):
+        raise HTTPException(status_code=400, detail="自动发现仅支持局域网 IPv4 地址")
+    # Windows accepts every address in 127.0.0.0/8 as loopback. Scanning a
+    # loopback /24 would therefore report the same local Worker 254 times.
+    prefix = 32 if address.is_loopback else 24
+    return ipaddress.ip_network(f"{address}/{prefix}", strict=False)
+
+
+def probe_worker_discovery(address: ipaddress.IPv4Address, port: int) -> dict[str, Any] | None:
+    url = f"http://{address}:{port}"
+    try:
+        with httpx.Client(timeout=httpx.Timeout(0.8), trust_env=False) as client:
+            response = client.get(f"{url}/api/worker/discovery")
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("service") != "moviemuse-worker":
+        return None
+    return {**payload, "ip": str(address), "url": url}
+
+
+@app.get("/api/subtitle/discovery")
+def api_discover_subtitle_workers(host: str = "", port: int = 18181) -> dict[str, Any]:
+    if port < 1 or port > 65535:
+        raise HTTPException(status_code=400, detail="端口范围不正确")
+    network = worker_discovery_network(host)
+    workers: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=48, thread_name_prefix="worker-discovery") as executor:
+        futures = {executor.submit(probe_worker_discovery, address, port): address for address in network.hosts()}
+        for future in as_completed(futures):
+            result = future.result()
+            if result:
+                workers.append(result)
+    workers.sort(key=lambda item: tuple(int(part) for part in str(item["ip"]).split(".")))
+    return {"status": "ok", "network": str(network), "workers": workers}
+
+
+@app.post("/api/subtitle/pair")
+async def api_pair_subtitle_worker(request: Request) -> dict[str, Any]:
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="配对信息格式不正确")
+    worker_url = str(payload.get("worker_url") or "").strip().rstrip("/")
+    parsed = urlparse(worker_url)
+    try:
+        worker_ip = ipaddress.ip_address(str(parsed.hostname or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="算力端地址必须使用局域网 IP") from exc
+    if parsed.scheme != "http" or not (worker_ip.is_private or worker_ip.is_loopback):
+        raise HTTPException(status_code=400, detail="配对仅支持局域网 HTTP 算力端")
+    pair_payload = {
+        "pairing_code": str(payload.get("pairing_code") or ""),
+        "controller_url": console_public_url(),
+    }
+    try:
+        with httpx.Client(timeout=8, trust_env=False) as client:
+            response = client.post(f"{worker_url}/api/worker/pair", json=pair_payload)
+            response.raise_for_status()
+            paired = response.json()
+    except httpx.HTTPStatusError as exc:
+        try:
+            detail = str(exc.response.json().get("detail") or exc.response.text)
+        except (ValueError, AttributeError):
+            detail = exc.response.text
+        raise HTTPException(status_code=exc.response.status_code, detail=f"算力端配对失败：{detail}") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"无法连接算力端：{exc}") from exc
+    token = str(paired.get("token") or "") if isinstance(paired, dict) else ""
+    if not token:
+        raise HTTPException(status_code=502, detail="算力端没有返回配对凭据")
+    save_console_compute_config({"subtitle_backend_url": worker_url, "subtitle_backend_token": token})
+    remote_settings: dict[str, Any] | None = None
+    sync_warning = ""
+    try:
+        remote_settings = sync_remote_compute_settings()
+    except HTTPException as exc:
+        sync_warning = f"配对凭据已保存，但控制端配置暂未同步：{exc.detail}"
+    return {
+        "status": "ok",
+        "settings_synced": remote_settings is not None,
+        "sync_warning": sync_warning,
+        "connection": {
+            "subtitle_backend_url": worker_url,
+            "subtitle_backend_token": SECRET_PLACEHOLDER,
+        },
+        "worker": paired.get("worker", {}),
+        "remote_settings": redact_secret_response(remote_settings),
+        "backend_status": subtitle_backend_status(),
+    }
+
+
 @app.post("/api/subtitle/connection")
 async def api_save_subtitle_connection(request: Request) -> dict[str, object]:
     payload = await request.json()
@@ -3525,12 +3767,70 @@ def api_subtitle_node_status() -> dict[str, object]:
     return local_node_status()
 
 
-@app.get("/api/worker/status")
+def worker_discovery_payload() -> dict[str, Any]:
+    gpus = gpu_summary()
+    recommendation = whisper_model_recommendation(gpus)
+    readiness = worker_readiness_service.snapshot()
+    pairing = worker_pairing_payload(include_code=False)
+    return {
+        "service": "moviemuse-worker",
+        "hostname": platform.node() or "Windows Worker",
+        "port": int(os.getenv("PORT", "18181")),
+        "build_version": worker_build_version(),
+        "gpu": (gpus or [{}])[0],
+        "recommended_model": recommendation.get("recommended_model"),
+        "readiness": {
+            "status": readiness.get("status"),
+            "ready": bool(readiness.get("ready")),
+            "summary": readiness.get("summary"),
+        },
+        "pairing_required": not bool(pairing.get("paired")),
+    }
+
+
+@app.get("/api/worker/discovery")
+def api_worker_discovery() -> dict[str, Any]:
+    if not compute_node_only():
+        raise HTTPException(status_code=404, detail="当前实例不是 Windows 算力端")
+    return worker_discovery_payload()
+
+
+@app.post("/api/worker/pair")
+async def api_worker_pair(request: Request) -> dict[str, Any]:
+    if not compute_node_only():
+        raise HTTPException(status_code=404, detail="当前实例不是 Windows 算力端")
+    client_host = str(request.client.host if request.client else "")
+    try:
+        client_ip = ipaddress.ip_address(client_host)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="配对仅允许来自局域网") from exc
+    if not (client_ip.is_private or client_ip.is_loopback):
+        raise HTTPException(status_code=403, detail="配对仅允许来自局域网")
+    if not worker_pairing_attempt_allowed():
+        raise HTTPException(status_code=429, detail="配对尝试过于频繁，请稍后再试")
+    payload = await request.json()
+    if not isinstance(payload, dict) or not consume_worker_pairing_code(str(payload.get("pairing_code") or "")):
+        record_worker_pairing_failure()
+        raise HTTPException(status_code=401, detail="配对码不正确或已过期")
+    token = secrets.token_urlsafe(32)
+    _, _, data_dir = settings()
+    config = load_compute_config(data_dir)
+    config["subtitle_api_token"] = token
+    controller_url = str(payload.get("controller_url") or "").strip().rstrip("/")
+    if controller_url:
+        config["paired_controller_url"] = controller_url
+    save_compute_config(data_dir, config)
+    return {"status": "ok", "token": token, "worker": worker_discovery_payload()}
+
+
+@app.get("/api/worker/status", dependencies=[Depends(require_worker_model_access)])
 def api_worker_status() -> dict[str, Any]:
-    return worker_console_payload()
+    payload = worker_console_payload()
+    payload["pairing"] = worker_pairing_payload(include_code=True)
+    return payload
 
 
-@app.get("/api/worker/readiness")
+@app.get("/api/worker/readiness", dependencies=[Depends(require_worker_model_access)])
 def api_worker_readiness() -> dict[str, Any]:
     return worker_readiness_service.snapshot()
 
@@ -3553,7 +3853,7 @@ def api_worker_runtime_action(action: str) -> dict[str, Any]:
     return {"status": "ok", **runtime}
 
 
-@app.get("/api/worker/models")
+@app.get("/api/worker/models", dependencies=[Depends(require_worker_model_access)])
 def api_worker_models() -> dict[str, Any]:
     service = get_subtitle_service()
     manager = get_worker_model_service()
@@ -3576,12 +3876,12 @@ def api_worker_check_model_updates(force: bool = False) -> dict[str, Any]:
     return {"status": "ok", **result, "models": manager.models(service.settings.default_model)}
 
 
-@app.get("/api/worker/software-update")
+@app.get("/api/worker/software-update", dependencies=[Depends(require_worker_model_access)])
 def api_worker_software_update() -> dict[str, Any]:
     return get_worker_software_update_service().status()
 
 
-@app.get("/api/worker/gpu-runtime")
+@app.get("/api/worker/gpu-runtime", dependencies=[Depends(require_worker_model_access)])
 def api_worker_gpu_runtime() -> dict[str, Any]:
     return get_worker_gpu_runtime_service().status()
 
@@ -3687,7 +3987,7 @@ def api_worker_open_model_folder(model_id: str) -> dict[str, str]:
     return {"status": "ok", "path": str(path)}
 
 
-@app.get("/api/worker/diagnostics")
+@app.get("/api/worker/diagnostics", dependencies=[Depends(require_worker_model_access)])
 def api_worker_diagnostics() -> dict[str, Any]:
     payload = worker_console_payload()
     return {
@@ -11619,6 +11919,7 @@ def submit_jellyfin_transcode_job(resolved: dict[str, Any], target_codec: str | 
 def start_subscription_polling() -> None:
     global subscription_poll_thread
     apply_system_proxy_settings()
+    migrate_compute_config_ownership()
     if compute_node_only():
         get_subtitle_service()
         return
@@ -12437,6 +12738,17 @@ def active_postprocess_worker_count() -> int:
     return len(get_postprocess_service().list_tasks(statuses=sorted(WORKER_ACTIVE_TASK_STATUSES), limit=500))
 
 
+def effective_postprocess_worker_limit(settings_payload: dict[str, Any], worker_status: dict[str, Any]) -> int:
+    requested = max(1, min(8, int(settings_payload.get("max_concurrency") or 1)))
+    effective = worker_status.get("effective_config") if isinstance(worker_status, dict) else {}
+    limits = effective.get("safe_limits") if isinstance(effective, dict) else {}
+    try:
+        worker_limit = max(1, int((limits or {}).get("transcode") or requested))
+    except (TypeError, ValueError):
+        worker_limit = requested
+    return min(requested, worker_limit)
+
+
 def postprocess_task_needs_worker(task: dict[str, Any], settings_payload: dict[str, Any]) -> bool:
     if bool(settings_payload.get("auto_transcode_enabled")):
         return True
@@ -12555,7 +12867,7 @@ def run_selected_postprocess_tasks(task_ids: list[str]) -> dict[str, object]:
             "tasks": updated,
         }
 
-    max_concurrency = max(1, min(8, int(settings_payload.get("max_concurrency") or 1)))
+    max_concurrency = effective_postprocess_worker_limit(settings_payload, worker_status)
     active_count = active_postprocess_worker_count()
     available_slots = max(0, max_concurrency - active_count)
     if available_slots <= 0:
@@ -12685,7 +12997,7 @@ def run_postprocess_queue() -> dict[str, object]:
             "tasks": updated,
         }
 
-    max_concurrency = max(1, min(8, int(settings_payload.get("max_concurrency") or 1)))
+    max_concurrency = effective_postprocess_worker_limit(settings_payload, worker_status)
     active_count = active_postprocess_worker_count()
     available_slots = max(0, max_concurrency - active_count)
     if available_slots <= 0:

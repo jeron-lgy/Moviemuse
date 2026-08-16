@@ -88,50 +88,55 @@
       <div class="compute-settings">
         <section class="settings-section">
           <BaseSwitch v-model="computeEnabled" label="启用 Windows 算力端" />
+          <div class="worker-connection-summary" :class="{ online: backendOnline }">
+            <div><strong>{{ backendOnline ? '算力端已连接' : computeEnabled ? '等待连接算力端' : '算力端未启用' }}</strong><span>{{ backendStatus.readiness?.summary || connection.subtitle_backend_url || '可以自动扫描同一局域网中的 Worker' }}</span></div>
+            <BaseButton type="button" :disabled="discoveringWorkers" @click="discoverWorkers">{{ discoveringWorkers ? '扫描中…' : '自动扫描' }}</BaseButton>
+          </div>
+          <div v-if="discoveredWorkers.length" class="worker-discovery-list">
+            <button v-for="worker in discoveredWorkers" :key="worker.url" type="button" :class="{ active: selectedWorker?.url === worker.url }" @click="selectWorker(worker)">
+              <span><strong>{{ worker.hostname }}</strong><small>{{ worker.url }} · {{ worker.gpu?.name || '未检测到 NVIDIA GPU' }}</small></span>
+              <em>{{ worker.build_version || 'dev' }} · {{ worker.readiness?.ready ? '环境就绪' : '需要配置' }}</em>
+            </button>
+          </div>
           <div class="form-grid compact-grid">
-            <FormField label="算力端地址">
-              <input v-model.trim="connection.subtitle_backend_url" placeholder="http://WINDOWS-IP:18181">
+            <FormField label="算力端地址" wide>
+              <input v-model.trim="connection.subtitle_backend_url" placeholder="自动扫描失败时可手动填写 http://WINDOWS-IP:18181">
             </FormField>
-            <FormField label="回调地址">
-              <input v-model.trim="settings.console_public_url" placeholder="http://unraid-host.local:18188">
-            </FormField>
-            <FormField label="API Token" wide>
-              <SecretInput v-model.trim="connection.subtitle_backend_token" autocomplete="off" placeholder="未设置可留空" />
+            <FormField v-if="selectedWorker" label="六位配对码" wide hint="配对码显示在 Windows Worker 概览页；API Token 会自动生成并安全保存。">
+              <div class="pairing-input"><input v-model.trim="pairingCode" inputmode="numeric" maxlength="6" placeholder="000000"><BaseButton variant="primary" type="button" :disabled="pairingWorker || pairingCode.length !== 6" @click="pairSelectedWorker">{{ pairingWorker ? '配对中…' : '配对并连接' }}</BaseButton></div>
             </FormField>
           </div>
         </section>
 
         <section class="settings-section">
-          <div class="compute-section-head">
-            <strong>Whisper 参数</strong>
-          </div>
+          <div class="compute-section-head"><strong>识别任务</strong><span>设备和计算精度由 Worker 根据硬件自动选择</span></div>
           <div class="form-grid compact-grid">
-            <FormField label="Whisper 模型">
-              <input v-model.trim="settings.whisper_model">
+            <FormField label="当前 Whisper 模型" :hint="modelSelectionHint">
+              <select v-model="settings.whisper_model" :disabled="!installedModels.length">
+                <option v-for="model in installedModels" :key="model.name" :value="model.name">{{ model.name }}</option>
+                <option v-if="!installedModels.length" value="">请先在 Worker 下载模型</option>
+              </select>
             </FormField>
-            <FormField label="设备">
-              <select v-model="settings.whisper_device"><option>cuda</option><option>cpu</option></select>
+            <FormField label="并发策略" hint="自动模式使用 Worker 根据显存计算的安全上限。">
+              <select v-model="settings.subtitle_workers_auto"><option :value="true">自动（推荐）</option><option :value="false">自定义</option></select>
             </FormField>
-            <FormField label="计算类型">
-              <select v-model="settings.whisper_compute_type"><option>float16</option><option>int8_float16</option><option>int8</option><option>float32</option></select>
-            </FormField>
-            <FormField label="并发数">
+            <FormField v-if="!settings.subtitle_workers_auto" label="请求并发数" hint="最终并发不会超过 Worker 安全上限。">
               <input v-model.number="settings.subtitle_max_workers" type="number" min="1" max="4">
             </FormField>
-            <FormField label="模型目录" wide>
-              <input v-model.trim="settings.whisper_model_dir">
-            </FormField>
           </div>
         </section>
 
-        <section class="settings-section">
-          <div class="compute-section-head">
-            <strong>路径映射</strong>
+        <details class="advanced-worker-settings">
+          <summary>高级连接设置</summary>
+          <div class="form-grid compact-grid">
+            <FormField label="回调地址" wide>
+              <input v-model.trim="settings.console_public_url" placeholder="默认使用当前 MovieMuse 地址">
+            </FormField>
+            <FormField label="路径映射" wide>
+              <textarea v-model="settings.subtitle_path_map" rows="3" placeholder="/media=\\NAS\media"></textarea>
+            </FormField>
           </div>
-          <FormField label="映射规则" wide>
-            <textarea v-model="settings.subtitle_path_map" rows="3" placeholder="/media=\\NAS\media"></textarea>
-          </FormField>
-        </section>
+        </details>
 
         <section class="settings-section hardware-section">
           <div class="compute-section-head">
@@ -141,6 +146,7 @@
             <div><span>CPU</span><strong>{{ backendStatus.hardware?.cpu || '未连接' }}</strong></div>
             <div><span>内存</span><strong>{{ memoryLabel }}</strong></div>
             <div><span>显卡</span><strong>{{ gpuLabel }}</strong></div>
+            <div><span>执行配置</span><strong>{{ backendStatus.effective_config?.device || '自动' }} · {{ backendStatus.effective_config?.compute_type || '自动' }}</strong></div>
           </div>
         </section>
       </div>
@@ -299,6 +305,11 @@ const computeEnabled = ref(false)
 const savingCompute = ref(false)
 const savingSettings = ref(false)
 const savingTranscode = ref(false)
+const discoveringWorkers = ref(false)
+const pairingWorker = ref(false)
+const discoveredWorkers = ref([])
+const selectedWorker = ref(null)
+const pairingCode = ref('')
 const loadingQbOptions = ref(false)
 const qbOptionState = ref('')
 const retryingSelected = ref(false)
@@ -312,10 +323,8 @@ let refreshGeneration = 0
 const connection = reactive({ subtitle_backend_url: '', subtitle_backend_token: '' })
 const settings = reactive({
   whisper_model: 'large-v3',
-  whisper_model_dir: '',
-  whisper_device: 'cuda',
-  whisper_compute_type: 'float16',
   subtitle_max_workers: 1,
+  subtitle_workers_auto: true,
   translation_max_workers: 1,
   subtitle_output_dir: '',
   subtitle_path_map: '',
@@ -435,6 +444,17 @@ const memoryLabel = computed(() => {
   return memory ? `${memory.label || ''} · ${memory.used_percent || 0}%` : '未连接'
 })
 const gpuLabel = computed(() => backendStatus.value.hardware?.gpus?.[0]?.label || '未检测')
+const installedModels = computed(() => {
+  const models = backendStatus.value?.settings?.local_models || []
+  return models.filter((item) => item?.name && !String(item.name).startsWith('.'))
+})
+const modelSelectionHint = computed(() => {
+  if (!installedModels.value.length) {
+    const recommended = backendStatus.value?.model_recommendation?.recommended_model
+    return recommended ? `推荐 ${recommended}，请先在 Worker 模型页下载。` : '请先在 Worker 模型页下载并验证模型。'
+  }
+  return `仅显示 Worker 已安装并验证的模型；当前共 ${installedModels.value.length} 个。`
+})
 const transcodeSummary = computed(() => transcodeFormatLabel(postprocessSettings.target_codec))
 const allEncodingPresets = computed(() => [
   ...standardEncodingPresets,
@@ -538,6 +558,54 @@ async function saveConnection() {
   return result
 }
 
+async function discoverWorkers() {
+  discoveringWorkers.value = true
+  errorMessage.value = ''
+  try {
+    const host = window.location.hostname || ''
+    const payload = await api(`/api/subtitle/discovery?host=${encodeURIComponent(host)}`)
+    discoveredWorkers.value = payload.workers || []
+    if (discoveredWorkers.value.length === 1) selectWorker(discoveredWorkers.value[0])
+    notice.value = discoveredWorkers.value.length
+      ? `发现 ${discoveredWorkers.value.length} 台 MovieMuse Worker。`
+      : `没有在 ${payload.network || '当前局域网'} 找到 Worker，可保留手动填写地址。`
+  } catch (error) {
+    errorMessage.value = error.message || '自动扫描失败'
+  } finally {
+    discoveringWorkers.value = false
+  }
+}
+
+function selectWorker(worker) {
+  selectedWorker.value = worker
+  connection.subtitle_backend_url = worker.url || ''
+  computeEnabled.value = true
+  pairingCode.value = ''
+}
+
+async function pairSelectedWorker() {
+  if (!selectedWorker.value?.url) return
+  pairingWorker.value = true
+  errorMessage.value = ''
+  try {
+    if (!settings.console_public_url) settings.console_public_url = window.location.origin
+    const result = await postJson('/api/subtitle/pair', {
+      worker_url: selectedWorker.value.url,
+      pairing_code: pairingCode.value
+    })
+    Object.assign(connection, result.connection || {})
+    backendStatus.value = result.backend_status || backendStatus.value
+    pairingCode.value = ''
+    selectedWorker.value = null
+    notice.value = result.sync_warning || '算力端配对成功，API Token 已自动保存。'
+    await loadConsole()
+  } catch (error) {
+    errorMessage.value = error.message || '算力端配对失败'
+  } finally {
+    pairingWorker.value = false
+  }
+}
+
 async function saveSettings(closeDialog = true) {
   savingSettings.value = true
   errorMessage.value = ''
@@ -560,6 +628,7 @@ async function saveComputeAll() {
   savingCompute.value = true
   errorMessage.value = ''
   try {
+    if (!settings.console_public_url) settings.console_public_url = window.location.origin
     if (computeCallbackWarning.value) {
       throw new Error(computeCallbackWarning.value)
     }
@@ -1503,6 +1572,93 @@ h1 {
   gap: 14px 20px;
 }
 
+.worker-connection-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 14px;
+  border: 1px solid var(--mm-border);
+  border-radius: 8px;
+  background: var(--mm-control-bg);
+}
+
+.worker-connection-summary.online {
+  border-color: rgba(72, 190, 112, 0.42);
+}
+
+.worker-connection-summary div,
+.worker-discovery-list button span {
+  display: grid;
+  gap: 4px;
+}
+
+.worker-connection-summary span,
+.worker-discovery-list small,
+.compute-section-head span {
+  color: var(--mm-muted);
+  font-size: 12px;
+}
+
+.worker-discovery-list {
+  display: grid;
+  gap: 8px;
+}
+
+.worker-discovery-list button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--mm-border);
+  border-radius: 8px;
+  background: var(--mm-control-bg);
+  color: var(--mm-text);
+  text-align: left;
+}
+
+.worker-discovery-list button.active {
+  border-color: var(--mm-primary);
+  background: var(--mm-primary-soft);
+}
+
+.worker-discovery-list em {
+  color: var(--mm-muted);
+  font-size: 12px;
+  font-style: normal;
+  white-space: nowrap;
+}
+
+.pairing-input {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) auto;
+  gap: 10px;
+}
+
+.pairing-input input {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-weight: 700;
+  letter-spacing: .2em;
+}
+
+.advanced-worker-settings {
+  padding: 14px;
+  border: 1px solid var(--mm-border);
+  border-radius: 8px;
+  background: var(--mm-surface);
+}
+
+.advanced-worker-settings summary {
+  cursor: pointer;
+  color: var(--mm-muted);
+  font-weight: 650;
+}
+
+.advanced-worker-settings[open] summary {
+  margin-bottom: 14px;
+}
+
 .settings-section :deep(.mm-field) {
   min-width: 0;
 }
@@ -1517,7 +1673,7 @@ h1 {
 }
 
 .hardware-grid {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 input,

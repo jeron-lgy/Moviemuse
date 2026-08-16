@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Activity, AlertCircle, Box, CheckCircle2, CircleMinus, Copy, Download, ExternalLink,
   Cpu, FileText, FolderOpen, HardDrive, Home, Info, LockKeyhole,
-  Pause, Play, Power, PowerOff, RefreshCw, ShieldCheck, Trash2, Video, X
+  KeyRound, Pause, Play, Power, PowerOff, RefreshCw, ShieldCheck, Trash2, Video, X
 } from '@lucide/vue'
 import { demoModels, demoStatus } from './demo'
 import logoUrl from './assets/moviemuse-worker-logo.png'
@@ -148,6 +148,7 @@ const softwareUpdate = computed(() => status.value?.software_update || {})
 const gpuRuntime = computed(() => status.value?.gpu_runtime || {})
 const modelRecommendation = computed(() => modelData.value?.recommendation || status.value?.model_recommendation || {})
 const readiness = computed(() => status.value?.readiness || {})
+const pairing = computed(() => status.value?.pairing || {})
 const readinessChecks = computed(() => readiness.value?.checks || [])
 const currentJobs = computed(() => activities.value.filter(item => running.has(item.status) || waiting.has(item.status)).slice(0, 3))
 const activeDownload = computed(() => (modelData.value?.downloads || []).find(item => !['completed', 'failed', 'cancelled'].includes(item.state)))
@@ -400,6 +401,12 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <div><label>显卡与推荐模型</label><strong>{{ modelRecommendation.gpu_name || '未检测到 NVIDIA GPU' }}<small v-if="modelRecommendation.memory_total_mb"> · {{ modelSize(modelRecommendation.memory_total_mb * 1048576) }} 显存</small></strong><p>{{ modelRecommendation.reason || '正在检测显卡和显存信息' }}</p></div>
           <div class="recommendation-model"><label>建议下载</label><strong>{{ modelRecommendation.recommended_label || '—' }}</strong><small>实际启用仍由控制端决定</small></div>
           <button class="secondary compact" @click="go('models')"><Box :size="17" />模型中心</button>
+        </article>
+
+        <article class="card pairing-card">
+          <span class="pairing-icon"><KeyRound :size="22" /></span>
+          <div class="pairing-copy"><label>MovieMuse 安全配对</label><strong>{{ pairing.paired ? '已配对，可以接收控制端任务' : '等待 MovieMuse 控制端配对' }}</strong><p>在控制端点击“自动扫描”，然后输入本机显示的六位配对码；不需要手动复制 API Token。</p></div>
+          <div class="pairing-code"><label>一次性配对码</label><button type="button" title="复制配对码" @click="copyText(pairing.code, '配对码已复制')">{{ pairing.code || '------' }}<Copy :size="15" /></button><small>{{ pairing.expires_at ? `${dateTime(pairing.expires_at)} 前有效` : '正在生成' }}</small></div>
         </article>
 
         <article class="card work-card">

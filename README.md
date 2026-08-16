@@ -226,7 +226,7 @@ Windows 路径：\\NAS\media\downloads\movie.mp4
 Windows 算力端的模型目录：
 
 ```text
-data\local-backend\whisper-models
+%LOCALAPPDATA%\MovieMuse Worker\whisper-models
 ```
 
 推荐先使用：
@@ -267,7 +267,7 @@ cd C:\MoviemuseModels
 $root = "whisper-models"
 mkdir $root -Force
 
-hf download h2oai/faster-whisper-large-v3-turbo `
+hf download dropbox-dash/faster-whisper-large-v3-turbo `
   --local-dir "$root\large-v3-turbo"
 ```
 
@@ -280,7 +280,7 @@ cd C:\MoviemuseModels
 $root = "whisper-models"
 mkdir $root -Force
 
-hf download h2oai/faster-whisper-large-v3-turbo `
+hf download dropbox-dash/faster-whisper-large-v3-turbo `
   --local-dir "$root\large-v3-turbo"
 
 hf download Systran/faster-whisper-large-v3 `
@@ -324,19 +324,14 @@ whisper-models\
 把整个 `whisper-models` 文件夹复制到 Windows 算力端的：
 
 ```text
-data\local-backend\whisper-models
+%LOCALAPPDATA%\MovieMuse Worker\whisper-models
 ```
 
-然后在控制台“字幕任务”页面填写：
-
-```text
-模型目录：data\local-backend\whisper-models
-模型名：large-v3-turbo
-```
+然后重启 Worker。在 Worker 模型页完成验证，再在 MovieMuse 控制端选择已经安装的模型；控制端不再填写 Windows 模型目录、设备或计算精度。
 
 模型链接参考：
 
 - [faster-whisper 项目](https://github.com/SYSTRAN/faster-whisper)
 - [faster-whisper-large-v3 模型](https://huggingface.co/Systran/faster-whisper-large-v3)
-- [faster-whisper-large-v3-turbo 模型](https://huggingface.co/h2oai/faster-whisper-large-v3-turbo)
+- [faster-whisper-large-v3-turbo 模型](https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo)
 - [faster-whisper-medium 模型](https://huggingface.co/Systran/faster-whisper-medium)

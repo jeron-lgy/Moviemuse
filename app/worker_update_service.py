@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 
 
-DEFAULT_WORKER_UPDATE_URL = "https://api.github.com/repos/jeron-lgy/Moviemuse/tags?per_page=20"
+DEFAULT_WORKER_UPDATE_URL = "https://raw.githubusercontent.com/jeron-lgy/Moviemuse/main/deploy/windows-backend/worker-release.json"
 UPDATE_CHECK_TTL_SECONDS = 6 * 60 * 60
 VERSION_PATTERN = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-.]([A-Za-z0-9.-]+))?$")
 

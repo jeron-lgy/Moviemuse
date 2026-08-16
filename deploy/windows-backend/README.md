@@ -41,7 +41,7 @@ $env:SUBTITLE_PATH_MAP=''
 
 The release contains no Whisper model weights. Models can be downloaded and verified from the desktop model page after the Worker starts.
 
-Starting with v2.3.0, the default release is a lightweight online package. It also leaves the large NVIDIA cuBLAS and cuDNN runtime libraries out of the zip. The model page detects compatible CUDA 12 / cuDNN 9 DLLs already available to Windows and reuses them. If they are missing, click **安装运行环境** once; the Worker downloads about 1.2 GB into `data\local-backend\gpu-runtime` and asks you to restart the desktop app. This keeps application updates small while Whisper models and GPU libraries remain independently replaceable.
+Starting with v2.3.0, the default release is a lightweight online package. It also leaves the large NVIDIA cuBLAS and cuDNN runtime libraries out of the zip. The model page detects compatible CUDA 12 / cuDNN 9 DLLs already available to Windows and reuses them. If they are missing, click **安装运行环境** once; the Worker downloads about 1.2 GB into `%LOCALAPPDATA%\MovieMuse Worker\gpu-runtime` and asks you to restart the desktop app. Models, GPU libraries, logs, and settings now live outside the release folder and survive upgrades. Existing `data\local-backend` content is copied into the fixed location once on first launch.
 
 The recommended path mapping is controlled by the Unraid console through `SUBTITLE_PROXY_PATH_MAP`, for example:
 
@@ -72,7 +72,7 @@ Model actions in the Worker UI are real local operations:
 - Update is available only for inactive models. The model selected by MovieMuse must be switched in the controller before it can be replaced or removed.
 - Download speed, remaining time, current file, failures, retry, verification, local folder opening, and diagnostics are reported by the Worker API.
 
-The model page also detects NVIDIA GPU memory and recommends a matching Whisper model without changing the controller-selected model. Installed models compare their local Hugging Face revision with the latest repository revision. The overview compares the packaged `BUILD-INFO.txt` version with the latest Worker release tag. Results are cached for six hours, and failed network checks never prevent local compute work.
+The model page also detects NVIDIA GPU memory and recommends a matching Whisper model without changing the controller-selected model. Installed models compare their local Hugging Face revision with the latest repository revision. The overview compares the packaged `BUILD-INFO.txt` version with the dedicated Worker release manifest. Results are cached for six hours, and failed network checks never prevent local compute work.
 
 The downloader honors the standard Hugging Face environment variables `HF_ENDPOINT` and `HF_TOKEN`. For example, a trusted mirror can be configured before startup with:
 
@@ -80,12 +80,12 @@ The downloader honors the standard Hugging Face environment variables `HF_ENDPOI
 $env:HF_ENDPOINT='https://your-huggingface-mirror.example'
 ```
 
-Software version checks use the MovieMuse GitHub tags API by default. A different JSON release manifest with `version` (or `latest_version`) and optional `release_url` can be configured with `MOVIEMUSE_WORKER_UPDATE_URL`; private GitHub repositories can use `MOVIEMUSE_WORKER_UPDATE_TOKEN` or `GITHUB_TOKEN`.
+Software version checks use the dedicated MovieMuse Worker JSON manifest by default. A different manifest with `version` (or `latest_version`) and optional `release_url` can be configured with `MOVIEMUSE_WORKER_UPDATE_URL`; private repositories can use `MOVIEMUSE_WORKER_UPDATE_TOKEN` or `GITHUB_TOKEN`.
 
 Whisper models are kept in a dedicated folder so they can be downloaded or replaced without touching app files:
 
 ```text
-data\local-backend\whisper-models
+%LOCALAPPDATA%\MovieMuse Worker\whisper-models
 ```
 
 Useful links:

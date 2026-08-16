@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import tempfile
 from pathlib import Path
 from unittest import TestCase, mock
 
@@ -42,6 +43,44 @@ class WorkerDesktopLauncherTests(TestCase):
             env = launcher._backend_environment(root, 18181)
         path_items = env["PATH"].split(os.pathsep)
         self.assertEqual(path_items[:2], [str(cublas), str(cudnn)])
+
+    def test_default_data_root_uses_local_app_data(self) -> None:
+        root = Path("C:/MovieMuse-Worker")
+        result = launcher._default_data_root(root, {"LOCALAPPDATA": "C:/Users/test/AppData/Local"})
+        self.assertEqual(result, Path("C:/Users/test/AppData/Local/MovieMuse Worker"))
+
+    def test_legacy_worker_data_is_copied_once(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="moviemuse-worker-migration-") as temporary:
+            root = Path(temporary) / "release"
+            legacy = root / "data" / "local-backend"
+            target = Path(temporary) / "local-app-data" / "MovieMuse Worker"
+            model = legacy / "whisper-models" / "large-v3-turbo" / "model.bin"
+            model.parent.mkdir(parents=True)
+            model.write_bytes(b"model")
+
+            launcher._migrate_legacy_data(root, target)
+            self.assertEqual((target / "whisper-models" / "large-v3-turbo" / "model.bin").read_bytes(), b"model")
+            self.assertTrue((target / ".migrated-from-package-data").is_file())
+
+            model.write_bytes(b"newer-legacy-copy")
+            launcher._migrate_legacy_data(root, target)
+            self.assertEqual((target / "whisper-models" / "large-v3-turbo" / "model.bin").read_bytes(), b"model")
+
+    def test_legacy_worker_data_is_discovered_in_sibling_release(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="moviemuse-worker-sibling-migration-") as temporary:
+            releases = Path(temporary)
+            old_root = releases / "Moviemuse-Windows-Worker-v2.3.3-win64"
+            new_root = releases / "Moviemuse-Windows-Worker-v2.4.0-win64"
+            target = releases / "local-app-data" / "MovieMuse Worker"
+            runtime = old_root / "data" / "local-backend" / "gpu-runtime" / "runtime.dll"
+            runtime.parent.mkdir(parents=True)
+            runtime.write_bytes(b"runtime")
+            new_root.mkdir(parents=True)
+
+            launcher._migrate_legacy_data(new_root, target)
+
+            self.assertEqual((target / "gpu-runtime" / "runtime.dll").read_bytes(), b"runtime")
+            self.assertTrue((target / ".migrated-from-package-data").is_file())
 
     def test_error_page_escapes_runtime_details(self) -> None:
         page = launcher._error_html("<failed>", "token=<secret>")

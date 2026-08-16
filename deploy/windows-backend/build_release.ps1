@@ -212,17 +212,6 @@ if (-not (Test-Path -LiteralPath (Join-Path $packageRoot "MovieMuseWorker.exe") 
     throw "Desktop launcher build did not produce MovieMuseWorker.exe."
 }
 
-$modelRoot = Join-Path $packageRoot "data\local-backend\whisper-models"
-New-Item -ItemType Directory -Path $modelRoot -Force | Out-Null
-@"
-Put downloaded faster-whisper model folders in this directory.
-
-Recommended folder:
-  large-v3-turbo
-
-The model folder must contain files such as model.bin, config.json and tokenizer.json.
-"@ | Set-Content -LiteralPath (Join-Path $modelRoot "PUT_WHISPER_MODELS_HERE.txt") -Encoding UTF8
-
 @"
 MovieMuse Windows Worker $Version
 ================================
@@ -234,15 +223,16 @@ MovieMuse Windows Worker $Version
 
 3. Open the model page. If no compatible CUDA 12 / cuDNN 9 runtime is detected,
    use "Install GPU runtime" once. The download is about 1.2 GB and is stored in
-   data\local-backend\gpu-runtime. Restart MovieMuseWorker.exe after installation.
+   %LOCALAPPDATA%\MovieMuse Worker\gpu-runtime. Restart MovieMuseWorker.exe after installation.
 
-4. Download or verify Whisper model files in the Worker UI.
+4. Download or verify Whisper model files in the Worker UI. Models are stored in
+   %LOCALAPPDATA%\MovieMuse Worker\whisper-models and survive Worker upgrades.
 
 5. The LAN URL uses port 18181, for example:
    http://192.168.x.x:18181
 
-6. Enter that URL in the MovieMuse Web console.
-   Configure the path map, for example /media=\\NAS\media.
+6. In MovieMuse, choose "Auto scan", select this Worker, and enter the six-digit
+   pairing code shown on the Worker overview page. Configure path mapping only if needed.
 
 Compute settings and model activation remain controlled by MovieMuse.
 
@@ -263,6 +253,7 @@ If Microsoft Edge WebView2 Runtime is missing, install it from Microsoft and lau
 
 The BAT files are retained only for command-line troubleshooting.
 "@ | Set-Content -LiteralPath (Join-Path $packageRoot "README-WINDOWS-WORKER.txt") -Encoding UTF8
+Copy-Item -LiteralPath (Join-Path $repoRoot "deploy\windows-backend\worker-release.json") -Destination (Join-Path $packageRoot "WORKER-RELEASE.json") -Force
 
 $commit = (git -C $repoRoot rev-parse HEAD).Trim()
 $sourceDirty = if (@(git -C $repoRoot status --porcelain).Count -gt 0) { "true" } else { "false" }
@@ -289,9 +280,12 @@ if ($forbidden.Count -gt 0) {
     throw "Forbidden runtime data was found in the release package: $names"
 }
 
-$dataFiles = @(Get-ChildItem -LiteralPath (Join-Path $packageRoot "data") -Recurse -File -Force)
-if ($dataFiles.Count -ne 1 -or $dataFiles[0].Name -ne "PUT_WHISPER_MODELS_HERE.txt") {
-    throw "The release data directory contains unexpected files."
+$releaseDataPath = Join-Path $packageRoot "data"
+if (Test-Path -LiteralPath $releaseDataPath) {
+    $dataFiles = @(Get-ChildItem -LiteralPath $releaseDataPath -Recurse -File -Force)
+    if ($dataFiles.Count -gt 0) {
+        throw "The release package must not contain mutable Worker data."
+    }
 }
 
 $validationRoot = Join-Path $outputRoot ".tmp-worker-release-validation-$([Guid]::NewGuid().ToString('N'))"

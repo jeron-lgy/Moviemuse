@@ -18,6 +18,18 @@ class WorkerSystemMetricsTests(TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def test_worker_discovery_only_probes_one_loopback_address(self) -> None:
+        network = self.main.worker_discovery_network("127.0.0.1")
+
+        self.assertEqual(str(network), "127.0.0.1/32")
+        self.assertEqual([str(address) for address in network.hosts()], ["127.0.0.1"])
+
+    def test_worker_discovery_resolves_local_hostname(self) -> None:
+        with mock.patch.object(self.main.socket, "gethostbyname", return_value="192.168.2.9"):
+            network = self.main.worker_discovery_network("moviemuse.local")
+
+        self.assertEqual(str(network), "192.168.2.0/24")
+
     def test_cpu_usage_uses_system_time_deltas(self) -> None:
         usage = self.main.cpu_usage_from_system_times(
             (100, 1_000, 1_000),
@@ -88,3 +100,39 @@ class WorkerSystemMetricsTests(TestCase):
             items = self.main.worker_activity_items()
 
         self.assertEqual(items[0]["error"], failure_line)
+
+    def test_controller_payload_does_not_override_worker_local_settings(self) -> None:
+        payload = self.main.remote_compute_settings_payload({
+            "whisper_model": "large-v3-turbo",
+            "whisper_model_dir": "C:/wrong-machine/models",
+            "whisper_device": "cpu",
+            "whisper_compute_type": "int8",
+            "subtitle_max_workers": 4,
+            "subtitle_workers_auto": True,
+        })
+        self.assertEqual(payload["whisper_model"], "large-v3-turbo")
+        self.assertEqual(payload["subtitle_max_workers"], 999)
+        self.assertNotIn("whisper_model_dir", payload)
+        self.assertNotIn("whisper_device", payload)
+        self.assertNotIn("whisper_compute_type", payload)
+
+    def test_worker_clamps_controller_concurrency_to_safe_limits(self) -> None:
+        gpu = [{"name": "RTX", "memory_total_mb": 12 * 1024}]
+        with mock.patch.object(self.main, "gpu_summary", return_value=gpu):
+            payload = self.main.normalize_worker_compute_payload({
+                "subtitle_max_workers": 4,
+                "translation_max_workers": 4,
+                "whisper_device": "cpu",
+            }, {})
+        self.assertEqual(payload["whisper_device"], "cuda")
+        self.assertEqual(payload["whisper_compute_type"], "float16")
+        self.assertEqual(payload["subtitle_max_workers"], 1)
+        self.assertLessEqual(payload["translation_max_workers"], 2)
+        self.assertEqual(payload["controller_requested_subtitle_max_workers"], 4)
+
+    def test_postprocess_limit_uses_worker_safe_cap(self) -> None:
+        limit = self.main.effective_postprocess_worker_limit(
+            {"max_concurrency": 8},
+            {"effective_config": {"safe_limits": {"transcode": 2}}},
+        )
+        self.assertEqual(limit, 2)

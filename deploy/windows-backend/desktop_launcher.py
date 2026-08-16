@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import shutil
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -86,9 +87,61 @@ def _backend_python(root: Path) -> Path | None:
     return next((candidate for candidate in candidates if candidate.is_file()), None)
 
 
+def _default_data_root(root: Path, env: dict[str, str]) -> Path:
+    local_app_data = str(env.get("LOCALAPPDATA") or "").strip()
+    if os.name == "nt" and local_app_data:
+        return Path(local_app_data) / "MovieMuse Worker"
+    return root / "data" / "local-backend"
+
+
+def _legacy_data_candidates(root: Path) -> list[Path]:
+    candidates = [root / "data" / "local-backend"]
+    try:
+        siblings = sorted(
+            (
+                item for item in root.parent.iterdir()
+                if item.is_dir() and item != root and item.name.lower().startswith("moviemuse-windows-worker-")
+            ),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        siblings = []
+    candidates.extend(item / "data" / "local-backend" for item in siblings)
+    return candidates
+
+
+def _migrate_legacy_data(root: Path, data_root: Path) -> None:
+    target = data_root.resolve()
+    marker = target / ".migrated-from-package-data"
+    if marker.exists():
+        return
+    legacy = next(
+        (
+            candidate.resolve()
+            for candidate in _legacy_data_candidates(root)
+            if candidate.is_dir() and candidate.resolve() != target and any(candidate.iterdir())
+        ),
+        None,
+    )
+    if legacy is None:
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    for source in legacy.iterdir():
+        destination = target / source.name
+        if source.is_dir():
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+        elif not destination.exists():
+            shutil.copy2(source, destination)
+    marker.write_text(str(legacy), encoding="utf-8")
+
+
 def _backend_environment(root: Path, port: int) -> dict[str, str]:
     env = os.environ.copy()
-    data_root = Path(env.get("APP_DATA_DIR") or root / "data" / "local-backend").resolve()
+    configured_data = str(env.get("APP_DATA_DIR") or "").strip()
+    data_root = Path(configured_data).resolve() if configured_data else _default_data_root(root, env).resolve()
+    if not configured_data:
+        _migrate_legacy_data(root, data_root)
     model_root = Path(env.get("WHISPER_MODEL_DIR") or data_root / "whisper-models").resolve()
     env.setdefault("APP_DATA_DIR", str(data_root))
     env.setdefault("WHISPER_MODEL_DIR", str(model_root))
