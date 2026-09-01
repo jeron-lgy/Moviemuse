@@ -3377,9 +3377,15 @@ async def api_pair_subtitle_worker(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="算力端地址必须使用局域网 IP") from exc
     if parsed.scheme != "http" or not (worker_ip.is_private or worker_ip.is_loopback):
         raise HTTPException(status_code=400, detail="配对仅支持局域网 HTTP 算力端")
+    requested_controller_url = str(payload.get("controller_url") or "").strip().rstrip("/")
+    if requested_controller_url:
+        controller_parsed = urlparse(requested_controller_url)
+        if controller_parsed.scheme not in {"http", "https"} or invalid_public_url(requested_controller_url):
+            raise HTTPException(status_code=400, detail="MovieMuse 回调地址格式不正确")
+    controller_url = requested_controller_url or console_public_url()
     pair_payload = {
         "pairing_code": str(payload.get("pairing_code") or ""),
-        "controller_url": console_public_url(),
+        "controller_url": controller_url,
     }
     try:
         with httpx.Client(timeout=8, trust_env=False) as client:
@@ -3397,7 +3403,11 @@ async def api_pair_subtitle_worker(request: Request) -> dict[str, Any]:
     token = str(paired.get("token") or "") if isinstance(paired, dict) else ""
     if not token:
         raise HTTPException(status_code=502, detail="算力端没有返回配对凭据")
-    save_console_compute_config({"subtitle_backend_url": worker_url, "subtitle_backend_token": token})
+    save_console_compute_config({
+        "subtitle_backend_url": worker_url,
+        "subtitle_backend_token": token,
+        **({"console_public_url": controller_url} if requested_controller_url else {}),
+    })
     remote_settings: dict[str, Any] | None = None
     sync_warning = ""
     try:

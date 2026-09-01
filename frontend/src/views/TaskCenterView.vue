@@ -527,6 +527,7 @@ async function loadConsole() {
     Object.assign(connection, consolePayload.connection || {})
     computeEnabled.value = !!connection.subtitle_backend_url
     Object.assign(settings, consolePayload.compute_settings || {})
+    settings.console_public_url = preferredConsolePublicUrl()
     applyPostprocessPayload(postprocessPayload)
     backendStatus.value = postprocessPayload.worker_status || consolePayload.backend_status || {}
   } catch (error) {
@@ -609,6 +610,22 @@ function selectWorker(worker) {
   pairingCode.value = ''
 }
 
+function preferredConsolePublicUrl() {
+  const saved = String(settings.console_public_url || '').trim().replace(/\/+$/, '')
+  const current = String(window.location.origin || '').trim().replace(/\/+$/, '')
+  if (!saved) return current
+  try {
+    const savedUrl = new URL(saved)
+    const currentUrl = new URL(current)
+    const staleDockerPort = savedUrl.hostname === currentUrl.hostname
+      && savedUrl.port === '18180'
+      && currentUrl.port !== '18180'
+    return staleDockerPort ? current : saved
+  } catch {
+    return saved
+  }
+}
+
 async function pairSelectedWorker() {
   let workerUrl = String(connection.subtitle_backend_url || '').trim().replace(/\/+$/, '')
   if (!workerUrl) return
@@ -617,10 +634,11 @@ async function pairSelectedWorker() {
   pairingWorker.value = true
   errorMessage.value = ''
   try {
-    if (!settings.console_public_url) settings.console_public_url = window.location.origin
+    settings.console_public_url = preferredConsolePublicUrl()
     const result = await postJson('/api/subtitle/pair', {
       worker_url: workerUrl,
-      pairing_code: pairingCode.value
+      pairing_code: pairingCode.value,
+      controller_url: settings.console_public_url
     })
     Object.assign(connection, result.connection || {})
     backendStatus.value = result.backend_status || backendStatus.value
@@ -658,7 +676,7 @@ async function saveComputeAll() {
   savingCompute.value = true
   errorMessage.value = ''
   try {
-    if (!settings.console_public_url) settings.console_public_url = window.location.origin
+    settings.console_public_url = preferredConsolePublicUrl()
     if (computeCallbackWarning.value) {
       throw new Error(computeCallbackWarning.value)
     }
