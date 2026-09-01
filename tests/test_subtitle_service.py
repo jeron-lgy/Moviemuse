@@ -95,6 +95,53 @@ class SubtitleServiceTest(unittest.TestCase):
 
         self.assertIn("API Key", error)
 
+    def test_ollama_uses_shared_llm_style_and_context_settings(self) -> None:
+        self.service.settings.ollama_url = "http://127.0.0.1:11434"
+        self.service.settings.ollama_model = "qwen2.5:7b"
+        self.service.settings.openai_translation_style = "seductive"
+        self.service.settings.openai_style_intensity = "strong"
+        self.service.settings.openai_context_lines = 1
+        segments = [
+            SubtitleSegment(start=0, end=1, text="前一句"),
+            SubtitleSegment(start=1, end=2, text="当前句"),
+            SubtitleSegment(start=2, end=3, text="后一句"),
+        ]
+        requests: list[dict[str, object]] = []
+
+        class FakeResponse:
+            @staticmethod
+            def raise_for_status() -> None:
+                return None
+
+            @staticmethod
+            def json() -> dict[str, str]:
+                return {"response": "译文"}
+
+        class FakeClient:
+            def __init__(self, **_kwargs: object) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def post(self, _endpoint: str, *, json: dict[str, object]) -> FakeResponse:
+                requests.append(json)
+                return FakeResponse()
+
+        with mock.patch("httpx.Client", FakeClient):
+            self.service._translate_with_ollama(segments, "ja", "zh")
+
+        self.assertEqual([segment.translated_text for segment in segments], ["译文", "译文", "译文"])
+        self.assertEqual(len(requests), 3)
+        middle = requests[1]
+        self.assertIn("notably teasing", str(middle["system"]))
+        self.assertIn('"before": ["前一句"]', str(middle["prompt"]))
+        self.assertIn('"after": ["后一句"]', str(middle["prompt"]))
+        self.assertEqual(middle["options"], {"temperature": 0})
+
     def test_prepare_job_rejects_incomplete_translation_backend_before_whisper(self) -> None:
         video = self.root / "translation-preflight.mp4"
         video.write_bytes(b"video" * 300)

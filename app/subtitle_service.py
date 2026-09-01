@@ -57,6 +57,8 @@ class SubtitleSettings:
     openai_model: str = "gpt-4.1-mini"
     openai_batch_size: int = 12
     openai_max_concurrency: int = 2
+    # These legacy storage keys are shared LLM behavior settings for both
+    # OpenAI-compatible APIs (including DeepSeek) and local Ollama.
     openai_translation_style: str = "adult_natural"
     openai_style_intensity: str = "medium"
     openai_context_lines: int = 2
@@ -1407,25 +1409,40 @@ class SubtitleService:
         if not self.settings.ollama_url:
             raise RuntimeError("Ollama 未配置 OLLAMA_URL")
         endpoint = f"{self.settings.ollama_url}/api/generate"
+        context_lines = min(4, max(0, int(self.settings.openai_context_lines or 0)))
+        system_instruction = (
+            "You translate subtitles. Return only the translated subtitle text without quotes, markdown, notes, or explanation. "
+            "Use context only to understand the target subtitle; never translate or repeat context lines. "
+            "When translating to Chinese, output Chinese only and do not retain Japanese kana, including interjections or sound words. "
+            "Preserve the original meaning; never invent actions, relationships, or plot details not present in the source. "
+            + self._llm_translation_style_instruction()
+        )
         with httpx.Client(timeout=180) as client:
-            for index, segment in enumerate(segments, start=1):
+            for offset, segment in enumerate(segments):
+                context = {
+                    "before": [item.text for item in segments[max(0, offset - context_lines) : offset]],
+                    "after": [item.text for item in segments[offset + 1 : offset + 1 + context_lines]],
+                }
                 prompt = (
-                    f"Translate the subtitle from {source_language} to {target_language}. "
-                    "Return only the translated subtitle text, no explanation.\n\n"
-                    f"{segment.text}"
+                    f"Translate from {source_language} to {target_language}. "
+                    "Context is reference only. Translate only the Target subtitle.\n"
+                    f"Context JSON:\n{json.dumps(context, ensure_ascii=False)}\n"
+                    f"Target subtitle:\n{segment.text}"
                 )
                 response = client.post(
                     endpoint,
                     json={
                         "model": self.settings.ollama_model,
+                        "system": system_instruction,
                         "prompt": prompt,
                         "stream": False,
+                        "options": {"temperature": 0},
                     },
                 )
                 response.raise_for_status()
                 segment.translated_text = str(response.json().get("response", "")).strip() or segment.text
                 if progress_callback:
-                    progress_callback(index, len(segments))
+                    progress_callback(offset + 1, len(segments))
 
     def _translate_with_openai(
         self,
@@ -1719,6 +1736,10 @@ class SubtitleService:
             "When translating to Chinese, output Chinese only and do not retain Japanese kana, including interjections or sound words. "
             "Preserve the original meaning; never invent actions, relationships, or plot details not present in the source. "
         )
+        return base + self._llm_translation_style_instruction()
+
+    def _llm_translation_style_instruction(self) -> str:
+        """Build the style instruction shared by remote and local LLM translators."""
         style = str(self.settings.openai_translation_style or "adult_natural").strip().lower()
         intensity = str(self.settings.openai_style_intensity or "medium").strip().lower()
         if style == "faithful":
@@ -1746,7 +1767,7 @@ class SubtitleService:
                 " Apply the following preferred terminology only when it matches the source meaning; "
                 f"do not force it into unrelated lines:\n{glossary}"
             )
-        return base + style_prompt
+        return style_prompt
 
     @staticmethod
     def _parse_openai_translation_payload(content: str, expected_ids: list[str] | None = None) -> list[Any]:

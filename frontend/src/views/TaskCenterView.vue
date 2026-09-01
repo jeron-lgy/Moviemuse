@@ -164,31 +164,53 @@
           <span>{{ provider.desc }}</span>
         </button>
       </div>
-      <div class="form-grid">
-        <FormField v-for="field in activeProviderFields" :key="field.key" :label="field.label" :hint="field.hint">
-          <SecretInput v-if="field.secret" v-model.trim="settings[field.key]" autocomplete="off" :placeholder="field.placeholder" />
-          <input v-else v-model.trim="settings[field.key]" :placeholder="field.placeholder">
-        </FormField>
-        <template v-if="settings.default_translate_backend === 'deepseek'">
+      <div class="translate-config-stack">
+        <section class="translate-settings-section">
+          <div class="section-head compact">
+            <strong>{{ activeProvider?.name }} 配置</strong>
+            <span>仅用于当前翻译后端</span>
+          </div>
+          <div class="form-grid">
+            <FormField v-for="field in activeProviderFields" :key="field.key" :label="field.label" :hint="field.hint">
+              <SecretInput v-if="field.secret" v-model.trim="settings[field.key]" autocomplete="off" :placeholder="field.placeholder" />
+              <input v-else v-model.trim="settings[field.key]" :placeholder="field.placeholder">
+            </FormField>
+          </div>
+        </section>
+        <section v-if="llmBackendSelected" class="translate-settings-section llm-settings-section">
+          <div class="section-head compact">
+            <strong>LLM 通用参数</strong>
+            <span>DeepSeek API 与本地 Ollama 共用，切换后端会保留</span>
+          </div>
+          <div class="form-grid">
           <FormField label="翻译风格">
-          <select v-model="settings.openai_translation_style"><option value="faithful">忠实直译</option><option value="adult_natural">成人自然</option><option value="seductive">挑逗润色</option></select>
-        </FormField>
+            <select v-model="settings.openai_translation_style"><option value="faithful">忠实直译</option><option value="adult_natural">成人自然</option><option value="seductive">挑逗润色</option></select>
+          </FormField>
           <FormField label="语气强度">
-          <select v-model="settings.openai_style_intensity"><option value="restrained">克制</option><option value="medium">中等</option><option value="strong">明显</option></select>
-        </FormField>
-          <FormField label="上下文参考">
-          <input v-model.number="settings.openai_context_lines" type="number" min="0" max="6">
-        </FormField>
+            <select v-model="settings.openai_style_intensity" :disabled="settings.openai_translation_style === 'faithful'"><option value="restrained">克制</option><option value="medium">中等</option><option value="strong">明显</option></select>
+          </FormField>
+          <FormField label="上下文参考" hint="翻译当前字幕时，额外参考前后字幕段数；只作语境判断，不会重复输出。">
+            <input v-model.number="settings.openai_context_lines" type="number" min="0" max="4">
+          </FormField>
+          </div>
+        </section>
+        <section v-if="settings.default_translate_backend === 'deepseek'" class="translate-settings-section">
+          <div class="section-head compact">
+            <strong>DeepSeek 调度参数</strong>
+            <span>控制任务数量、API 并发和单次请求大小</span>
+          </div>
+          <div class="form-grid">
           <FormField label="翻译任务并发数" hint="控制同时进入翻译中的字幕任务数量，建议 1-2。">
-          <input v-model.number="settings.translation_max_workers" type="number" min="1" max="4">
-        </FormField>
+            <input v-model.number="settings.translation_max_workers" type="number" min="1" max="4">
+          </FormField>
           <FormField label="单任务 API 并发数" hint="控制单个字幕任务内同时请求 DeepSeek 的批次数，建议 1-2。">
-          <input v-model.number="settings.openai_max_concurrency" type="number" min="1" max="2">
-        </FormField>
+            <input v-model.number="settings.openai_max_concurrency" type="number" min="1" max="2">
+          </FormField>
           <FormField label="每批字幕段数" hint="每次 API 请求包含的字幕段数，建议 8-12。">
-          <input v-model.number="settings.openai_batch_size" type="number" min="1" max="12">
-        </FormField>
-        </template>
+            <input v-model.number="settings.openai_batch_size" type="number" min="1" max="12">
+          </FormField>
+          </div>
+        </section>
       </div>
       <NoticeBanner v-if="translationConfigError" tone="error">{{ translationConfigError }}</NoticeBanner>
       <template #actions>
@@ -385,6 +407,7 @@ const providerFields = {
 
 const activeProvider = computed(() => providerCards.find((item) => item.value === settings.default_translate_backend))
 const activeProviderFields = computed(() => providerFields[settings.default_translate_backend] || providerFields.google)
+const llmBackendSelected = computed(() => ['deepseek', 'ollama'].includes(settings.default_translate_backend))
 const backendPairingRequired = computed(() => !!backendStatus.value.pairing_required)
 const backendOnline = computed(() => !!backendStatus.value.online && !backendPairingRequired.value)
 const backendStateLabel = computed(() => backendPairingRequired.value ? '待配对' : backendOnline.value ? '在线' : '离线')
@@ -1623,6 +1646,31 @@ h1 {
   color: var(--mm-primary);
   font-weight: 600;
   line-height: 1.6;
+}
+
+.translate-config-stack {
+  display: grid;
+  gap: 16px;
+}
+
+.translate-settings-section {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--mm-border);
+  border-radius: 10px;
+  background: var(--mm-surface);
+}
+
+.translate-settings-section.llm-settings-section {
+  border-color: color-mix(in srgb, var(--mm-primary) 34%, var(--mm-border));
+  background: color-mix(in srgb, var(--mm-primary-soft) 42%, var(--mm-surface));
+}
+
+.translate-settings-section .section-head span {
+  color: var(--mm-muted);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .compute-settings {
