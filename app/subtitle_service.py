@@ -65,6 +65,49 @@ class SubtitleSettings:
     ollama_model: str = "qwen2.5:7b"
 
 
+def translation_backend_config_error(backend: str, settings: SubtitleSettings | dict[str, Any]) -> str:
+    """Return a user-facing error when a requested translation backend is incomplete."""
+    normalized = str(backend or "google").strip().lower()
+
+    def value(key: str) -> str:
+        raw = settings.get(key, "") if isinstance(settings, dict) else getattr(settings, key, "")
+        return str(raw or "").strip()
+
+    if normalized in {"", "none", "google", "auto"}:
+        return ""
+    if normalized == "deepl":
+        missing = []
+        if not value("deepl_api_url"):
+            missing.append("API URL")
+        if not value("deepl_api_key"):
+            missing.append("API Key")
+        return f"DeepL 翻译配置不完整：请填写{'、'.join(missing)}。" if missing else ""
+    if normalized in {"deepseek", "openai"}:
+        missing = []
+        if not value("openai_base_url"):
+            missing.append("API Base URL")
+        if not value("openai_api_key"):
+            missing.append("API Key")
+        if not value("openai_model"):
+            missing.append("模型名")
+        label = "DeepSeek" if normalized == "deepseek" else "OpenAI 兼容"
+        return f"{label}翻译配置不完整：请填写{'、'.join(missing)}。" if missing else ""
+    if normalized == "ollama":
+        missing = []
+        if not value("ollama_url"):
+            missing.append("Ollama URL")
+        if not value("ollama_model"):
+            missing.append("模型名")
+        return f"Ollama 翻译配置不完整：请填写{'、'.join(missing)}。" if missing else ""
+    return f"不支持的翻译后端: {normalized}"
+
+
+def ensure_translation_backend_configured(backend: str, settings: SubtitleSettings | dict[str, Any]) -> None:
+    error = translation_backend_config_error(backend, settings)
+    if error:
+        raise ValueError(error)
+
+
 @dataclass
 class SubtitleSegment:
     start: float
@@ -602,6 +645,8 @@ class SubtitleService:
         translate: bool = True,
         translate_backend: str = "google",
     ) -> SubtitleJob:
+        if translate and str(translate_backend or "google").lower() != "none":
+            ensure_translation_backend_configured(translate_backend, self.settings)
         resolved_video = map_remote_path(video_path, self.settings).resolve()
         require_path_within(resolved_video, [*self.settings.allowed_media_dirs, self.upload_dir], "视频路径")
         if not resolved_video.exists() or not resolved_video.is_file():
@@ -707,6 +752,7 @@ class SubtitleService:
             raise ValueError("只有失败或已完成的任务可以重新提交")
         retry_backend = translate_backend or self.settings.default_translate_backend or source.translate_backend or "google"
         if source.translate:
+            ensure_translation_backend_configured(retry_backend, self.settings)
             original_srt = self._existing_original_srt(source)
             if original_srt:
                 return self._create_translation_retry(source, original_srt, retry_backend)
@@ -723,6 +769,10 @@ class SubtitleService:
     def retry_failed_jobs(self, translate_backend: str | None = None) -> list[SubtitleJob]:
         with self.lock:
             failed_ids = [job.id for job in self.jobs.values() if job.status == "failed"]
+            needs_translation = any(self.jobs[job_id].translate for job_id in failed_ids)
+        if needs_translation:
+            retry_backend = translate_backend or self.settings.default_translate_backend or "google"
+            ensure_translation_backend_configured(retry_backend, self.settings)
         retried: list[SubtitleJob] = []
         for job_id in failed_ids:
             try:
@@ -1048,10 +1098,12 @@ class SubtitleService:
         error = str(exc)
         if "Invalid data found when processing input" in error:
             error = f"视频无法解码，可能不是有效媒体文件或文件已损坏: {job.video_path}"
+        current = self.get_job(job_id)
+        failure_progress = max(0.0, min(0.99, float((current or job).progress or 0)))
         self._update(
             job_id,
             status="failed",
-            progress=1.0,
+            progress=failure_progress,
             message=message,
             error=error,
             finished_at=time.time(),

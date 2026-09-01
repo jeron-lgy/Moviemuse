@@ -1993,6 +1993,33 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertIn("媒体目录未授权", updated["error_message"])
         self.assertTrue(any(event["stage"] == "worker_dispatch_failed" for event in post.list_events(task["id"])))
 
+    def test_selected_run_reports_dispatch_failure_instead_of_success(self) -> None:
+        input_path = self.root / "selected-dispatch-failure.mp4"
+        input_path.write_bytes(b"video")
+        post = self.main.get_postprocess_service()
+        post.update_settings({"auto_transcode_enabled": True, "max_concurrency": 1})
+        task = post.create_task(av_id="TEST-SELECTED-FAIL", task_type="subscription", status="ready_to_run")
+        post.update_task(task["id"], input_path=str(input_path))
+
+        with (
+            patch.object(self.main, "subtitle_backend_status", return_value={"status": "ok", "online": True}),
+            patch.object(self.main, "recover_finished_worker_jobs", return_value=[]),
+            patch.object(self.main, "recover_missing_worker_jobs", return_value=[]),
+            patch.object(self.main, "active_postprocess_worker_count", return_value=0),
+            patch.object(
+                self.main,
+                "dispatch_postprocess_task",
+                side_effect=self.main.HTTPException(status_code=500, detail="Operation not permitted"),
+            ),
+        ):
+            result = self.main.run_selected_postprocess_tasks([task["id"]])
+
+        self.assertEqual(result["status"], "dispatch_failed")
+        self.assertEqual(result["updated"], 0)
+        self.assertEqual(result["failed"], 1)
+        self.assertIn("Operation not permitted", result["failures"][0]["error"])
+        self.assertEqual(post.get_task(task["id"])["status"], "ready_to_run")
+
     def test_prepare_remote_output_path_creates_only_target_directory(self) -> None:
         target = self.root / "worker-output" / "TEST-PERM" / "movie.mkv"
 
@@ -2003,6 +2030,112 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(result["directory"], str(target.parent))
         if os.name != "nt":
             self.assertTrue(target.parent.stat().st_mode & 0o020)
+
+    def test_prepare_remote_output_path_does_not_require_setgid(self) -> None:
+        target = self.root / "worker-output-existing" / "TEST-PERM" / "movie.mkv"
+        target.parent.mkdir(parents=True)
+
+        with (
+            patch.object(self.main, "Path", return_value=target),
+            patch.object(self.main.os, "name", "posix"),
+            patch.object(Path, "chmod") as chmod,
+        ):
+            result = self.main.prepare_remote_output_path(str(target))
+
+        self.assertFalse(result["directory_created"])
+        self.assertEqual(result["directory_mode"], "0o777")
+        chmod.assert_not_called()
+
+    def test_retry_completed_subtitle_failure_dispatches_translation_only(self) -> None:
+        post = self.main.get_postprocess_service()
+        task = post.create_task(
+            av_id="TEST-SUBTITLE-RETRY",
+            task_type="subscription",
+            status="completed",
+            needs_subtitle=True,
+            data={"subtitle_failure": {"subtitle_job_id": "failed-subtitle-job"}},
+        )
+        post.update_task(
+            task["id"],
+            error_code="subtitle_failed",
+            error_message="DeepSeek/OpenAI 兼容 API 未配置",
+        )
+
+        with (
+            patch.object(self.main, "backend_url", return_value="http://worker:18181"),
+            patch.object(
+                self.main,
+                "remote_post_json",
+                return_value={"status": "ok", "job": {"id": "translation-retry-job", "status": "queued"}},
+            ) as remote_post,
+            patch.object(self.main, "current_subtitle_job_defaults", return_value={"translate_backend": "google"}),
+        ):
+            result = self.main.api_retry_postprocess_task(task["id"])
+
+        updated = post.get_task(task["id"])
+        self.assertTrue(result["translation_only"])
+        self.assertEqual(updated["status"], "subtitle_processing")
+        self.assertEqual(updated["data"]["subtitle_job_id"], "translation-retry-job")
+        self.assertTrue(updated["data"]["subtitle_repair_only"])
+        remote_post.assert_called_once_with(
+            "/api/subtitle/jobs/failed-subtitle-job/retry",
+            {"translate_backend": "google"},
+        )
+
+    def test_retry_ready_task_with_input_dispatches_immediately(self) -> None:
+        input_path = self.root / "retry-now.mp4"
+        input_path.write_bytes(b"video")
+        post = self.main.get_postprocess_service()
+        task = post.create_task(av_id="TEST-RETRY-NOW", task_type="subscription", status="failed")
+        post.update_task(task["id"], input_path=str(input_path), error_code="worker_dispatch_failed")
+
+        with patch.object(
+            self.main,
+            "api_run_postprocess_task",
+            return_value={"status": "sent_to_worker"},
+        ) as run_task:
+            result = self.main.api_retry_postprocess_task(task["id"])
+
+        self.assertEqual(result["status"], "sent_to_worker")
+        run_task.assert_called_once_with(task["id"])
+
+    def test_subtitle_repair_updates_active_version_without_rerunning_video(self) -> None:
+        post = self.main.get_postprocess_service()
+        product = self.root / "products" / "TEST-REPAIR.mkv"
+        subtitle = self.root / "products" / "TEST-REPAIR.zh-CN.srt"
+        product.parent.mkdir(parents=True)
+        product.write_bytes(b"video")
+        subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\n字幕\n", encoding="utf-8")
+        version = post.add_version(
+            av_id="TEST-REPAIR",
+            path=str(product),
+            source_type="subscription",
+            status="active",
+            has_chinese_subtitle=False,
+        )
+        task = post.create_task(
+            av_id="TEST-REPAIR",
+            task_type="subscription",
+            status="subtitle_processing",
+            needs_subtitle=True,
+            data={"subtitle_repair_only": True, "subtitle_job_id": "repair-job"},
+        )
+        task = post.update_task(task["id"], output_path=str(product))
+        job = {
+            "id": "repair-job",
+            "status": "completed",
+            "translated_srt": str(subtitle),
+        }
+
+        with patch.object(self.main, "validate_subtitle_output", return_value={"ok": True}):
+            result = self.main.finish_postprocess_subtitle_repair(task, job)
+
+        updated = post.get_task(task["id"])
+        updated_version = post.get_version(version["id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(updated["error_code"], "")
+        self.assertFalse(updated["data"]["subtitle_repair_only"])
+        self.assertTrue(updated_version["has_chinese_subtitle"])
 
     def test_repeated_offline_run_keeps_one_compact_worker_event(self) -> None:
         post = self.main.get_postprocess_service()

@@ -6,6 +6,7 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from app.subtitle_service import (
     SubtitleJob,
@@ -17,6 +18,7 @@ from app.subtitle_service import (
     read_srt,
     subtitle_output_paths,
     subtitle_word_bounds,
+    translation_backend_config_error,
     write_srt,
 )
 
@@ -84,6 +86,60 @@ class SubtitleServiceTest(unittest.TestCase):
         self.assertTrue(self.service.close(timeout=2))
         with self.assertRaisesRegex(RuntimeError, "正在关闭"):
             self.service.create_job(str(self.root / "missing.mp4"))
+
+    def test_translation_backend_requires_complete_deepseek_settings(self) -> None:
+        error = translation_backend_config_error(
+            "deepseek",
+            SubtitleSettings(data_dir=self.root, openai_base_url="https://api.deepseek.com", openai_api_key=""),
+        )
+
+        self.assertIn("API Key", error)
+
+    def test_prepare_job_rejects_incomplete_translation_backend_before_whisper(self) -> None:
+        video = self.root / "translation-preflight.mp4"
+        video.write_bytes(b"video" * 300)
+
+        with self.assertRaisesRegex(ValueError, "API Key"):
+            self.service._prepare_job(
+                str(video),
+                translate=True,
+                translate_backend="deepseek",
+            )
+
+    def test_retry_translation_failure_reuses_existing_original_subtitle(self) -> None:
+        source = self.add_job("translation-failed", "failed")
+        original_srt = self.root / "translation-failed.ja.srt"
+        write_srt(original_srt, [SubtitleSegment(start=0, end=1, text="原文")])
+        with self.service.lock:
+            source.original_srt = str(original_srt)
+            source.detected_language = "ja"
+            source.progress = 0.86
+            source.error = "翻译配置缺失"
+            self.service.jobs[source.id] = source
+            self.service._save_jobs_locked()
+
+        with mock.patch.object(self.service.translation_queue, "put") as queue_put:
+            retried = self.service.retry_job(source.id, translate_backend="google")
+
+        self.assertEqual(retried.status, "queued")
+        self.assertEqual(retried.progress, 0.82)
+        self.assertEqual(retried.original_srt, str(original_srt))
+        self.assertEqual(retried.message, "等待翻译字幕")
+        queue_put.assert_called_once_with(retried.id)
+
+    def test_failure_preserves_real_progress_instead_of_reporting_complete(self) -> None:
+        job = self.add_job("progress-failed", "translating")
+        with self.service.lock:
+            job.progress = 0.86
+            self.service.jobs[job.id] = job
+
+        self.service._fail_job(job.id, job, RuntimeError("translation failed"), message="翻译失败")
+
+        current = self.service.get_job(job.id)
+        self.assertIsNotNone(current)
+        assert current is not None
+        self.assertEqual(current.status, "failed")
+        self.assertEqual(current.progress, 0.86)
 
     def test_prepare_job_rejects_input_and_output_outside_allowed_media_dirs(self) -> None:
         video = self.root / "allowed.mp4"

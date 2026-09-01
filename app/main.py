@@ -54,6 +54,7 @@ from .subtitle_service import (
     map_remote_path,
     read_srt,
     save_compute_config,
+    translation_backend_config_error,
     translation_source_text,
 )
 from .worker_service import WorkerModelService, WorkerRuntimeControl, whisper_model_recommendation
@@ -379,12 +380,30 @@ def translation_backend_options(settings_obj: Any | None = None) -> list[dict[st
     openai_key = getattr(settings_obj, "openai_api_key", "") if settings_obj else os.getenv("TRANSLATE_OPENAI_API_KEY", "")
     deepl_key = getattr(settings_obj, "deepl_api_key", "") if settings_obj else os.getenv("DEEPL_API_KEY", "")
     ollama_url = getattr(settings_obj, "ollama_url", "") if settings_obj else os.getenv("OLLAMA_URL", "")
+    ollama_model = getattr(settings_obj, "ollama_model", "") if settings_obj else os.getenv("OLLAMA_TRANSLATE_MODEL", "")
     return [
         {"id": "google", "name": "Google 免费翻译", "available": True, "note": "默认优先，无需 API Key，使用 translate.googleapis.com"},
         {"id": "deepl", "name": "DeepL API", "available": bool(deepl_key), "note": "填写 DeepL API Key 后可用，默认使用 api-free.deepl.com"},
         {"id": "deepseek", "name": "DeepSeek API", "available": bool(openai_base and openai_key), "note": "填写 Base URL、API Key 和模型名"},
-        {"id": "ollama", "name": "本地 Ollama API", "available": bool(ollama_url), "note": "OLLAMA_URL / OLLAMA_TRANSLATE_MODEL"},
+        {"id": "ollama", "name": "本地 Ollama API", "available": bool(ollama_url and ollama_model), "note": "OLLAMA_URL / OLLAMA_TRANSLATE_MODEL"},
     ]
+
+
+def effective_translation_settings(payload: dict[str, Any], existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge a partial settings request with saved values before validating it."""
+    _, _, data_dir = settings()
+    current = dict(existing) if isinstance(existing, dict) else load_compute_config(data_dir)
+    merged = {**current, **payload}
+    return compute_settings_payload(load_subtitle_settings(data_dir), merged)
+
+
+def ensure_translation_settings_valid(payload: dict[str, Any], existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    effective = effective_translation_settings(payload, existing)
+    backend = str(effective.get("default_translate_backend") or "google")
+    error = translation_backend_config_error(backend, effective)
+    if error:
+        raise ValueError(f"{error} 请先补全配置并通过翻译测试后再保存。")
+    return effective
 
 
 SECRET_PLACEHOLDER = "********"
@@ -741,12 +760,14 @@ def save_local_compute_settings(payload: dict[str, Any]) -> dict[str, object]:
     _, _, data_dir = settings()
     config = load_compute_config(data_dir)
     payload = restore_secret_placeholders(payload, config)
+    ensure_translation_settings_valid(payload, config)
     if compute_node_only():
         payload = normalize_worker_compute_payload(payload, config)
     config.update(payload)
     save_compute_config(data_dir, config)
     restarted = reset_subtitle_service_if_idle()
     if not restarted:
+        refresh_active_translation_settings(data_dir)
         print("[MovieMuse] settings saved; restart required after active jobs finish", flush=True)
     else:
         print("[MovieMuse] settings saved and reloaded", flush=True)
@@ -1116,6 +1137,37 @@ def reset_subtitle_service_if_idle() -> bool:
     return True
 
 
+LIVE_TRANSLATION_SETTING_FIELDS = (
+    "default_translate_backend",
+    "google_translate_url",
+    "deepl_api_url",
+    "deepl_api_key",
+    "openai_base_url",
+    "openai_api_key",
+    "openai_model",
+    "openai_batch_size",
+    "openai_max_concurrency",
+    "openai_translation_style",
+    "openai_style_intensity",
+    "openai_context_lines",
+    "openai_glossary",
+    "ollama_url",
+    "ollama_model",
+)
+
+
+def refresh_active_translation_settings(data_dir: Path) -> bool:
+    """Apply saved translator credentials to active Whisper jobs without restarting their model runtime."""
+    service = subtitle_service
+    if service is None:
+        return False
+    refreshed = load_subtitle_settings(data_dir)
+    with service.lock:
+        for field_name in LIVE_TRANSLATION_SETTING_FIELDS:
+            setattr(service.settings, field_name, getattr(refreshed, field_name))
+    return True
+
+
 def require_subtitle_token(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
@@ -1142,32 +1194,42 @@ def subtitle_upload_max_bytes() -> int:
 
 def job_payload(job: SubtitleJob | dict[str, Any]) -> dict[str, object]:
     if isinstance(job, dict):
-        return job
-    return {
-        "id": job.id,
-        "status": job.status,
-        "progress": job.progress,
-        "message": job.message,
-        "video_path": job.video_path,
-        "output_dir": job.output_dir,
-        "source_language": job.source_language,
-        "target_language": job.target_language,
-        "detected_language": job.detected_language,
-        "model": job.model,
-        "translate": job.translate,
-        "translate_backend": job.translate_backend,
-        "duration": job.duration,
-        "created_at": job.created_at,
-        "updated_at": job.updated_at,
-        "started_at": job.started_at,
-        "finished_at": job.finished_at,
-        "original_srt": job.original_srt,
-        "translated_srt": job.translated_srt,
-        "bilingual_srt": job.bilingual_srt,
-        "original_vtt": job.original_vtt,
-        "translated_vtt": job.translated_vtt,
-        "error": job.error,
-    }
+        payload: dict[str, object] = dict(job)
+    else:
+        payload = {
+            "id": job.id,
+            "status": job.status,
+            "progress": job.progress,
+            "message": job.message,
+            "video_path": job.video_path,
+            "output_dir": job.output_dir,
+            "source_language": job.source_language,
+            "target_language": job.target_language,
+            "detected_language": job.detected_language,
+            "model": job.model,
+            "translate": job.translate,
+            "translate_backend": job.translate_backend,
+            "duration": job.duration,
+            "created_at": job.created_at,
+            "updated_at": job.updated_at,
+            "started_at": job.started_at,
+            "finished_at": job.finished_at,
+            "original_srt": job.original_srt,
+            "translated_srt": job.translated_srt,
+            "bilingual_srt": job.bilingual_srt,
+            "original_vtt": job.original_vtt,
+            "translated_vtt": job.translated_vtt,
+            "error": job.error,
+        }
+    translation_failure = (
+        str(payload.get("status") or "") == "failed"
+        and bool(payload.get("translate"))
+        and bool(payload.get("original_srt"))
+        and not bool(payload.get("translated_srt"))
+    )
+    payload["failure_stage"] = "translation" if translation_failure else "transcription" if str(payload.get("status") or "") == "failed" else ""
+    payload["partial_success"] = translation_failure
+    return payload
 
 
 def subtitle_jobs_cache_path(data_dir: Path) -> Path:
@@ -2419,18 +2481,34 @@ def worker_activity_items() -> list[dict[str, Any]]:
     for job in get_subtitle_service().list_jobs(limit=200):
         raw = job_payload(job)
         status = str(raw.get("status") or "queued")
-        task_type = "translation" if status == "translating" else "whisper"
+        translation_stage = status == "translating" or str(raw.get("failure_stage") or "") == "translation"
+        task_type = "translation" if translation_stage else "whisper"
+        backend = str(raw.get("translate_backend") or "").lower()
+        translation_label = {
+            "deepseek": "DeepSeek 翻译",
+            "openai": "OpenAI 翻译",
+            "ollama": "Ollama 翻译",
+            "deepl": "DeepL 翻译",
+            "google": "Google 翻译",
+        }.get(backend, "字幕翻译")
+        progress = round(float(raw.get("progress") or 0) * 100, 1)
+        if raw.get("partial_success") and progress >= 100:
+            progress = 86.0
         subtitle_items.append({
             "id": raw.get("id"),
             "name": Path(str(raw.get("video_path") or "未命名任务")).name,
             "path": raw.get("video_path") or "",
             "type": task_type,
-            "type_label": "DeepSeek 翻译" if task_type == "translation" else "Whisper 识别",
+            "type_label": translation_label if task_type == "translation" else "Whisper 识别",
             "model": raw.get("translate_backend") if task_type == "translation" else raw.get("model"),
             "status": status,
-            "progress": round(float(raw.get("progress") or 0) * 100, 1),
+            "progress": progress,
             "message": raw.get("message") or "",
             "error": raw.get("error") or "",
+            "failure_stage": raw.get("failure_stage") or "",
+            "partial_success": bool(raw.get("partial_success")),
+            "status_label": "识别完成 · 翻译失败" if raw.get("partial_success") else "",
+            "retry_hint": "请在 MovieMuse 控制端重试；将复用原文字幕，仅重新翻译。" if raw.get("partial_success") else "",
             "created_at": raw.get("created_at"),
             "started_at": raw.get("started_at"),
             "finished_at": raw.get("finished_at"),
@@ -3384,7 +3462,12 @@ async def api_save_subtitle_settings(request: Request) -> dict[str, object]:
     payload = await request.json()
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="算力端设置格式不正确")
-    payload = restore_secret_placeholders(payload, load_compute_config(settings()[2]))
+    current_config = load_compute_config(settings()[2])
+    payload = restore_secret_placeholders(payload, current_config)
+    try:
+        ensure_translation_settings_valid(payload, current_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     save_console_compute_config(payload)
     if backend_url():
         try:
@@ -4056,7 +4139,10 @@ async def api_save_compute_settings(request: Request) -> dict[str, object]:
         raise HTTPException(status_code=400, detail="设置内容格式不正确")
     if compute_node_only():
         payload["controller_synced_at"] = time.time()
-    result = save_local_compute_settings(payload)
+    try:
+        result = save_local_compute_settings(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     service = get_subtitle_service()
     _, _, data_dir = settings()
     return {
@@ -4156,7 +4242,12 @@ def api_create_subtitle_jobs_bulk(payload: dict[str, Any]) -> dict[str, object]:
                 upsert_subtitle_job_cache(item)
         return result
     service = get_subtitle_service()
-    jobs = service.create_jobs([dict(item) for item in raw_jobs if isinstance(item, dict)])
+    try:
+        jobs = service.create_jobs([dict(item) for item in raw_jobs if isinstance(item, dict)])
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "ok", "submitted": len(jobs), "jobs": [job_payload(job) for job in jobs]}
 
 
@@ -4176,7 +4267,10 @@ async def api_retry_failed_subtitle_jobs(request: Request) -> dict[str, object]:
             for item in result.get("jobs", []) or []:
                 upsert_subtitle_job_cache(item)
         return result
-    jobs = get_subtitle_service().retry_failed_jobs(translate_backend=translate_backend)
+    try:
+        jobs = get_subtitle_service().retry_failed_jobs(translate_backend=translate_backend)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "status": "ok",
         "count": len(jobs),
@@ -9906,26 +10000,28 @@ def prepare_remote_output_path(path: str) -> dict[str, object]:
     """Prepare only the exact Worker output directory for group-writable SMB access."""
     target = Path(path)
     parent = target.parent
+    parent_existed = parent.exists()
     parent.mkdir(parents=True, exist_ok=True)
     result: dict[str, object] = {
         "path": str(target),
         "directory": str(parent),
-        "directory_created": True,
+        "directory_created": not parent_existed,
         "permissions_changed": False,
     }
     if os.name == "nt":
         return result
     try:
         parent_mode = stat.S_IMODE(parent.stat().st_mode)
-        desired_parent_mode = parent_mode | stat.S_IWGRP | stat.S_IXGRP | stat.S_ISGID
-        if desired_parent_mode != parent_mode:
+        required_parent_bits = stat.S_IWGRP | stat.S_IXGRP
+        desired_parent_mode = parent_mode | required_parent_bits
+        if parent_mode & required_parent_bits != required_parent_bits:
             parent.chmod(desired_parent_mode)
             result["permissions_changed"] = True
         result["directory_mode"] = oct(stat.S_IMODE(parent.stat().st_mode))
         if target.exists() and target.is_file() and target.stat().st_size == 0:
             target_mode = stat.S_IMODE(target.stat().st_mode)
             desired_target_mode = target_mode | stat.S_IWGRP
-            if desired_target_mode != target_mode:
+            if not target_mode & stat.S_IWGRP:
                 target.chmod(desired_target_mode)
                 result["permissions_changed"] = True
             result["empty_output_mode"] = oct(stat.S_IMODE(target.stat().st_mode))
@@ -11380,6 +11476,11 @@ def poll_subtitle_postprocess_once() -> dict[str, Any]:
         if status in {"queued", "running", "translating"}:
             results.append({"task_id": task_id, "status": status, "subtitle_job_id": job_id})
             continue
+        repair_only = bool((task.get("data") or {}).get("subtitle_repair_only"))
+        if repair_only and status in {"failed", "completed"}:
+            result = finish_postprocess_subtitle_repair(task, job)
+            results.append({"task_id": task_id, "status": result.get("status"), "subtitle_job_id": job_id, "translation_only": True})
+            continue
         if status == "failed":
             message = str(job.get("error") or job.get("message") or "字幕任务失败")
             result = validate_and_activate_postprocess_task(
@@ -11411,6 +11512,76 @@ def poll_subtitle_postprocess_once() -> dict[str, Any]:
             continue
         results.append({"task_id": task_id, "status": status or "unknown", "subtitle_job_id": job_id})
     return {"checked": len(tasks), "results": results}
+
+
+def finish_postprocess_subtitle_repair(task: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+    """Attach a retried translation to an already active video without rerunning the video lifecycle."""
+    post = get_postprocess_service()
+    task_id = str(task.get("id") or "")
+    job_id = str(job.get("id") or "")
+    if str(job.get("status") or "") != "completed":
+        message = str(job.get("error") or job.get("message") or "字幕翻译重试失败")
+        updated = post.update_task(
+            task_id,
+            status="completed",
+            error_code="subtitle_failed",
+            error_message=message,
+            data={
+                "subtitle_repair_only": False,
+                "subtitle_failure": {"error_code": "subtitle_failed", "message": message, "subtitle_job_id": job_id},
+                "subtitle_status": job,
+            },
+        )
+        post.add_event(task_id, "error", "subtitle_retry_failed", "字幕翻译重试失败，视频成品保持不变", {
+            "subtitle_job_id": job_id,
+            "error": message,
+        })
+        return {"status": "completed", "task": updated, "subtitle_failure": message}
+
+    subtitle_path = rewrite_backend_path_to_console(pick_subtitle_output(job)) or ""
+    video_path = str(task.get("output_path") or "")
+    if not subtitle_path:
+        validation = {"ok": False, "reason": "翻译任务完成但没有返回字幕文件"}
+    else:
+        validation = validate_subtitle_output(subtitle_path, video_path=video_path)
+    if not validation.get("ok"):
+        message = str(validation.get("reason") or "字幕校验失败")
+        updated = post.update_task(
+            task_id,
+            status="completed",
+            error_code="subtitle_validation_failed",
+            error_message=message,
+            data={
+                "subtitle_repair_only": False,
+                "subtitle_failure": {"error_code": "subtitle_validation_failed", "message": message, "subtitle_job_id": job_id},
+                "subtitle_status": job,
+            },
+        )
+        post.add_event(task_id, "error", "subtitle_retry_validation_failed", "重试生成的字幕未通过校验，视频成品保持不变", validation)
+        return {"status": "completed", "task": updated, "validation": validation}
+
+    managed_subtitle = ensure_managed_subtitle_product(subtitle_path, video_path)
+    active_version = post.active_version(str(task.get("av_id") or ""))
+    if active_version:
+        post.update_version(str(active_version.get("id") or ""), has_chinese_subtitle=True)
+    updated = post.update_task(
+        task_id,
+        status="completed",
+        error_code="",
+        error_message="",
+        data={
+            "subtitle_repair_only": False,
+            "subtitle_failure": {},
+            "subtitle_status": job,
+            "subtitle_repair": {"status": "completed", "subtitle_job_id": job_id, "path": managed_subtitle},
+        },
+    )
+    post.add_event(task_id, "info", "subtitle_retry_completed", "字幕翻译重试完成，已关联到现有视频成品", {
+        "subtitle_job_id": job_id,
+        "subtitle_path": managed_subtitle,
+        "active_version_id": str((active_version or {}).get("id") or ""),
+    })
+    return {"status": "completed", "task": updated, "subtitle_path": managed_subtitle}
 
 
 def sync_completed_wash_postprocess_tasks(limit: int = 200) -> dict[str, Any]:
@@ -12350,12 +12521,72 @@ def reset_postprocess_task_for_retry(task: dict[str, Any]) -> str:
     return "ready_to_run"
 
 
+def postprocess_subtitle_retry_job_id(task: dict[str, Any]) -> str:
+    data = task.get("data") if isinstance(task.get("data"), dict) else {}
+    subtitle_failure = data.get("subtitle_failure") if isinstance(data.get("subtitle_failure"), dict) else {}
+    subtitle_status = data.get("subtitle_status") if isinstance(data.get("subtitle_status"), dict) else {}
+    worker_result = data.get("worker_result") if isinstance(data.get("worker_result"), dict) else {}
+    worker_job = worker_result.get("subtitle_job") if isinstance(worker_result.get("subtitle_job"), dict) else {}
+    return str(
+        subtitle_failure.get("subtitle_job_id")
+        or data.get("subtitle_job_id")
+        or subtitle_status.get("id")
+        or worker_job.get("id")
+        or ""
+    )
+
+
+def retry_completed_postprocess_subtitle(task: dict[str, Any]) -> dict[str, object]:
+    """Retry only the failed subtitle stage of an otherwise completed postprocess task."""
+    post = get_postprocess_service()
+    task_id = str(task.get("id") or "")
+    source_job_id = postprocess_subtitle_retry_job_id(task)
+    if not source_job_id:
+        raise HTTPException(status_code=409, detail="已完成任务缺少原字幕任务 ID，无法只重试翻译")
+    translate_backend = str(current_subtitle_job_defaults()["translate_backend"])
+    retry_payload = {"translate_backend": translate_backend}
+    if backend_url():
+        result = remote_post_json(f"/api/subtitle/jobs/{source_job_id}/retry", retry_payload)
+    else:
+        try:
+            retried = get_subtitle_service().retry_job(source_job_id, translate_backend=translate_backend)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        result = {"status": "ok", "job": job_payload(retried)}
+    retry_job = subtitle_job_from_result(result) or {}
+    retry_job_id = str(retry_job.get("id") or retry_job.get("job_id") or "")
+    if not retry_job_id:
+        raise HTTPException(status_code=502, detail="算力端没有返回新的字幕任务 ID")
+    updated = post.update_task(
+        task_id,
+        status="subtitle_processing",
+        error_code="",
+        error_message="",
+        data={
+            "subtitle_job_id": retry_job_id,
+            "subtitle_result": retry_job,
+            "subtitle_repair_only": True,
+            "subtitle_retry_source_job_id": source_job_id,
+        },
+    )
+    post.add_event(task_id, "info", "subtitle_retry", "已复用原文字幕，仅重新执行翻译", {
+        "source_job_id": source_job_id,
+        "retry_job_id": retry_job_id,
+        "translate_backend": translate_backend,
+    })
+    return {"status": "subtitle_processing", "task": updated, "subtitle_job": retry_job, "translation_only": True}
+
+
 @app.post("/api/postprocess/tasks/{task_id}/retry")
 def api_retry_postprocess_task(task_id: str) -> dict[str, object]:
     post = get_postprocess_service()
     task = post.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="后处理任务不存在")
+    if str(task.get("status") or "") == "completed" and str(task.get("error_code") or "") == "subtitle_failed":
+        return retry_completed_postprocess_subtitle(task)
     acquisition_errors = {"download_push_failed", "mteam_missing_id", "mteam_not_found"}
     if (
         str(task.get("task_type") or "") == "subscription"
@@ -12383,6 +12614,9 @@ def api_retry_postprocess_task(task_id: str) -> dict[str, object]:
         "previous_status": task.get("status", ""),
         "next_status": next_status,
     })
+    if next_status == "ready_to_run" and str(updated.get("input_path") or "").strip():
+        dispatched = api_run_postprocess_task(task_id)
+        return {"status": dispatched.get("status", next_status), "task": post.get_task(task_id), "dispatch": dispatched}
     return {"status": next_status, "task": updated}
 
 
@@ -12850,6 +13084,7 @@ def run_selected_postprocess_tasks(task_ids: list[str]) -> dict[str, object]:
     local_candidates = [task for task in tasks if not postprocess_task_needs_worker(task, settings_payload)]
     worker_candidates = [task for task in tasks if postprocess_task_needs_worker(task, settings_payload)]
     updated: list[dict[str, Any]] = []
+    dispatch_failures: list[dict[str, Any]] = []
     for task in local_candidates:
         claimed = claim_postprocess_task_for_dispatch(task)
         if not claimed:
@@ -12861,7 +13096,9 @@ def run_selected_postprocess_tasks(task_ids: list[str]) -> dict[str, object]:
             message = str(exc)
             post.update_task(str(task["id"]), status="ready_to_run", error_code="local_postprocess_failed", error_message=message)
             post.add_event(str(task["id"]), "error", "local_postprocess_failed", "批量运行本地后处理失败，任务保留可重试", {"error": message})
-            updated.append({"task_id": task["id"], "status": "ready_to_run", "error": message})
+            failure = {"task_id": task["id"], "status": "ready_to_run", "error": message}
+            updated.append(failure)
+            dispatch_failures.append(failure)
 
     if not online:
         for task in worker_candidates:
@@ -12875,7 +13112,9 @@ def run_selected_postprocess_tasks(task_ids: list[str]) -> dict[str, object]:
             "status": "waiting_worker" if worker_candidates else "dispatched",
             "selected": len(unique_ids),
             "runnable": len(tasks),
-            "updated": len(updated),
+            "updated": len(updated) - len(dispatch_failures),
+            "failed": len(dispatch_failures),
+            "failures": dispatch_failures,
             "waiting": len(worker_candidates),
             "held": held_missing_input,
             "skipped": skipped,
@@ -12900,7 +13139,9 @@ def run_selected_postprocess_tasks(task_ids: list[str]) -> dict[str, object]:
             "status": "concurrency_full",
             "selected": len(unique_ids),
             "runnable": len(tasks),
-            "updated": len(updated),
+            "updated": len(updated) - len(dispatch_failures),
+            "failed": len(dispatch_failures),
+            "failures": dispatch_failures,
             "queued": len(worker_candidates),
             "held": held_missing_input,
             "skipped": skipped,
@@ -12921,7 +13162,9 @@ def run_selected_postprocess_tasks(task_ids: list[str]) -> dict[str, object]:
         try:
             updated.append(dispatch_postprocess_task(claimed))
         except Exception as exc:
-            updated.append(rollback_postprocess_dispatch(str(task["id"]), exc, "批量运行派发失败"))
+            failure = rollback_postprocess_dispatch(str(task["id"]), exc, "批量运行派发失败")
+            updated.append(failure)
+            dispatch_failures.append(failure)
     for task in worker_candidates[available_slots:]:
         if task.get("status") == "waiting_worker":
             post.update_task(str(task["id"]), status="ready_to_run", error_code="", error_message="")
@@ -12931,10 +13174,12 @@ def run_selected_postprocess_tasks(task_ids: list[str]) -> dict[str, object]:
             "available_slots": available_slots,
         })
     return {
-        "status": "dispatched",
+        "status": "dispatch_failed" if dispatch_failures and len(dispatch_failures) == len(updated) else "partial" if dispatch_failures else "dispatched",
         "selected": len(unique_ids),
         "runnable": len(tasks),
-        "updated": len(updated),
+        "updated": len(updated) - len(dispatch_failures),
+        "failed": len(dispatch_failures),
+        "failures": dispatch_failures,
         "deferred": deferred,
         "held": held_missing_input,
         "skipped": skipped,

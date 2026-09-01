@@ -171,6 +171,8 @@ def _backend_environment(root: Path, port: int) -> dict[str, str]:
     env["HOST"] = "0.0.0.0"
     env["PORT"] = str(port)
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
 
     local_gpu_runtime = data_root / "gpu-runtime"
     nvidia_bins = [

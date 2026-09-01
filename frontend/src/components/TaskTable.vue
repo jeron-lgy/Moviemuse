@@ -8,6 +8,7 @@
       <span>路径</span>
       <span>进度</span>
       <span>状态</span>
+      <span>操作</span>
     </div>
     <article v-for="job in jobs" :key="job.id" class="task-row">
       <input class="select-cell" :checked="isSelected(job.id)" type="checkbox" @change="$emit('toggle', job.id)">
@@ -28,6 +29,13 @@
         <strong v-if="job.showProgress || job.progressLabel">{{ job.progressLabel || `${progressWidth(job)}%` }}</strong>
       </div>
       <span :class="['status-pill', job.statusKey]">{{ job.statusLabel }}</span>
+      <div class="action-cell">
+        <button v-if="job.canRetry" type="button" :disabled="!!retrying[job.id]" @click="$emit('retry', job)">
+          {{ retrying[job.id] ? '提交中' : job.retryLabel || '重试' }}
+        </button>
+        <button v-else-if="job.canRun" type="button" @click="$emit('run', job)">运行</button>
+        <span v-else>—</span>
+      </div>
     </article>
   </div>
 </template>
@@ -48,7 +56,7 @@ const props = defineProps({
   }
 })
 
-defineEmits(['toggle', 'retry', 'cancel'])
+defineEmits(['toggle', 'retry', 'run', 'cancel'])
 
 function isSelected(id) {
   return typeof props.selectedIds?.has === 'function' && props.selectedIds.has(id)
@@ -73,7 +81,7 @@ function progressWidth(job) {
 
 .task-row {
   display: grid;
-  grid-template-columns: 32px minmax(230px, .56fr) minmax(220px, .82fr) 96px minmax(360px, 1.25fr) minmax(320px, .86fr) 108px;
+  grid-template-columns: 32px minmax(230px, .56fr) minmax(220px, .82fr) 96px minmax(360px, 1.25fr) minmax(280px, .86fr) 160px 126px;
   gap: 14px;
   align-items: center;
   min-width: 1450px;
@@ -99,6 +107,32 @@ function progressWidth(job) {
 .progress-cell,
 .status-pill {
   justify-self: center;
+}
+
+.action-cell {
+  display: flex;
+  justify-content: center;
+}
+
+.action-cell button {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-sm);
+  background: var(--mm-control-bg);
+  color: var(--mm-text);
+  cursor: pointer;
+  font: inherit;
+}
+
+.action-cell button:hover:not(:disabled) {
+  border-color: var(--mm-primary);
+  color: var(--mm-primary);
+}
+
+.action-cell button:disabled {
+  cursor: wait;
+  opacity: .55;
 }
 
 .task-row.head > span:nth-child(3),

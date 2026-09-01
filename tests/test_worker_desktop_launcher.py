@@ -30,6 +30,8 @@ class WorkerDesktopLauncherTests(TestCase):
         self.assertEqual(env["PORT"], "18184")
         self.assertEqual(env["WHISPER_MODEL"], "large-v3-turbo")
         self.assertTrue(env["WHISPER_MODEL_DIR"].endswith("whisper-models"))
+        self.assertEqual(env["PYTHONUTF8"], "1")
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
 
     def test_backend_environment_loads_downloaded_gpu_runtime(self) -> None:
         root = Path("C:/MovieMuse-Worker")

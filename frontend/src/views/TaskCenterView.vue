@@ -73,6 +73,7 @@
         :retrying="retryingJob"
         @toggle="toggleJob"
         @retry="retryJob"
+        @run="runJob"
         @cancel="cancelJob"
       />
 
@@ -189,10 +190,11 @@
         </FormField>
         </template>
       </div>
+      <NoticeBanner v-if="translationConfigError" tone="error">{{ translationConfigError }}</NoticeBanner>
       <template #actions>
         <BaseButton as="RouterLink" to="/subtitles/compare" type="button" @click="translateDialog = false">翻译效果对比</BaseButton>
         <BaseButton  type="button" @click="testTranslate(settings.default_translate_backend)">测试</BaseButton>
-        <BaseButton variant="primary"  type="button" :disabled="savingSettings" @click="saveSettings()">{{ savingSettings ? '保存中' : '保存设置' }}</BaseButton>
+        <BaseButton variant="primary"  type="button" :disabled="savingSettings || !!translationConfigError" @click="saveSettings()">{{ savingSettings ? '保存中' : '保存设置' }}</BaseButton>
       </template>
     </TaskDialog>
 
@@ -411,10 +413,27 @@ const computeCallbackWarning = computed(() => {
 })
 const translationReady = computed(() => {
   if (settings.default_translate_backend === 'google') return true
-  if (settings.default_translate_backend === 'deepl') return !!settings.deepl_api_key
-  if (settings.default_translate_backend === 'deepseek') return !!settings.openai_base_url && !!settings.openai_api_key
-  if (settings.default_translate_backend === 'ollama') return !!settings.ollama_url
+  if (settings.default_translate_backend === 'deepl') return !!settings.deepl_api_url && !!settings.deepl_api_key
+  if (settings.default_translate_backend === 'deepseek') return !!settings.openai_base_url && !!settings.openai_api_key && !!settings.openai_model
+  if (settings.default_translate_backend === 'ollama') return !!settings.ollama_url && !!settings.ollama_model
   return false
+})
+const translationConfigError = computed(() => {
+  if (settings.default_translate_backend === 'google') return ''
+  if (settings.default_translate_backend === 'deepl') {
+    if (!settings.deepl_api_url) return '请填写 DeepL API URL。'
+    if (!settings.deepl_api_key) return '请填写 DeepL API Key；未配置时不能保存为默认翻译后端。'
+  }
+  if (settings.default_translate_backend === 'deepseek') {
+    if (!settings.openai_base_url) return '请填写 DeepSeek API Base URL。'
+    if (!settings.openai_api_key) return '请填写 DeepSeek API Key；未配置时不能保存为默认翻译后端。'
+    if (!settings.openai_model) return '请填写 DeepSeek 模型名。'
+  }
+  if (settings.default_translate_backend === 'ollama') {
+    if (!settings.ollama_url) return '请填写 Ollama URL。'
+    if (!settings.ollama_model) return '请填写本机实际安装的 Ollama 模型名。'
+  }
+  return ''
 })
 
 const adaptedSubtitleJobs = computed(() => coalesceSubtitleJobs(jobs.value).map(adaptSubtitleJob))
@@ -620,6 +639,7 @@ async function saveSettings(closeDialog = true) {
   savingSettings.value = true
   errorMessage.value = ''
   try {
+    if (translationConfigError.value) throw new Error(translationConfigError.value)
     refreshGeneration += 1
     const payload = await postJson('/api/subtitle/settings', { ...settings })
     Object.assign(settings, payload.settings || {})
@@ -798,9 +818,19 @@ function toggleSelectVisible() {
 async function retryJob(job) {
   retryingJob[job.id] = true
   try {
-    if (job.sourceType === 'postprocess') await postJson(`/api/postprocess/tasks/${job.rawId}/retry`, {})
-    else await postJson(`/api/subtitle/jobs/${job.fileId}/retry`, {})
+    const payload = job.sourceType === 'postprocess'
+      ? await postJson(`/api/postprocess/tasks/${job.rawId}/retry`, {})
+      : await postJson(`/api/subtitle/jobs/${job.fileId}/retry`, {})
+    notice.value = payload.translation_only
+      ? '已复用原文字幕，只重新执行翻译。'
+      : payload.status === 'sent_to_worker' || payload.status === 'subtitle_processing'
+        ? '任务已重新派发到算力端。'
+        : `任务已进入${payload.status || '重试'}状态。`
     await refreshAll()
+    return payload
+  } catch (error) {
+    errorMessage.value = error.message || '重试任务失败'
+    throw error
   } finally {
     retryingJob[job.id] = false
   }
@@ -813,11 +843,44 @@ async function retrySelected() {
     return
   }
   retryingSelected.value = true
+  errorMessage.value = ''
   try {
-    for (const job of retryable) await retryJob(job)
-    notice.value = `已提交 ${retryable.length} 个重试任务。`
+    let succeeded = 0
+    const failures = []
+    for (const job of retryable) {
+      try {
+        await retryJob(job)
+        succeeded += 1
+      } catch (error) {
+        failures.push(`${job.title}: ${error.message || error}`)
+      }
+    }
+    notice.value = `已实际提交 ${succeeded} 个重试任务${failures.length ? `，${failures.length} 个失败` : ''}。`
+    if (failures.length) errorMessage.value = failures.slice(0, 3).join('；')
+    await refreshAll()
   } finally {
     retryingSelected.value = false
+  }
+}
+
+async function runJob(job) {
+  if (job.sourceType !== 'postprocess' || !job.canRun) return
+  runningSelected.value = true
+  errorMessage.value = ''
+  try {
+    const payload = await postJson(`/api/postprocess/tasks/${job.rawId}/run`, {})
+    if (payload.status === 'skipped') {
+      errorMessage.value = `任务未运行：${payload.reason || '当前状态不可运行'}`
+    } else if (payload.status === 'ready_to_run' && payload.error) {
+      errorMessage.value = payload.error
+    } else {
+      notice.value = `任务已进入${payload.status || '运行'}状态。`
+    }
+    await refreshAll()
+  } catch (error) {
+    errorMessage.value = error.message || '运行任务失败'
+  } finally {
+    runningSelected.value = false
   }
 }
 
@@ -834,7 +897,14 @@ async function runSelected() {
     })
     const updated = Number(payload.updated || 0)
     const deferred = Number(payload.deferred || payload.queued || payload.waiting || 0)
-    notice.value = `已处理 ${runnable.length} 个选中任务：派发 ${updated}，留队 ${deferred}。`
+    const failed = Number(payload.failed || 0)
+    notice.value = `已处理 ${runnable.length} 个选中任务：派发 ${updated}，留队 ${deferred}${failed ? `，失败 ${failed}` : ''}。`
+    if (failed) {
+      errorMessage.value = (payload.failures || [])
+        .slice(0, 3)
+        .map((item) => item.error || `${item.task_id || '任务'}派发失败`)
+        .join('；') || '任务没有派发到算力端，请查看任务错误。'
+    }
     selectedIds.clear()
     await refreshAll()
   } catch (error) {
@@ -900,11 +970,11 @@ function adaptSubtitleJob(job) {
     fileId: job.id,
     sourceType: 'subtitle',
     phase: 'subtitle',
-    phaseLabel: statusKey === 'translating' ? '翻译' : '字幕',
+    phaseLabel: job.failure_stage === 'translation' || statusKey === 'translating' ? '翻译' : '字幕',
     title,
     path,
     statusKey,
-    statusLabel: statusLabel(statusKey),
+    statusLabel: job.partial_success ? '识别完成 · 翻译失败' : statusLabel(statusKey),
     progressTone: progressTone(statusKey),
     createdLabel: formatTime(job.created_at),
     createdAt: job.created_at,
@@ -912,6 +982,7 @@ function adaptSubtitleJob(job) {
     finishedAt: job.finished_at,
     modelLabel: `${job.model || 'large-v3'} / ${job.source_language || 'auto'} => ${job.target_language || 'zh'}`,
     canRetry: ['failed', 'completed'].includes(statusKey),
+    retryLabel: job.partial_success ? '仅重试翻译' : '重试',
     canDelete: true,
     canCancel: false,
     resultSrt: job.translated_srt || job.bilingual_srt
@@ -972,6 +1043,7 @@ function adaptPostprocessJob(task) {
   const progressInfo = postprocessProgressInfo(task, phase, statusKey, workerJob, qbIssue)
   const waitingDetail = postprocessWaitingDetail(task, statusKey, qbIssue)
   const displayPath = postprocessDisplayPath(task, waitingDetail, qbIssue)
+  const subtitleRepairable = String(task?.status || '') === 'completed' && String(task?.error_code || '') === 'subtitle_failed'
   return {
     raw: task,
     id: `postprocess:${task.id}`,
@@ -992,7 +1064,8 @@ function adaptPostprocessJob(task) {
     ...progressInfo,
     progressDetail: progressInfo.progressDetail || waitingDetail,
     canRun: ['waiting_worker', 'ready_to_run'].includes(String(task.status || '')),
-    canRetry: ['failed', 'ignored', 'conflict', 'expired'].includes(String(task.status || '')),
+    canRetry: subtitleRepairable || ['failed', 'ignored', 'conflict', 'expired'].includes(String(task.status || '')),
+    retryLabel: subtitleRepairable ? '仅重试翻译' : '重试',
     canDelete: true,
     canCancel: !['completed', 'ignored'].includes(String(task.status || '')),
     resultSrt: ''

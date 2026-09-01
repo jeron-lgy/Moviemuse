@@ -3,8 +3,12 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase, mock
+
+from app.subtitle_service import SubtitleSettings
 
 
 class WorkerSystemMetricsTests(TestCase):
@@ -145,6 +149,68 @@ class WorkerSystemMetricsTests(TestCase):
             items = self.main.worker_activity_items()
 
         self.assertEqual(items[0]["error"], failure_line)
+
+    def test_translation_failure_is_reported_as_partial_success(self) -> None:
+        failed_job = SimpleNamespace(
+            id="subtitle-translation-failed",
+            status="failed",
+            progress=1.0,
+            message="翻译失败",
+            video_path="C:/Media/movie.mkv",
+            output_dir="C:/Media",
+            source_language=None,
+            target_language="zh",
+            detected_language="ja",
+            model="large-v3-turbo",
+            translate=True,
+            translate_backend="deepseek",
+            duration=60.0,
+            created_at=1.0,
+            updated_at=2.0,
+            started_at=1.0,
+            finished_at=2.0,
+            original_srt="C:/Media/movie.ja.srt",
+            translated_srt=None,
+            bilingual_srt=None,
+            original_vtt="C:/Media/movie.ja.vtt",
+            translated_vtt=None,
+            error="DeepSeek/OpenAI 兼容 API 未配置",
+        )
+        with (
+            mock.patch.object(self.main, "transcode_jobs_payload", return_value=[]),
+            mock.patch.object(self.main, "get_subtitle_service") as subtitle_service,
+        ):
+            subtitle_service.return_value.list_jobs.return_value = [failed_job]
+            items = self.main.worker_activity_items()
+
+        self.assertEqual(items[0]["type"], "translation")
+        self.assertEqual(items[0]["type_label"], "DeepSeek 翻译")
+        self.assertEqual(items[0]["status_label"], "识别完成 · 翻译失败")
+        self.assertEqual(items[0]["progress"], 86.0)
+        self.assertTrue(items[0]["partial_success"])
+
+    def test_translation_credentials_refresh_while_whisper_job_is_active(self) -> None:
+        current = SubtitleSettings(data_dir=Path(self.temporary.name), openai_api_key="")
+        refreshed = SubtitleSettings(
+            data_dir=Path(self.temporary.name),
+            default_translate_backend="deepseek",
+            openai_base_url="https://api.deepseek.com",
+            openai_api_key="new-key",
+            openai_model="deepseek-chat",
+        )
+        service = SimpleNamespace(settings=current, lock=threading.RLock())
+        previous_service = self.main.subtitle_service
+        self.main.subtitle_service = service
+        try:
+            with mock.patch.object(self.main, "load_subtitle_settings", return_value=refreshed):
+                changed = self.main.refresh_active_translation_settings(Path(self.temporary.name))
+        finally:
+            self.main.subtitle_service = previous_service
+
+        self.assertTrue(changed)
+        self.assertEqual(current.default_translate_backend, "deepseek")
+        self.assertEqual(current.openai_api_key, "new-key")
+        self.assertEqual(current.openai_model, "deepseek-chat")
 
     def test_controller_payload_does_not_override_worker_local_settings(self) -> None:
         payload = self.main.remote_compute_settings_payload({

@@ -498,12 +498,12 @@ onBeforeUnmount(() => window.clearInterval(timer))
             <button class="activity-row" :class="{ failed: failed.has(item.status), selected: expanded === item.id }" @click="expanded = expanded === item.id ? '' : item.id">
               <span class="file-cell"><component :is="item.type === 'transcode' ? Video : FileText" :size="19" /><span>{{ item.name }}</span></span>
               <span>{{ item.type_label }}</span>
-              <span class="status"><i :class="statusClass(item.status)" />{{ statusText(item.status) }}</span>
+              <span class="status"><i :class="statusClass(item.status)" />{{ item.status_label || statusText(item.status) }}</span>
               <span class="table-progress"><b>{{ waiting.has(item.status) ? '—' : percent(item.progress) }}</b><span v-if="!waiting.has(item.status)" class="progress"><i :class="statusClass(item.status)" :style="{ width: percent(item.progress) }" /></span></span>
               <span>{{ elapsed(item) }}</span><span>{{ dateTime(item.updated_at) }}</span>
             </button>
             <div v-if="expanded === item.id" class="activity-detail">
-              <dl><dt>任务 ID</dt><dd>{{ item.id }}</dd><dt>输入路径</dt><dd>{{ item.path || '—' }}</dd><dt>当前阶段</dt><dd>{{ item.stage || item.message || '—' }}</dd><dt>错误摘要</dt><dd :class="{ error: item.error }">{{ item.error || '无' }}</dd><dt>开始时间</dt><dd>{{ dateTime(item.started_at) }}</dd><dt>结束时间</dt><dd>{{ dateTime(item.finished_at) }}</dd></dl>
+              <dl><dt>任务 ID</dt><dd>{{ item.id }}</dd><dt>输入路径</dt><dd>{{ item.path || '—' }}</dd><dt>当前阶段</dt><dd>{{ item.stage || item.message || '—' }}</dd><dt>错误摘要</dt><dd :class="{ error: item.error }">{{ item.error || '无' }}</dd><template v-if="item.retry_hint"><dt>下一步</dt><dd>{{ item.retry_hint }}</dd></template><dt>开始时间</dt><dd>{{ dateTime(item.started_at) }}</dd><dt>结束时间</dt><dd>{{ dateTime(item.finished_at) }}</dd></dl>
               <div class="detail-actions"><button class="secondary" @click.stop="copyText(item.error || item.message || '', '错误信息已复制')"><Copy :size="17" />复制错误信息</button><button class="danger-outline" @click.stop="copyDiagnostics"><Copy :size="17" />复制诊断</button></div>
             </div>
           </template>
