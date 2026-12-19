@@ -1417,7 +1417,8 @@ class SubtitleService:
             "Preserve the original meaning; never invent actions, relationships, or plot details not present in the source. "
             + self._llm_translation_style_instruction()
         )
-        with httpx.Client(timeout=180) as client:
+        # Ollama is a direct service connection, independent of internet proxies.
+        with httpx.Client(timeout=180, trust_env=False) as client:
             for offset, segment in enumerate(segments):
                 context = {
                     "before": [item.text for item in segments[max(0, offset - context_lines) : offset]],

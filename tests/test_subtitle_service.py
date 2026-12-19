@@ -107,6 +107,7 @@ class SubtitleServiceTest(unittest.TestCase):
             SubtitleSegment(start=2, end=3, text="后一句"),
         ]
         requests: list[dict[str, object]] = []
+        client_options: dict[str, object] = {}
 
         class FakeResponse:
             @staticmethod
@@ -119,7 +120,7 @@ class SubtitleServiceTest(unittest.TestCase):
 
         class FakeClient:
             def __init__(self, **_kwargs: object) -> None:
-                pass
+                client_options.update(_kwargs)
 
             def __enter__(self):
                 return self
@@ -136,6 +137,7 @@ class SubtitleServiceTest(unittest.TestCase):
 
         self.assertEqual([segment.translated_text for segment in segments], ["译文", "译文", "译文"])
         self.assertEqual(len(requests), 3)
+        self.assertIs(client_options.get("trust_env"), False)
         middle = requests[1]
         self.assertIn("notably teasing", str(middle["system"]))
         self.assertIn('"before": ["前一句"]', str(middle["prompt"]))
