@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from ...shared.transcode import transcode_jobs_payload
 from ..dependencies import ComputeGateway, ControllerServices
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions.wash import WashRequests
@@ -18,11 +19,29 @@ from ..worker_results import (
     worker_job_matches_task,
     worker_numeric_value,
     worker_transcode_job_done,
-    worker_transcode_job_ids,
+    transcode_attempt,
+    worker_accepting,
+    worker_online,
 )
 from .activation import MediaActivation
 from .downloads import DownloadMonitor
 from .queue import TaskQueue
+
+
+TRANSCODE_STATES = ["sent_to_worker", "transcoding"]
+INTERRUPTIBLE_STATES = ["dispatching", "worker_done", "version_validating", "transcode_validating",
+                        "transcode_done", "subtitle_validating", "jellyfin_refreshing"]
+
+
+def _snapshot_complete(items: Any, total: Any) -> bool:
+    if not isinstance(items, list) or not isinstance(total, int) or total != len(items):
+        return False
+    ids = {str(item.get("id") or item.get("job_id") or "") for item in items if isinstance(item, dict)}
+    return "" not in ids and len(ids) == total
+
+
+def _guard(task: dict[str, Any]) -> dict[str, Any]:
+    return {"expected_status": task["status"], "expected_updated_at": task["updated_at"]}
 
 
 @dataclass(frozen=True)
@@ -39,7 +58,7 @@ class TaskRecovery:
     def refresh_worker_queue_readiness(self, worker_status: dict[str, Any] | None = None) -> dict[str, Any]:
         post = self.services.postprocess()
         status_payload = worker_status or self.compute.status()
-        online = bool(status_payload.get("online") or status_payload.get("status") == "ok")
+        online = worker_accepting(status_payload)
         waiting = post.list_tasks(statuses=["waiting_worker"], limit=200)
         promoted: list[str] = []
         if online:
@@ -48,21 +67,21 @@ class TaskRecovery:
                 held_item = self.task_queue.hold_postprocess_task_missing_input(task)
                 if held_item:
                     continue
-                post.update_task(task_id, status="ready_to_run", error_code="", error_message="")
-                post.add_event(task_id, "info", "worker_ready", "算力端在线，任务已进入可执行队列", {"worker_status": status_payload})
+                if not post.update_task(task_id, **_guard(task), status="ready_to_run", error_code="", error_message=""):
+                    continue
+                post.add_event(task_id, "info", "worker_ready", "算力端在线，任务已进入可执行队列")
                 promoted.append(task_id)
         return {"online": online, "checked": len(waiting), "promoted": promoted, "worker_status": status_payload}
 
     def poll_postprocess_once(self) -> dict[str, Any]:
         qb_result = self.downloads.poll_qb_postprocess_once()
-        subtitle_result = self.media_activation.poll_subtitle_postprocess_once()
+        worker_status = self.compute.status()
+        subtitle_result = self.poll_subtitles(worker_status)
         wash_sync_result = self.wash_requests.sync_completed_wash_postprocess_tasks()
         queue_result: dict[str, Any] | None = None
         post = self.services.postprocess()
         post_settings = post.get_settings()
-        worker_status = self.compute.status()
-        recovered_finished = self.recover_finished_worker_jobs(worker_status)
-        recovered_missing = self.recover_missing_worker_jobs(worker_status) if bool(worker_status.get("online") or worker_status.get("status") == "ok") else []
+        recovered_finished, recovered_missing = self.sync_worker(worker_status)
         worker_queue = self.refresh_worker_queue_readiness(worker_status)
         if bool(post_settings.get("worker_auto_run")):
             candidates = post.list_tasks(statuses=["waiting_worker", "ready_to_run"], limit=1, order="asc")
@@ -85,27 +104,114 @@ class TaskRecovery:
             "subscription_states_synced": subscription_states_synced,
         }
 
-    def worker_transcode_jobs(self, worker_status: dict[str, Any]) -> list[dict[str, Any]]:
-        if self.compute.backend_url():
-            payload, _ = self.compute.get_safe("/api/transcode/jobs?limit=500")
-            if isinstance(payload, dict) and isinstance(payload.get("jobs"), list):
-                return [item for item in payload["jobs"] if isinstance(item, dict)]
-        transcode_jobs_info = worker_status.get("transcode_jobs") if isinstance(worker_status, dict) else {}
-        items = transcode_jobs_info.get("items", []) if isinstance(transcode_jobs_info, dict) else []
-        return [item for item in items if isinstance(item, dict)]
+    def poll_subtitles(self, status: dict[str, Any]) -> dict[str, Any]:
+        post = self.services.postprocess()
+        if self.compute.backend_url() and not worker_online(status):
+            for task in post.list_tasks(statuses=["subtitle_processing"], limit=None):
+                self._observe(task, "offline", "算力端断线，保留字幕任务等待重连")
+            return {"checked": 0, "results": [], "offline": True}
+        result = self.media_activation.poll_subtitle_postprocess_once()
+        for task in post.list_tasks(statuses=["subtitle_processing"], limit=None):
+            job = task["data"].get("subtitle_status") or {}
+            if job.get("id") and job["id"] == task["data"].get("subtitle_job_id"):
+                self._track_progress(task, job)
+        return result
 
-    def recover_finished_worker_jobs(self, worker_status: dict[str, Any]) -> list[dict[str, Any]]:
-        if not bool(worker_status.get("online") or worker_status.get("status") == "ok"):
+    def recover_on_startup(self) -> None:
+        """Run once on the controller poll thread before normal scheduling."""
+        post = self.services.postprocess()
+        for task in post.list_tasks(statuses=INTERRUPTIBLE_STATES, limit=None):
+            task_id, data = task["id"], task["data"]
+            if task["status"] == "dispatching" and transcode_attempt(task):
+                fields = dict(status="sent_to_worker", error_code="worker_ack_pending", error_message="重启后等待核对派发结果")
+            elif task["status"] == "worker_done" and data.get("worker_done"):
+                payload = data["worker_done"]
+                path = worker_done_output_path(payload, task)
+                if path and Path(path).is_file() and payload.get("status") not in {"failed", "error"}:
+                    if not post.update_task(task_id, **_guard(task), status="transcode_validating"):
+                        continue
+                    try:
+                        self.validate_and_activate_postprocess_task(
+                            task_id, output_path=path, worker_result=payload,
+                            subtitle_path=str(payload.get("subtitle_path") or payload.get("srt_path") or ""),
+                        )
+                    except Exception as exc:
+                        self._validation_failed(task_id, str(exc))
+                    continue
+                fields = dict(status="failed", error_code="worker_done_output_missing", error_message="重启后无法确认转码成品，请核对文件")
+            else:
+                # File copies, version switches and cleanup may have partially committed. Never replay them.
+                active = post.active_version(task["av_id"])
+                if active and (active["id"] == data.get("version_id") or (active.get("metadata") or {}).get("task_id") == task_id):
+                    fields = dict(status="completed", error_code="recovery_check_required",
+                                  error_message="重启前版本已激活，请核对媒体库刷新和清理结果")
+                else:
+                    fields = dict(status="failed", error_code="controller_interrupted",
+                                  error_message="控制端重启中断了处理，请核对成品和任务记录后重试")
+            if post.update_task(task_id, **_guard(task), **fields):
+                post.add_event(task_id, "warning", "controller_restarted", fields["error_message"], {"previous": task["status"]})
+
+        self.maintain_worker()
+
+    def maintain_worker(self) -> None:
+        """Follow existing work between scheduled runs without starting the ready queue."""
+        post = self.services.postprocess()
+        if post.list_tasks(statuses=TRANSCODE_STATES + ["waiting_worker", "subtitle_processing"], limit=1):
+            status = self.compute.status()
+            self.sync_worker(status)
+            self.refresh_worker_queue_readiness(status)
+            self.poll_subtitles(status)
+
+    def _worker_snapshot(self, status: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+        info = status.get("transcode_jobs") or {}
+        items = info.get("items") if isinstance(info, dict) else None
+        if _snapshot_complete(items, info.get("total") if isinstance(info, dict) else None):
+            return items, True
+        if not self.compute.backend_url():
+            local = transcode_jobs_payload()
+            return local, True
+        payload, error = self.compute.get_safe("/api/transcode/jobs?limit=0")
+        if not error and isinstance(payload, dict) and _snapshot_complete(payload.get("jobs"), payload.get("total")):
+            return payload["jobs"], True
+        # Partial status can confirm presence, never absence.
+        return [job for job in (items or []) if isinstance(job, dict)], False
+
+    def worker_transcode_jobs(self, worker_status: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._worker_snapshot(worker_status)[0]
+
+    def sync_worker(self, status: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        post = self.services.postprocess()
+        if not post.list_tasks(statuses=TRANSCODE_STATES, limit=1):
+            return [], []
+        if not worker_online(status):
+            for task in post.list_tasks(statuses=TRANSCODE_STATES, limit=None):
+                self._observe(task, "offline", "算力端断线，保留当前任务等待重连")
+            return [], []
+        snapshot = self._worker_snapshot(status)
+        return (self.recover_finished_worker_jobs(status, snapshot),
+                self.recover_missing_worker_jobs(status, snapshot))
+
+    def _validation_failed(self, task_id: str, message: str) -> None:
+        post = self.services.postprocess()
+        task = post.get_task(task_id)
+        if task and task["status"] in {"worker_done", "transcode_validating", "transcode_done", "version_validating"}:
+            if post.update_task(task_id, **_guard(task), status="failed", error_code="worker_done_recovery_failed", error_message=message):
+                post.add_event(task_id, "error", "worker_done_recovery_failed", "已完成转码任务自动收尾失败", {"error": message})
+
+    def recover_finished_worker_jobs(self, worker_status: dict[str, Any], snapshot=None) -> list[dict[str, Any]]:
+        if not worker_online(worker_status):
             return []
         done_grace_seconds = max(0, int(os.getenv("POSTPROCESS_WORKER_DONE_GRACE_SECONDS", "15")))
         missing_fail_seconds = max(done_grace_seconds, int(os.getenv("POSTPROCESS_WORKER_DONE_MISSING_SECONDS", "300")))
         now = time.time()
-        jobs = [job for job in self.worker_transcode_jobs(worker_status) if worker_transcode_job_done(job)]
+        items = snapshot[0] if snapshot is not None else self.worker_transcode_jobs(worker_status)
+        failures = {"failed", "error", "cancelled", "canceled"}
+        jobs = [job for job in items if worker_transcode_job_done(job) or job.get("status") in failures]
         if not jobs:
             return []
         post = self.services.postprocess()
         recovered: list[dict[str, Any]] = []
-        for task in post.list_tasks(statuses=["sent_to_worker", "transcoding"], limit=500):
+        for task in post.list_tasks(statuses=TRANSCODE_STATES, limit=None):
             job = next((item for item in jobs if worker_job_matches_task(item, task)), None)
             if not job:
                 continue
@@ -113,27 +219,35 @@ class TaskRecovery:
             age = now - finished_at if finished_at else now - worker_numeric_value(task.get("updated_at") or task.get("created_at"))
             if age < done_grace_seconds:
                 continue
+            if job.get("status") in failures:
+                message = str(job.get("error") or job.get("message") or "算力端任务已停止")
+                if post.update_task(task["id"], **_guard(task), status="failed", error_code="worker_failed",
+                                    error_message=message, data={"worker_sync": {}}):
+                    post.add_event(task["id"], "error", "worker_failed_recovered", message, {"worker_job_id": transcode_attempt(task)})
+                    recovered.append({"task_id": task["id"], "status": "failed", "error": message})
+                continue
             output_path = worker_done_output_path(job, task)
             data = task.get("data") if isinstance(task.get("data"), dict) else {}
             job_id = str(job.get("id") or job.get("job_id") or data.get("worker_job_id") or "")
-            if not output_path or not Path(output_path).exists():
+            if not output_path or not Path(output_path).is_file():
                 if age >= missing_fail_seconds:
                     message = f"算力端显示转码完成，但控制端找不到输出文件: {output_path or '未返回路径'}"
-                    post.update_task(
-                        str(task["id"]),
+                    if not post.update_task(
+                        str(task["id"]), **_guard(task),
                         status="failed",
                         error_code="worker_done_output_missing",
                         error_message=message,
                         data={"worker_done": worker_done_payload(job, task, output_path), "worker_done_missing_job_id": job_id},
-                    )
+                    ):
+                        continue
                     post.add_event(str(task["id"]), "error", "worker_done_output_missing", "已完成的算力端任务缺少输出文件，任务已释放队列", {
-                        "worker_job": job,
+                        "worker_job_id": job_id,
                         "output_path": output_path,
                         "age_seconds": round(age, 1),
                     })
                     recovered.append({"task_id": str(task["id"]), "status": "failed", "reason": "output_missing", "worker_job_id": job_id})
                 elif data.get("worker_done_missing_job_id") != job_id:
-                    post.update_task(str(task["id"]), data={"worker_done_missing_job_id": job_id})
+                    post.update_task(str(task["id"]), **_guard(task), data={"worker_done_missing_job_id": job_id})
                     post.add_event(str(task["id"]), "warning", "worker_done_output_waiting", "算力端显示转码完成，等待输出文件可见", {
                         "worker_job_id": job_id,
                         "output_path": output_path,
@@ -141,53 +255,95 @@ class TaskRecovery:
                     })
                 continue
             payload = worker_done_payload(job, task, output_path)
-            post.update_task(str(task["id"]), status="worker_done", data={"worker_done": payload})
+            if not post.update_task(task["id"], **_guard(task), status="worker_done", error_code="", error_message="",
+                                    data={"worker_done": payload, "worker_sync": {}}):
+                continue
             post.add_event(str(task["id"]), "warning", "worker_done_recovered", "检测到算力端已完成但回调未收尾，自动进入校验", payload)
             try:
                 result = self.validate_and_activate_postprocess_task(str(task["id"]), output_path=output_path, worker_result=payload)
                 recovered.append({"task_id": str(task["id"]), "status": str(result.get("status") or "completed"), "worker_job_id": job_id})
             except Exception as exc:
-                post.update_task(str(task["id"]), status="failed", error_code="worker_done_recovery_failed", error_message=str(exc), data={"worker_done": payload})
-                post.add_event(str(task["id"]), "error", "worker_done_recovery_failed", "已完成转码任务自动收尾失败，任务已释放队列", {
-                    "error": str(exc),
-                    "worker_job": job,
-                    "output_path": output_path,
-                })
+                self._validation_failed(task["id"], str(exc))
                 recovered.append({"task_id": str(task["id"]), "status": "failed", "error": str(exc), "worker_job_id": job_id})
         return recovered
 
-    def recover_missing_worker_jobs(self, worker_status: dict[str, Any]) -> list[dict[str, Any]]:
-        if not self.compute.backend_url() or not bool(worker_status.get("online") or worker_status.get("status") == "ok"):
-            return []
-        known_ids = worker_transcode_job_ids(worker_status)
-        transcode_info = worker_status.get("transcode_jobs") if isinstance(worker_status, dict) else {}
-        total = int((transcode_info or {}).get("total") or 0) if isinstance(transcode_info, dict) else 0
-        if total and not known_ids:
-            return []
-        grace_seconds = max(10, int(os.getenv("POSTPROCESS_WORKER_MISSING_GRACE_SECONDS", "60")))
-        now = time.time()
+    def _observe(self, task: dict[str, Any], state: str, message: str, *, progress=None, since=None) -> None:
+        """Persist transitions and meaningful progress, not every poll or stderr heartbeat."""
+        previous = task["data"].get("worker_sync") or {}
+        if previous.get("state") == state and previous.get("progress") == progress:
+            return
         post = self.services.postprocess()
-        recovered: list[dict[str, Any]] = []
-        for task in post.list_tasks(statuses=["sent_to_worker", "transcoding"], limit=500):
-            data = task.get("data") if isinstance(task.get("data"), dict) else {}
-            worker_result = data.get("worker_result") if isinstance(data.get("worker_result"), dict) else {}
-            worker_job_id = str(data.get("worker_job_id") or worker_result.get("job_id") or "")
-            age = now - float(task.get("updated_at") or task.get("created_at") or 0)
-            if not worker_job_id or worker_job_id in known_ids or age < grace_seconds:
+        observation = {"state": state, "message": message, "since": since or time.time(), "progress": progress}
+        fields = {}
+        if state in {"active", "stalled"}:
+            if task["error_code"] == "worker_ack_pending":
+                fields.update(error_code="", error_message="")
+            if task["status"] == "sent_to_worker" and progress and progress["status"] in {"running", "transcoding"}:
+                fields["status"] = "transcoding"
+        if not post.update_task(task["id"], **_guard(task), data={"worker_sync": observation}, **fields):
+            return
+        if previous.get("state") != state and (message or previous):
+            post.add_event(task["id"], "warning" if message else "info", f"worker_sync_{state}",
+                           message or "算力端任务已恢复同步", {"worker_job_id": transcode_attempt(task)})
+
+    def _track_progress(self, task: dict[str, Any], job: dict[str, Any]) -> None:
+        stall = max(60, int(os.getenv("POSTPROCESS_WORKER_STALL_SECONDS", "1800")))
+        previous = task["data"].get("worker_sync") or {}
+        progress = {key: job.get(key) for key in ("status", "progress", "progress_percent", "processed_seconds", "frame")}
+        since = worker_numeric_value(previous.get("since"), time.time())
+        if previous.get("progress") != progress:
+            self._observe(task, "active", "", progress=progress)
+        elif time.time() - since >= stall:
+            self._observe(task, "stalled", "算力端任务长时间没有进度，请检查队列和执行日志", progress=progress, since=since)
+
+    def recover_missing_worker_jobs(self, worker_status: dict[str, Any], snapshot=None) -> list[dict[str, Any]]:
+        if not worker_online(worker_status):
+            return []
+        jobs, complete = snapshot if snapshot is not None else self._worker_snapshot(worker_status)
+        grace = max(10, int(os.getenv("POSTPROCESS_WORKER_MISSING_GRACE_SECONDS", "60")))
+        post = self.services.postprocess()
+        recovered = []
+        now = time.time()
+        for task in post.list_tasks(statuses=TRANSCODE_STATES, limit=None):
+            attempt = transcode_attempt(task)
+            previous = task["data"].get("worker_sync") or {}
+            since = worker_numeric_value(previous.get("since"), now)
+            job = next((item for item in jobs if worker_job_matches_task(item, task)), None)
+            if job:
+                if job.get("status") in {"queued", "running", "transcoding"}:
+                    self._track_progress(task, job)
+                elif previous.get("state") in {"missing", "offline", "unconfirmed"}:
+                    self._observe(task, "active", "")
                 continue
-            post.update_task(
-                str(task["id"]),
-                status="ready_to_run",
-                error_code="worker_job_missing",
-                error_message="算力端重启或任务丢失，已退回队列等待重新派发",
-                data={"worker_job_id": "", "worker_result": {}, "worker_missing_job_id": worker_job_id},
-            )
-            post.add_event(str(task["id"]), "warning", "worker_job_missing", "算力端找不到已派发的转码任务，已退回队列", {
-                "worker_job_id": worker_job_id,
-                "age_seconds": round(age, 1),
-                "worker_transcode_total": total,
-            })
-            recovered.append({"task_id": str(task["id"]), "status": "ready_to_run", "missing_worker_job_id": worker_job_id})
+            if not complete:
+                self._observe(task, "unconfirmed", "算力端清单不完整，等待下次核对")
+                continue
+            if not attempt:
+                self._observe(task, "unconfirmed", "缺少算力端任务 ID，请核对任务记录")
+                continue
+            if previous.get("state") != "missing":
+                self._observe(task, "missing", "算力端暂未找到该任务，等待再次确认")
+                continue
+            if now - since < grace:
+                continue
+            # The worker may have finished just before losing its in-memory registry.
+            # File presence alone proves neither success nor safety to overwrite it.
+            if task.get("output_path") and Path(task["output_path"]).is_file():
+                message = "算力端任务记录已丢失，但输出文件已存在，请核对成品后再重试"
+                if post.update_task(task["id"], **_guard(task), status="failed", error_code="worker_output_unconfirmed",
+                                    error_message=message, data={"worker_sync": {}}):
+                    post.add_event(task["id"], "warning", "worker_output_unconfirmed", message, {"worker_job_id": attempt})
+                    recovered.append({"task_id": task["id"], "status": "failed", "reason": "output_unconfirmed"})
+                continue
+            if not post.update_task(
+                task["id"], **_guard(task), status="ready_to_run", error_code="worker_job_missing",
+                error_message="算力端多次确认任务丢失，已退回队列等待重新派发",
+                data={"worker_job_id": "", "worker_result": {}, "worker_missing_job_id": attempt, "worker_sync": {}},
+            ):
+                continue
+            post.add_event(task["id"], "warning", "worker_job_missing", "算力端找不到已派发的转码任务，已退回队列",
+                           {"worker_job_id": attempt, "missing_seconds": round(now - since, 1)})
+            recovered.append({"task_id": task["id"], "status": "ready_to_run", "missing_worker_job_id": attempt})
         return recovered
 
     def active_postprocess_worker_count(self) -> int:

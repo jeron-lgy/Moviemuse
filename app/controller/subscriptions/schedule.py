@@ -190,6 +190,13 @@ class SubscriptionSchedule:
         return result
 
     def subscription_poll_loop(self) -> None:
+        try:
+            self.task_recovery.recover_on_startup()
+        except Exception as exc:
+            self.services.log("error", "postprocess", "启动恢复未完成，将继续定时轮询", {
+                "stage": "postprocess_startup_recovery", "error": str(exc),
+            })
+        check_worker = False
         while not self.subscription_poll_stop.is_set():
             try:
                 service = self.services.subscriptions()
@@ -206,11 +213,17 @@ class SubscriptionSchedule:
                         ("ranking_refresh", "ranking_cron", "last_ranking_poll_minute"),
                         ("asset_maintenance", "asset_cron", "last_asset_poll_minute"),
                     )
+                    ran_postprocess = False
                     for task_id, cron_key, last_minute_key in schedules:
                         if sub_settings.get(last_minute_key) != minute_key and self.cron_matches(str(sub_settings.get(cron_key) or ""), now):
                             self.run_subscription_task(task_id, minute_key=minute_key)
+                            if task_id == "postprocess_qb":
+                                ran_postprocess = True
+                    if check_worker and not ran_postprocess:
+                        self.task_recovery.maintain_worker()
             except Exception as exc:
                 print(f"[SubscriptionPoll] error: {exc}", flush=True)
+            check_worker = True
             self.subscription_poll_stop.wait(30)
 
     def cron_matches(self, expression: str, moment: datetime) -> bool:

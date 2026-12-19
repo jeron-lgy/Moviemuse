@@ -58,10 +58,35 @@
 | 任务列表、重试、取消、Worker 回调 | [postprocessing/api.py](app/controller/postprocessing/api.py)、[task_center.py](app/controller/postprocessing/task_center.py) |
 | 认领任务、并发限制、派发和离线恢复 | [queue.py](app/controller/postprocessing/queue.py)、[dispatch.py](app/controller/postprocessing/dispatch.py)、[recovery.py](app/controller/postprocessing/recovery.py) |
 | 文件和字幕校验、版本激活、回收站与附属文件 | [validation.py](app/controller/postprocessing/validation.py)、[activation.py](app/controller/postprocessing/activation.py)、[media.py](app/controller/postprocessing/media.py) |
+| 已入库视频的字幕补做、取消和异常收尾 | [repairs.py](app/controller/postprocessing/repairs.py)、[补做流程测试](tests/test_subtitle_repairs.py) |
+
+**字幕补做**沿用已有后处理记录。控制端在任务数据中保存媒体版本 ID、成品路径、原字幕任务 ID、本次补做标识和新字幕任务 ID。仅当当前活动版本、路径和本次任务仍匹配时，才发布校验通过的中文字幕。取消或失败时视频仍为已完成，补做状态和原因可在任务历史中查看，不重新执行入库、洗版或源文件清理。
+
+远程补做要求 Worker 在节点状态中声明 `isolated_subtitle_repair`。升级时先更新 Worker，再更新控制端。补做产物保留在原字幕输出目录下的 `.moviemuse-repairs/<字幕任务 ID>/`，可供任务记录读取。无原文时停止补做，普通字幕任务的完整重试仍可使用。派发 120 秒后仍无任务 ID，或连续 3 次查询异常时，在轮询中结束本次补做并允许手动重试。控制端已取消但 Worker 离线时，不能保证远端计算立即停止，迟到结果不会发布。
 
 排查任务时先确认触发来源。手动运行从任务 API 进入队列，定时下载检查由 `SubscriptionSchedule` 调用 `TaskRecovery.poll_postprocess_once()`。任务列表只读。远程回调先检查令牌和任务终态，再决定是否进入成品校验。跨模块回归见 [控制端流程测试](tests/test_controller_workflows.py) 和 [后处理测试](tests/test_postprocess_flow.py)。
 
 新增模块后，检查 Windows 打包脚本使用的 `git ls-files -- app` 清单是否包含新文件。启动环境应分别验证控制端和 `COMPUTE_NODE_ONLY=1` 接收端。
+
+### 重启和断线恢复
+
+控制端在后台轮询线程启动时核对未结束任务。启用订阅轮询后，每轮间隔约 30 秒，有在途任务时在两次定时后处理之间补查算力端。补查不主动派发可执行队列，原有自动运行开关和后处理计划仍然生效。打开任务中心只读取状态。
+
+- 转码请求发出前，控制端先保存本次派发的任务 ID。回执中断时保留该 ID，轮询和回调按同一 ID 核对。接收端在当前进程内对相同 ID 的重复请求去重。暂停接单时仍核对在途任务。
+- 状态摘要不完整时再查询完整清单。断线、未配对、清单无法核实期间不认定任务丢失。至少两次完整清单都找不到同一任务，且超过丢失宽限期后，才允许退回可执行队列。若已有输出文件，则保留文件并提示核对，不自动覆盖。
+- 接收端转码清单保存在内存中。重启后不支持从中间帧续转。控制端已保存完成回报且成品可见时可继续校验。文件复制、版本切换、清理等步骤中断后先核对活动版本，无法确认时进入人工检查，不自动重放。
+- 转码或字幕进度长期未变化时，任务中心显示提醒。进度恢复后自动消除提醒。算力端离线时暂停查询字幕任务，避免断线消耗字幕补做的失败次数。
+
+以下环境变量均在控制端配置，单位为秒。
+
+| 变量 | 默认值 | 作用 |
+| --- | ---: | --- |
+| `POSTPROCESS_WORKER_MISSING_GRACE_SECONDS` | 60 | 首次确认转码任务缺失后的等待期，最短 10 秒 |
+| `POSTPROCESS_WORKER_STALL_SECONDS` | 1800 | 任务进度停滞提醒，最短 60 秒，不自动终止 |
+| `POSTPROCESS_WORKER_DONE_GRACE_SECONDS` | 15 | 算力端结束后优先等待回调的时间 |
+| `POSTPROCESS_WORKER_DONE_MISSING_SECONDS` | 300 | 完成但未找到输出文件时允许的等待时间 |
+
+恢复逻辑见 [recovery.py](app/controller/postprocessing/recovery.py) 和 [worker_results.py](app/controller/worker_results.py)。回归用例见 [test_worker_recovery.py](tests/test_worker_recovery.py)。
 
 ## 三个核心运行单元的部署和数据归属
 

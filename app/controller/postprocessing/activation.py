@@ -13,6 +13,7 @@ from ..dependencies import ControllerServices
 from ..path_mapping import rewrite_backend_path_to_console
 from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR
 from ..subscriptions.library import SubscriptionLibrary
+from . import repairs
 from .dispatch import TaskDispatch
 from .media import (
     MediaProducts,
@@ -49,6 +50,10 @@ class MediaActivation:
         task = post.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if task.get("status") == "ignored":
+            return {"status": "ignored", "reason": "cancelled"}
+        if repairs.repair_in_progress(task):
+            return {"status": "ignored", "reason": "subtitle_repair_only"}
         settings_payload = post.get_settings()
         chosen_output = rewrite_backend_path_to_console(output_path or str(task.get("output_path") or "")) or ""
         subtitle_path = rewrite_backend_path_to_console(subtitle_path) or ""
@@ -366,137 +371,56 @@ class MediaActivation:
         for task in tasks:
             task_id = str(task.get("id") or "")
             job_id = str((task.get("data") or {}).get("subtitle_job_id") or "")
-            if not job_id:
-                result = self.validate_and_activate_postprocess_task(
-                    task_id,
-                    output_path=str(task.get("output_path") or ""),
-                    subtitle_error={"error_code": "subtitle_job_missing", "message": "字幕阶段缺少 job_id"},
-                    worker_result={"subtitle_job_id": job_id},
-                )
-                results.append({"task_id": task_id, "status": result.get("status", "completed"), "reason": "subtitle_job_missing"})
+            if repairs.repair_in_progress(task):
+                result = repairs.poll_repair(post, task, self.task_dispatch.subtitle_job_status, self.validate_subtitle_output)
+                results.append({"task_id": task_id, "status": result["status"], "subtitle_job_id": job_id, "translation_only": True})
                 continue
             try:
-                job = self.task_dispatch.subtitle_job_status(job_id)
+                job = self.task_dispatch.subtitle_job_status(job_id) if job_id else None
+                if job and str(job.get("id") or job.get("job_id") or "") != job_id:
+                    raise ValueError("算力端返回的字幕任务 ID 不匹配")
             except Exception as exc:
-                post.add_event(task_id, "error", "subtitle_poll_failed", "字幕任务状态轮询失败", {"subtitle_job_id": job_id, "error": str(exc)})
-                results.append({"task_id": task_id, "status": "poll_error", "error": str(exc)})
-                continue
-            if not job:
-                result = self.validate_and_activate_postprocess_task(
-                    task_id,
-                    output_path=str(task.get("output_path") or ""),
-                    subtitle_error={"error_code": "subtitle_job_not_found", "message": "算力端找不到字幕任务", "subtitle_job_id": job_id},
-                    worker_result={"subtitle_job_id": job_id},
-                )
-                results.append({"task_id": task_id, "status": result.get("status", "completed"), "reason": "subtitle_job_not_found"})
-                continue
-            status = str(job.get("status") or "")
-            post.update_task(task_id, data={"subtitle_status": job})
-            if status in {"queued", "running", "translating"}:
-                results.append({"task_id": task_id, "status": status, "subtitle_job_id": job_id})
-                continue
-            repair_only = bool((task.get("data") or {}).get("subtitle_repair_only"))
-            if repair_only and status in {"failed", "completed"}:
-                result = self.finish_postprocess_subtitle_repair(task, job)
-                results.append({"task_id": task_id, "status": result.get("status"), "subtitle_job_id": job_id, "translation_only": True})
-                continue
-            if status == "failed":
-                message = str(job.get("error") or job.get("message") or "字幕任务失败")
-                result = self.validate_and_activate_postprocess_task(
-                    task_id,
-                    output_path=str(task.get("output_path") or ""),
-                    subtitle_error={"error_code": "subtitle_failed", "message": message, "subtitle_job_id": job_id, "job": job},
-                    worker_result={"subtitle_job": job},
-                )
-                results.append({"task_id": task_id, "status": result.get("status", "completed"), "error": message})
-                continue
-            if status == "completed":
-                subtitle_path = pick_subtitle_output(job)
-                if not subtitle_path:
-                    result = self.validate_and_activate_postprocess_task(
-                        task_id,
-                        output_path=str(task.get("output_path") or ""),
-                        subtitle_error={"error_code": "subtitle_output_missing", "message": "字幕任务完成但没有输出字幕路径", "subtitle_job_id": job_id, "job": job},
-                        worker_result={"subtitle_job": job},
-                    )
-                    results.append({"task_id": task_id, "status": result.get("status", "completed"), "reason": "subtitle_output_missing"})
+                if isinstance(exc, FileNotFoundError) or (isinstance(exc, HTTPException) and exc.status_code == 404):
+                    job = None
+                else:
+                    post.add_event_if_due(task_id, "warning", "subtitle_poll_failed", "字幕任务暂时无法查询",
+                                          {"subtitle_job_id": job_id, "error": str(exc)}, min_interval_seconds=300, fingerprint=job_id)
+                    results.append({"task_id": task_id, "status": "poll_error", "error": str(exc)})
                     continue
-                result = self.validate_and_activate_postprocess_task(
-                    task_id,
-                    output_path=str(task.get("output_path") or job.get("video_path") or ""),
-                    subtitle_path=subtitle_path,
-                    worker_result={"subtitle_job": job},
-                )
-                results.append({"task_id": task_id, "status": result.get("status"), "subtitle_job_id": job_id})
+            status = str((job or {}).get("status") or "")
+            if job and status not in {"completed", "failed", "cancelled", "canceled", "error"}:
+                if task["data"].get("subtitle_status") != job:
+                    post.update_task(task_id, expected_status="subtitle_processing", expected_updated_at=task["updated_at"],
+                                     data={"subtitle_status": job})
+                results.append({"task_id": task_id, "status": status or "unknown", "subtitle_job_id": job_id})
                 continue
-            results.append({"task_id": task_id, "status": status or "unknown", "subtitle_job_id": job_id})
+            # A cancellation, callback or another poll may have won while the HTTP request was pending.
+            if not post.update_task(task_id, expected_status="subtitle_processing", expected_updated_at=task["updated_at"],
+                                    status="subtitle_validating", data={"subtitle_status": job or {}, "worker_sync": {}}):
+                results.append({"task_id": task_id, "status": "ignored", "reason": "status_changed"})
+                continue
+            subtitle_path = pick_subtitle_output(job) if status == "completed" else ""
+            failure = None
+            if not job_id:
+                failure = {"error_code": "subtitle_job_missing", "message": "字幕阶段缺少 job_id"}
+            elif not job:
+                failure = {"error_code": "subtitle_job_not_found", "message": "算力端找不到字幕任务"}
+            elif status in {"failed", "error", "cancelled", "canceled"}:
+                failure = {"error_code": "subtitle_cancelled" if status in {"cancelled", "canceled"} else "subtitle_failed",
+                           "message": str(job.get("error") or job.get("message") or "字幕任务未完成")}
+            elif not subtitle_path:
+                failure = {"error_code": "subtitle_output_missing", "message": "字幕任务完成但没有输出字幕路径"}
+            if failure:
+                failure.update(subtitle_job_id=job_id, job=job or {})
+            result = self.validate_and_activate_postprocess_task(
+                task_id, output_path=str(task.get("output_path") or (job or {}).get("video_path") or ""),
+                subtitle_path=subtitle_path, subtitle_error=failure, worker_result={"subtitle_job": job or {}},
+            )
+            item = {"task_id": task_id, "status": result.get("status", "completed"), "subtitle_job_id": job_id}
+            if failure:
+                item.update(reason=failure["error_code"], error=failure["message"])
+            results.append(item)
         return {"checked": len(tasks), "results": results}
 
     def finish_postprocess_subtitle_repair(self, task: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
-        """Attach a retried translation to an already active video without rerunning the video lifecycle."""
-        post = self.services.postprocess()
-        task_id = str(task.get("id") or "")
-        job_id = str(job.get("id") or "")
-        if str(job.get("status") or "") != "completed":
-            message = str(job.get("error") or job.get("message") or "字幕翻译重试失败")
-            updated = post.update_task(
-                task_id,
-                status="completed",
-                error_code="subtitle_failed",
-                error_message=message,
-                data={
-                    "subtitle_repair_only": False,
-                    "subtitle_failure": {"error_code": "subtitle_failed", "message": message, "subtitle_job_id": job_id},
-                    "subtitle_status": job,
-                },
-            )
-            post.add_event(task_id, "error", "subtitle_retry_failed", "字幕翻译重试失败，视频成品保持不变", {
-                "subtitle_job_id": job_id,
-                "error": message,
-            })
-            return {"status": "completed", "task": updated, "subtitle_failure": message}
-
-        subtitle_path = rewrite_backend_path_to_console(pick_subtitle_output(job)) or ""
-        video_path = str(task.get("output_path") or "")
-        if not subtitle_path:
-            validation = {"ok": False, "reason": "翻译任务完成但没有返回字幕文件"}
-        else:
-            validation = self.validate_subtitle_output(subtitle_path, video_path=video_path)
-        if not validation.get("ok"):
-            message = str(validation.get("reason") or "字幕校验失败")
-            updated = post.update_task(
-                task_id,
-                status="completed",
-                error_code="subtitle_validation_failed",
-                error_message=message,
-                data={
-                    "subtitle_repair_only": False,
-                    "subtitle_failure": {"error_code": "subtitle_validation_failed", "message": message, "subtitle_job_id": job_id},
-                    "subtitle_status": job,
-                },
-            )
-            post.add_event(task_id, "error", "subtitle_retry_validation_failed", "重试生成的字幕未通过校验，视频成品保持不变", validation)
-            return {"status": "completed", "task": updated, "validation": validation}
-
-        managed_subtitle = ensure_managed_subtitle_product(subtitle_path, video_path)
-        active_version = post.active_version(str(task.get("av_id") or ""))
-        if active_version:
-            post.update_version(str(active_version.get("id") or ""), has_chinese_subtitle=True)
-        updated = post.update_task(
-            task_id,
-            status="completed",
-            error_code="",
-            error_message="",
-            data={
-                "subtitle_repair_only": False,
-                "subtitle_failure": {},
-                "subtitle_status": job,
-                "subtitle_repair": {"status": "completed", "subtitle_job_id": job_id, "path": managed_subtitle},
-            },
-        )
-        post.add_event(task_id, "info", "subtitle_retry_completed", "字幕翻译重试完成，已关联到现有视频成品", {
-            "subtitle_job_id": job_id,
-            "subtitle_path": managed_subtitle,
-            "active_version_id": str((active_version or {}).get("id") or ""),
-        })
-        return {"status": "completed", "task": updated, "subtitle_path": managed_subtitle}
+        return repairs.complete_job(self.services.postprocess(), task, job, self.validate_subtitle_output)

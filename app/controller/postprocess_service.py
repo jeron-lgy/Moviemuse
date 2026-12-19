@@ -453,7 +453,10 @@ class PostprocessService:
                 data=data,
             ), True
 
-    def update_task(self, task_id: str, **fields: Any) -> dict[str, Any] | None:
+    def update_task(
+        self, task_id: str, *, expected_status: str | None = None,
+        expected_updated_at: float | None = None, **fields: Any,
+    ) -> dict[str, Any] | None:
         allowed = {
             "status", "source_version_id", "supersede_version_id", "supersede_path", "torrent_hash",
             "input_path", "output_path", "target_codec", "needs_subtitle", "error_code", "error_message",
@@ -489,9 +492,53 @@ class PostprocessService:
             assignments.append("finished_at = ?")
             params.append(0.0)
         params.append(task_id)
+        where = "id = ?"
+        if expected_status is not None:
+            where += " AND status = ?"
+            params.append(expected_status)
+        if expected_updated_at is not None:
+            where += " AND updated_at = ?"
+            params.append(expected_updated_at)
         with self._connect() as conn:
-            conn.execute(f"UPDATE postprocess_tasks SET {', '.join(assignments)} WHERE id = ?", params)
+            cursor = conn.execute(f"UPDATE postprocess_tasks SET {', '.join(assignments)} WHERE {where}", params)
+            if cursor.rowcount != 1:
+                return None
         return self.get_task(task_id)
+
+    @contextmanager
+    def subtitle_repair_state(
+        self, task_id: str,
+    ) -> Iterator[tuple[dict[str, Any] | None, dict[str, Any] | None]]:
+        """Serialize repair transitions with cancellation and media version changes.
+
+        Only task state and the active version's subtitle flag are writable here.
+        Do network calls, validation and copying before acquiring this transaction.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM postprocess_tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                yield None, None
+                return
+            task = row_to_task(row)
+            active = conn.execute(
+                "SELECT * FROM media_versions WHERE av_id = ? AND status = 'active' ORDER BY activated_at DESC LIMIT 1",
+                (task["av_id"],),
+            ).fetchone()
+            version = row_to_version(active) if active else None
+            yield task, version
+            if task != row_to_task(row):
+                now = time.time()
+                task["updated_at"] = now
+                task["finished_at"] = now if task["status"] in TERMINAL_TASK_STATUSES else 0.0
+                conn.execute(
+                    """UPDATE postprocess_tasks SET status=?, error_code=?, error_message=?,
+                       data_json=?, updated_at=?, finished_at=? WHERE id=?""",
+                    (task["status"], task["error_code"], task["error_message"],
+                     json.dumps(task["data"], ensure_ascii=False), now, task["finished_at"], task_id),
+                )
+            if version and version["has_chinese_subtitle"] and not active["has_chinese_subtitle"]:
+                conn.execute("UPDATE media_versions SET has_chinese_subtitle=1 WHERE id=?", (active["id"],))
 
     def claim_task_status(self, task_id: str, expected_statuses: list[str] | set[str] | tuple[str, ...], next_status: str) -> dict[str, Any] | None:
         statuses = [str(item) for item in expected_statuses if str(item or "").strip()]
@@ -513,10 +560,12 @@ class PostprocessService:
         return self.get_task(task_id)
 
     def delete_task(self, task_id: str) -> dict[str, Any] | None:
-        current = self.get_task(task_id)
-        if not current:
-            return None
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM postprocess_tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row or row["status"] not in TERMINAL_TASK_STATUSES:
+                return None
+            current = row_to_task(row)
             conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM qb_torrents WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM postprocess_tasks WHERE id = ?", (task_id,))

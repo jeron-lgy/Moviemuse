@@ -141,6 +141,11 @@ def create_transcode_job(payload: dict[str, Any], *, on_local_result: LocalResul
         "timestamp_copy": {},
     }
     with transcode_jobs_lock:
+        existing = transcode_jobs.get(job_id)
+        if existing:
+            if any(existing.get(key) != job.get(key) for key in ("task_id", "input_path", "output_path", "callback_url")):
+                raise HTTPException(status_code=409, detail="转码任务 ID 已被其他任务使用")
+            return json.loads(json.dumps(existing, ensure_ascii=False))
         transcode_jobs[job_id] = job
         prune_finished_job_registry(transcode_jobs)
     if start:
@@ -266,7 +271,8 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
     if callback_url:
         try:
             with httpx.Client(timeout=60, follow_redirects=True) as client:
-                client.post(callback_url, headers=postprocess_callback_headers(job), json=callback_payload)
+                response = client.post(callback_url, headers=postprocess_callback_headers(job), json=callback_payload)
+                response.raise_for_status()
         except Exception as exc:
             try:
                 set_transcode_job(job_id, callback_error=str(exc))

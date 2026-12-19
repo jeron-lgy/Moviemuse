@@ -14,7 +14,8 @@ from ..dependencies import ComputeGateway, ControllerServices
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions.wash import WashRequests
 from ..subtitle_cache import subtitle_job_from_result
-from ..worker_results import postprocess_task_is_terminal
+from ..worker_results import accepts_transcode_result, postprocess_task_is_terminal
+from . import repairs
 from .queue import TaskQueue
 
 
@@ -25,7 +26,8 @@ def postprocess_subtitle_retry_job_id(task: dict[str, Any]) -> str:
     worker_result = data.get("worker_result") if isinstance(data.get("worker_result"), dict) else {}
     worker_job = worker_result.get("subtitle_job") if isinstance(worker_result.get("subtitle_job"), dict) else {}
     return str(
-        subtitle_failure.get("subtitle_job_id")
+        data.get("subtitle_retry_source_job_id")
+        or subtitle_failure.get("subtitle_job_id")
         or data.get("subtitle_job_id")
         or subtitle_status.get("id")
         or worker_job.get("id")
@@ -72,34 +74,43 @@ class PostprocessAPI:
         source_job_id = postprocess_subtitle_retry_job_id(task)
         if not source_job_id:
             raise HTTPException(status_code=409, detail="已完成任务缺少原字幕任务 ID，无法只重试翻译")
+        remote = bool(self.compute.backend_url())
+        if remote:
+            # Older workers ignore unknown retry fields and can overwrite the live subtitle.
+            status = self.compute.status()
+            if not status.get("online"):
+                raise HTTPException(status_code=503, detail="算力端暂不可用，请恢复连接后重试")
+            if not status.get("isolated_subtitle_repair"):
+                raise HTTPException(status_code=409, detail="算力端不支持隔离字幕补做，请先更新算力端")
         translate_backend = str(self.compute.subtitle_defaults()["translate_backend"])
-        retry_payload = {"translate_backend": translate_backend}
-        if self.compute.backend_url():
-            result = self.compute.post(f"/api/subtitle/jobs/{source_job_id}/retry", retry_payload)
-        else:
-            try:
-                retried = self.compute.subtitles().retry_job(source_job_id, translate_backend=translate_backend)
-            except FileNotFoundError as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            result = {"status": "ok", "job": job_payload(retried)}
-        retry_job = subtitle_job_from_result(result) or {}
-        retry_job_id = str(retry_job.get("id") or retry_job.get("job_id") or "")
-        if not retry_job_id:
-            raise HTTPException(status_code=502, detail="算力端没有返回新的字幕任务 ID")
-        updated = post.update_task(
-            task_id,
-            status="subtitle_processing",
-            error_code="",
-            error_message="",
-            data={
-                "subtitle_job_id": retry_job_id,
-                "subtitle_result": retry_job,
-                "subtitle_repair_only": True,
-                "subtitle_retry_source_job_id": source_job_id,
-            },
-        )
+        attempt = repairs.begin_repair(post, task, source_job_id)
+        try:
+            if remote:
+                result = self.compute.post(f"/api/subtitle/jobs/{source_job_id}/retry", {
+                    "translate_backend": translate_backend, "subtitle_repair_only": True,
+                })
+            else:
+                try:
+                    retried = self.compute.subtitles().retry_job(
+                        source_job_id, translate_backend=translate_backend, subtitle_repair_only=True,
+                    )
+                except FileNotFoundError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                result = {"status": "ok", "job": job_payload(retried)}
+            retry_job = subtitle_job_from_result(result) or {}
+            retry_job_id = str(retry_job.get("id") or retry_job.get("job_id") or "")
+            if not retry_job_id or retry_job_id == source_job_id:
+                raise HTTPException(status_code=502, detail="算力端没有返回新的字幕任务 ID")
+        except Exception as exc:
+            repairs.finish_repair(post, attempt, "subtitle_failed", str(getattr(exc, "detail", exc)))
+            raise
+        updated = repairs.bind_job(post, attempt, retry_job)
+        if not updated:
+            repairs.finish_repair(post, attempt, "subtitle_version_changed", "字幕派发期间视频版本已变化")
+            repairs.cancel_worker_job(post, self.compute, task_id, retry_job_id)
+            raise HTTPException(status_code=409, detail="字幕派发期间任务或视频版本已变化")
         post.add_event(task_id, "info", "subtitle_retry", "已复用原文字幕，仅重新执行翻译", {
             "source_job_id": source_job_id,
             "retry_job_id": retry_job_id,
@@ -112,8 +123,17 @@ class PostprocessAPI:
         task = post.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="后处理任务不存在")
-        if str(task.get("status") or "") == "completed" and str(task.get("error_code") or "") == "subtitle_failed":
-            return self.retry_completed_postprocess_subtitle(task)
+        if repairs.repair_in_progress(task):
+            raise HTTPException(status_code=409, detail="字幕补做正在进行中")
+        if task["status"] == "completed":
+            codes = set(str(task.get("error_code") or "").split(";"))
+            if codes & repairs.RETRYABLE_ERRORS:
+                return self.retry_completed_postprocess_subtitle(task)
+            if repairs.is_repair_task(task) or "subtitle_version_changed" in codes:
+                raise HTTPException(status_code=409, detail="该字幕补做已结束或视频版本已变化")
+            raise HTTPException(status_code=409, detail="任务已完成，无需重试")
+        if not postprocess_task_is_terminal(task):
+            raise HTTPException(status_code=409, detail="任务已在队列中或正在执行，请刷新后查看")
         acquisition_errors = {"download_push_failed", "mteam_missing_id", "mteam_not_found"}
         if (
             str(task.get("task_type") or "") == "subscription"
@@ -125,7 +145,8 @@ class PostprocessAPI:
             av = next((item for item in self.services.subscriptions().get_subscribed_av() if str(item.get("id") or "") == av_id), None)
             if not av:
                 raise HTTPException(status_code=404, detail="订阅番号不存在，无法重新获取 MTeam 资源")
-            post.update_task(task_id, status="mteam_searching", error_code="", error_message="")
+            if not post.claim_task_status(task_id, {task["status"]}, "mteam_searching"):
+                raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
             post.add_event(task_id, "info", "task_retry_acquisition", "用户手动重试 MTeam 获取和 qB 推送", {
                 "previous_status": task.get("status", ""),
                 "previous_error_code": task.get("error_code", ""),
@@ -136,7 +157,9 @@ class PostprocessAPI:
                 self.subscription_library.sync_subscription_task_state(updated)
             return {"status": result.get("status", "error"), "task": updated, "download_result": result}
         next_status = self.task_queue.reset_postprocess_task_for_retry(task)
-        updated = post.get_task(task_id) or post.update_task(task_id, status=next_status, error_code="", error_message="")
+        updated = post.get_task(task_id)
+        if not next_status or not updated:
+            raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
         post.add_event(task_id, "info", "task_retry", "用户手动重试后处理任务", {
             "previous_status": task.get("status", ""),
             "next_status": next_status,
@@ -151,9 +174,19 @@ class PostprocessAPI:
         task = post.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if repairs.repair_in_progress(task):
+            result = repairs.finish_repair(post, task, "subtitle_cancelled", "用户取消了字幕补做，视频成品保持不变")
+            if result["status"] == "ignored":
+                raise HTTPException(status_code=409, detail="字幕任务状态已变化，请刷新后重试")
+            job_id = task["data"].get("subtitle_job_id")
+            if job_id:
+                result["worker_cancel_confirmed"] = repairs.cancel_worker_job(post, self.compute, task_id, job_id)
+            return result
         if task.get("status") == "completed":
             raise HTTPException(status_code=400, detail="已完成任务不能取消")
-        updated = post.update_task(task_id, status="ignored", error_code="user_cancelled", error_message="用户手动取消")
+        updated = post.update_task(task_id, expected_status=task["status"], status="ignored", error_code="user_cancelled", error_message="用户手动取消")
+        if not updated:
+            raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
         torrent_hash = str(task.get("torrent_hash") or "")
         if torrent_hash:
             post.update_qb_torrent(torrent_hash, status="ignored")
@@ -169,6 +202,8 @@ class PostprocessAPI:
         if not postprocess_task_is_terminal(task):
             raise HTTPException(status_code=400, detail="运行中或排队中的后处理任务不能删除，请先取消或等待结束")
         deleted = post.delete_task(task_id)
+        if not deleted:
+            raise HTTPException(status_code=409, detail="任务状态已变化，未删除记录")
         return {"status": "ok", "deleted": deleted}
 
     async def api_postprocess_worker_done(self, task_id: str, request: Request) -> dict[str, object]:
@@ -180,26 +215,42 @@ class PostprocessAPI:
         task = post.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if repairs.repair_in_progress(task):
+            # These callbacks belong to the original video job. Subtitle results are polled by ID.
+            return {"status": "ignored", "reason": "subtitle_repair_only", "task": task}
         if postprocess_task_is_terminal(task):
             post.add_event(task_id, "info", "worker_callback_ignored", "算力端回调到达时任务已终止，忽略回调", {
                 "current_status": task.get("status", ""),
                 "worker_payload": payload,
             })
             return {"status": "ignored", "message": "任务已终止，忽略 worker 回调", "task": task}
-        if status in {"failed", "error"}:
-            message = str(payload.get("error") or payload.get("message") or "算力端任务失败")
-            if str(task.get("status") or "") == "subtitle_processing":
-                post.add_event(task_id, "error", "worker_done", "字幕算力端回报失败，继续保留并激活视频成品", payload)
-                return self.validate_and_activate_postprocess_task(
-                    task_id,
-                    output_path=str(task.get("output_path") or payload.get("output_path") or payload.get("video_path") or ""),
-                    subtitle_error={"error_code": "subtitle_failed", "message": message, "worker_payload": payload},
-                    worker_result=payload,
-                )
-            post.update_task(task_id, status="failed", error_code="worker_failed", error_message=message, data={"worker_done": payload})
+        failed = status in {"failed", "error", "cancelled", "canceled"}
+        if not failed and status not in {"worker_done", "done", "completed", "success", "succeeded"}:
+            return {"status": "ignored", "reason": "not_terminal"}
+        subtitle_id = (task.get("data") or {}).get("subtitle_job_id")
+        subtitle_failure = task["status"] == "subtitle_processing" and failed and subtitle_id and payload.get("job_id") == subtitle_id
+        if not subtitle_failure and not accepts_transcode_result(task, payload):
+            return {"status": "ignored", "reason": "stale_worker_result"}
+        message = str(payload.get("error") or payload.get("message") or "算力端任务失败")
+        terminal_failure = failed and not subtitle_failure
+        claimed = post.update_task(
+            task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
+            status="failed" if terminal_failure else "worker_done",
+            error_code="worker_failed" if terminal_failure else "",
+            error_message=message if terminal_failure else "", data={"worker_done": payload},
+        )
+        if not claimed:
+            return {"status": "ignored", "reason": "status_changed"}
+        if subtitle_failure:
+            post.add_event(task_id, "error", "worker_done", "字幕算力端回报失败，继续保留并激活视频成品", payload)
+            return self.validate_and_activate_postprocess_task(
+                task_id, output_path=str(task.get("output_path") or payload.get("output_path") or payload.get("video_path") or ""),
+                subtitle_error={"error_code": "subtitle_failed", "message": message, "worker_payload": payload},
+                worker_result=payload,
+            )
+        if failed:
             post.add_event(task_id, "error", "worker_done", "算力端回报失败", payload)
             return {"status": "failed", "message": message}
-        post.update_task(task_id, status="worker_done", data={"worker_done": payload})
         post.add_event(task_id, "info", "worker_done", "算力端回报完成，开始 Unraid 校验", payload)
         worker_payload = (task.get("data") or {}).get("worker_payload") if isinstance(task.get("data"), dict) else {}
         if not isinstance(worker_payload, dict):

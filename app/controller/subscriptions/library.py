@@ -13,6 +13,7 @@ from ..dependencies import ControllerServices
 from ..media_paths import VIDEO_EXTENSIONS
 from ..notifications import notification_filename, notification_parent_path
 from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR
+from ..postprocessing.repairs import is_repair_task
 from ..scanner import detect_catalog_number
 from ..subscription_status import subscription_is_in_library
 
@@ -500,6 +501,8 @@ class SubscriptionLibrary:
         return av
 
     def sync_subscription_task_state(self, task: dict[str, Any]) -> dict[str, Any] | None:
+        if is_repair_task(task):
+            return None
         if str(task.get("task_type") or "") not in {"subscription", "external_qb"}:
             return None
         task_status = str(task.get("status") or "")
@@ -551,6 +554,8 @@ class SubscriptionLibrary:
         subscriptions = {str(item.get("id") or ""): item for item in service.get_subscribed_av()}
         for av_id, tasks in grouped.items():
             task = next((item for item in tasks if str(item.get("status") or "") not in terminal), tasks[0])
+            if is_repair_task(task):
+                continue
             updated = self.sync_subscription_task_state(task)
             if updated:
                 changed += 1

@@ -11,7 +11,7 @@
       <span>操作</span>
     </div>
     <article v-for="job in jobs" :key="job.id" class="task-row">
-      <input class="select-cell" :checked="isSelected(job.id)" type="checkbox" @change="$emit('toggle', job.id)">
+      <input class="select-cell" :disabled="busy" :checked="isSelected(job.id)" type="checkbox" @change="$emit('toggle', job.id)">
       <span class="id-cell" :title="taskId(job)">{{ taskId(job) }}</span>
       <div class="title-cell">
         <strong>{{ job.title }}</strong>
@@ -20,7 +20,7 @@
       <span class="phase-cell mm-pill">{{ job.phaseLabel }}</span>
       <div class="path-cell">
         <p>{{ job.path }}</p>
-        <em v-if="job.progressDetail" class="progress-detail">{{ job.progressDetail }}</em>
+        <em v-if="job.progressDetail" class="progress-detail" :title="job.progressDetail" :class="{ failure: job.statusKey === 'failed' || job.raw?.error_code }">{{ job.progressDetail }}</em>
       </div>
       <div class="progress-cell">
         <span :class="['progress-track', job.progressTone || job.statusKey]">
@@ -30,10 +30,13 @@
       </div>
       <span :class="['status-pill', job.statusKey]">{{ job.statusLabel }}</span>
       <div class="action-cell">
-        <button v-if="job.canRetry" type="button" :disabled="!!retrying[job.id]" @click="$emit('retry', job)">
-          {{ retrying[job.id] ? '提交中' : job.retryLabel || '重试' }}
+        <button v-if="job.canRetry" type="button" :disabled="busy" @click="$emit('retry', job)">
+          {{ pendingId === job.id ? '提交中' : job.retryLabel || '重试' }}
         </button>
-        <button v-else-if="job.canRun" type="button" @click="$emit('run', job)">运行</button>
+        <button v-else-if="job.canRun" type="button" :disabled="busy" @click="$emit('run', job)">{{ pendingId === job.id ? '提交中' : '运行' }}</button>
+        <button v-else-if="job.repairingSubtitle" type="button" :disabled="busy" @click="$emit('cancel', job)">
+          {{ pendingId === job.id ? '取消中' : '取消补做' }}
+        </button>
         <span v-else>—</span>
       </div>
     </article>
@@ -50,10 +53,8 @@ const props = defineProps({
     type: Object,
     default: () => new Set()
   },
-  retrying: {
-    type: Object,
-    default: () => ({})
-  }
+  busy: Boolean,
+  pendingId: String
 })
 
 defineEmits(['toggle', 'retry', 'run', 'cancel'])
@@ -261,6 +262,13 @@ function progressWidth(job) {
   font-size: var(--mm-font-size-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.progress-detail.failure {
+  display: block;
+  color: var(--mm-danger);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .status-pill {

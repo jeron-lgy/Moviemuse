@@ -3,7 +3,7 @@
   <section v-else class="task-center">
     <PageHeader kicker="任务中心" title="任务中心" description="集中查看字幕生成、翻译、转码、失败重试和历史记录。">
       <template #actions>
-        <BaseButton type="button" :disabled="loading" @click="refreshAll">刷新</BaseButton>
+        <BaseButton type="button" :disabled="loading || busy" @click="refreshAll">刷新</BaseButton>
         <BaseButton as="a" href="/docs" target="_blank" rel="noreferrer">API 文档</BaseButton>
       </template>
     </PageHeader>
@@ -34,34 +34,43 @@
     <NoticeBanner v-if="notice" >{{ notice }}</NoticeBanner>
     <NoticeBanner v-if="errorMessage" tone="error">{{ errorMessage }}</NoticeBanner>
 
+    <NoticeBanner v-if="report" :tone="report.failed ? 'error' : 'info'">
+      <details v-if="report.details.length" :open="report.failed" class="task-results">
+        <summary>{{ report.summary }} 查看明细</summary>
+        <ul><li v-for="(line, index) in report.details" :key="index">{{ line }}</li></ul>
+      </details>
+      <span v-else>{{ report.summary }}</span>
+    </NoticeBanner>
+    <NoticeBanner v-if="refreshError" tone="error">{{ refreshError }}</NoticeBanner>
+
     <BaseCard class="task-panel" padding="none">
       <div class="panel-head">
         <div>
           <h2>任务管理</h2>
-          <p>每 4 秒自动刷新；选择状态查看队列，勾选任务后可批量重试。</p>
+          <p>列表自动刷新，批量操作仅处理本页勾选的任务。</p>
         </div>
         <div class="bulk-actions">
-          <span v-if="selectedJobs.length">已选择 {{ selectedJobs.length }} 个任务</span>
-          <BaseButton  type="button" @click="toggleSelectVisible">{{ allVisibleSelected ? '取消本页全选' : '全选本页' }}</BaseButton>
-          <BaseButton type="button" :disabled="!runnableSelectedJobs.length || runningSelected" @click="runSelected">
-            {{ runningSelected ? '入队中' : '批量运行' }}
+          <span v-if="selectedJobs.length">已选 {{ selectedJobs.length }} · 可运行 {{ runnableSelectedJobs.length }} · 可重试 {{ retryableSelectedJobs.length }}</span>
+          <BaseButton  type="button" :disabled="busy || !visibleJobs.length" @click="toggleSelectVisible">{{ allVisibleSelected ? '取消本页全选' : '全选本页' }}</BaseButton>
+          <BaseButton type="button" :disabled="!runnableSelectedJobs.length || busy" @click="performAction('run', selectedJobs, true)">
+            {{ pendingAction === 'run' ? '入队中' : '批量运行' }}
           </BaseButton>
-          <BaseButton variant="primary"  type="button" :disabled="!selectedJobs.length || retryingSelected" @click="retrySelected">
-            {{ retryingSelected ? '重试中' : '批量重试' }}
+          <BaseButton variant="primary"  type="button" :disabled="!retryableSelectedJobs.length || busy" @click="performAction('retry', selectedJobs, true)">
+            {{ pendingAction === 'retry' ? '重试中' : '批量重试' }}
           </BaseButton>
-          <BaseButton variant="danger" type="button" :disabled="!selectedJobs.length || deletingSelected" @click="deleteSelected">
-            {{ deletingSelected ? '删除中' : '批量删除' }}
+          <BaseButton variant="danger" type="button" :disabled="!selectedJobs.length || busy" @click="deleteSelected">
+            {{ pendingAction === 'delete' ? '删除中' : '批量删除' }}
           </BaseButton>
         </div>
       </div>
 
       <div class="toolbar">
         <div class="segmented">
-          <button type="button" :class="{ active: taskTab === 'current' }" @click="taskTab = 'current'">当前任务 {{ taskCounts.current }}</button>
-          <button type="button" :class="{ active: taskTab === 'history' }" @click="taskTab = 'history'">历史任务 {{ taskCounts.history }}</button>
+          <button type="button" :disabled="busy" :class="{ active: taskTab === 'current' }" @click="taskTab = 'current'">当前任务 {{ taskCounts.current }}</button>
+          <button type="button" :disabled="busy" :class="{ active: taskTab === 'history' }" @click="taskTab = 'history'">历史任务 {{ taskCounts.history }}</button>
         </div>
         <div v-if="taskTab === 'current'" class="state-tabs">
-          <button v-for="state in statusTabs" :key="state.key" type="button" :class="{ active: taskStatusTab === state.key }" @click="taskStatusTab = state.key">
+          <button v-for="state in statusTabs" :key="state.key" type="button" :disabled="busy" :class="{ active: taskStatusTab === state.key }" @click="taskStatusTab = state.key">
             <span :class="['state-dot', state.key]"></span>{{ state.label }} <em>{{ state.count }}</em>
           </button>
         </div>
@@ -70,18 +79,19 @@
       <TaskTable
         :jobs="visiblePagedJobs"
         :selected-ids="selectedIds"
-        :retrying="retryingJob"
+        :busy="busy"
+        :pending-id="pendingId"
         @toggle="toggleJob"
-        @retry="retryJob"
-        @run="runJob"
-        @cancel="cancelJob"
+        @retry="performAction('retry', [$event])"
+        @run="performAction('run', [$event])"
+        @cancel="performAction('cancel', [$event])"
       />
 
       <div v-if="!visibleJobs.length" class="empty">这个状态暂时没有任务。</div>
       <div v-if="taskPagination.total" class="pagination">
-        <BaseButton type="button" :disabled="page <= 1 || loading" @click="changeTaskPage(page - 1)">上一页</BaseButton>
+        <BaseButton type="button" :disabled="page <= 1 || busy || loading" @click="changeTaskPage(page - 1)">上一页</BaseButton>
         <span>第 {{ page }} / {{ pageCount }} 页 · 显示 {{ taskPagination.start }}–{{ taskPagination.end }} / 共 {{ taskPagination.total }} 条</span>
-        <BaseButton type="button" :disabled="page >= pageCount || loading" @click="changeTaskPage(page + 1)">下一页</BaseButton>
+        <BaseButton type="button" :disabled="page >= pageCount || busy || loading" @click="changeTaskPage(page + 1)">下一页</BaseButton>
       </div>
     </BaseCard>
 
@@ -292,7 +302,7 @@
       </div>
       <p v-if="qbOptionState" class="hint">{{ qbOptionState }}</p>
       <template #actions>
-        <BaseButton  type="button" @click="runPostprocessQueue">立即执行队列</BaseButton>
+        <BaseButton  type="button" :disabled="busy" @click="runPostprocessQueue">立即执行队列</BaseButton>
         <BaseButton variant="primary"  type="button" :disabled="savingTranscode" @click="saveTranscodeSettings">{{ savingTranscode ? '保存中' : '保存设置' }}</BaseButton>
       </template>
     </TaskDialog>
@@ -305,6 +315,7 @@ import CompareView from '../components/CompareView.vue'
 import TaskDialog from '../components/TaskDialog.vue'
 import TaskTable from '../components/TaskTable.vue'
 import { api, deleteJson, postJson } from '../lib/api'
+import { submitTasks, taskReport } from '../lib/taskActions.mjs'
 
 const isCompareView = window.location.pathname === '/subtitles/compare'
 const PAGE_SIZE = 20
@@ -317,8 +328,7 @@ const errorMessage = ref('')
 const taskTab = ref('current')
 const taskStatusTab = ref('all')
 const page = ref(1)
-const jobs = ref([])
-const postprocessTasks = ref([])
+const taskItems = ref([])
 const taskCounts = reactive({ current: 0, history: 0, running: 0, waiting: 0, detached: 0, failed: 0, completed: 0, total: 0 })
 const taskPagination = reactive({ page: 1, page_size: PAGE_SIZE, page_count: 1, total: 0, start: 0, end: 0 })
 const backendStatus = ref({})
@@ -336,13 +346,15 @@ const selectedWorker = ref(null)
 const pairingCode = ref('')
 const loadingQbOptions = ref(false)
 const qbOptionState = ref('')
-const retryingSelected = ref(false)
-const runningSelected = ref(false)
-const deletingSelected = ref(false)
-const retryingJob = reactive({})
+const pendingAction = ref('')
+const pendingId = ref('')
+const busy = computed(() => !!pendingAction.value)
+const report = ref(null)
+const refreshError = ref('')
 const selectedIds = reactive(new Set())
 let refreshTimer = 0
 let refreshGeneration = 0
+let disposed = false
 
 const connection = reactive({ subtitle_backend_url: '', subtitle_backend_token: '' })
 const settings = reactive({
@@ -410,7 +422,11 @@ const activeProviderFields = computed(() => providerFields[settings.default_tran
 const llmBackendSelected = computed(() => ['deepseek', 'ollama'].includes(settings.default_translate_backend))
 const backendPairingRequired = computed(() => !!backendStatus.value.pairing_required)
 const backendOnline = computed(() => !!backendStatus.value.online && !backendPairingRequired.value)
-const backendStateLabel = computed(() => backendPairingRequired.value ? '待配对' : backendOnline.value ? '在线' : '离线')
+const backendStateLabel = computed(() => {
+  if (backendPairingRequired.value) return '待配对'
+  if (!backendOnline.value) return '离线'
+  return backendStatus.value.compute_enabled === false ? '在线 · 已暂停接单' : '在线'
+})
 const workerConnectionTitle = computed(() => {
   if (!computeEnabled.value) return '算力端未启用'
   if (backendPairingRequired.value) return '算力端等待配对'
@@ -459,21 +475,22 @@ const translationConfigError = computed(() => {
   return ''
 })
 
-const adaptedSubtitleJobs = computed(() => coalesceSubtitleJobs(jobs.value).map(adaptSubtitleJob))
 const transcodeJobLookup = computed(() => {
   const lookup = new Map()
   const items = backendStatus.value?.transcode_jobs?.items || []
   items.forEach((item) => {
     if (item?.id) lookup.set(String(item.id), item)
-    if (item?.task_id) lookup.set(String(item.task_id), item)
+    if (item?.task_id && !lookup.has(String(item.task_id))) lookup.set(String(item.task_id), item)
   })
   return lookup
 })
-const adaptedPostprocessJobs = computed(() => postprocessTasks.value.map(adaptPostprocessJob))
-const adaptedJobs = computed(() => [...adaptedPostprocessJobs.value, ...adaptedSubtitleJobs.value].sort((a, b) => Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)))
+const adaptedJobs = computed(() => taskItems.value.map(item => {
+  const job = item.source_type === 'subtitle'
+    ? adaptSubtitleJob(item.raw, item.status_key)
+    : adaptPostprocessJob(item.raw, item.status_key, item.can_retry)
+  return { ...job, canRun: item.can_run, canRetry: item.can_retry, cancelBeforeDelete: item.cancel_before_delete }
+}))
 const runningStatusKeys = ['running', 'translating']
-const waitingStatusKeys = ['queued', 'translation_queued']
-const cancellableStatusKeys = [...runningStatusKeys, ...waitingStatusKeys]
 const statusTabs = computed(() => [
   { key: 'all', label: '全部', count: taskCounts.current },
   { key: 'running', label: '运行中', count: taskCounts.running },
@@ -486,6 +503,7 @@ const visibleJobs = computed(() => adaptedJobs.value)
 const pageCount = computed(() => Math.max(1, Number(taskPagination.page_count || 1)))
 const visiblePagedJobs = computed(() => visibleJobs.value)
 const selectedJobs = computed(() => adaptedJobs.value.filter((job) => selectedIds.has(job.id)))
+const retryableSelectedJobs = computed(() => selectedJobs.value.filter(job => job.canRetry))
 const runnableSelectedJobs = computed(() => selectedJobs.value.filter((job) => job.canRun))
 const allVisibleSelected = computed(() => visiblePagedJobs.value.length > 0 && visiblePagedJobs.value.every((job) => selectedIds.has(job.id)))
 const memoryLabel = computed(() => {
@@ -552,6 +570,7 @@ async function loadConsole() {
     Object.assign(settings, consolePayload.compute_settings || {})
     settings.console_public_url = preferredConsolePublicUrl()
     applyPostprocessPayload(postprocessPayload)
+    refreshError.value = ''
     backendStatus.value = postprocessPayload.worker_status || consolePayload.backend_status || {}
   } catch (error) {
     errorMessage.value = error.message || '读取任务中心失败'
@@ -575,10 +594,15 @@ const standardEncodingPresets = [
 async function refreshAll() {
   if (isCompareView) return
   const generation = ++refreshGeneration
-  const postprocessPayload = await api(taskCenterUrl())
-  if (generation !== refreshGeneration) return
-  applyPostprocessPayload(postprocessPayload)
-  backendStatus.value = postprocessPayload.worker_status || backendStatus.value
+  try {
+    const payload = await api(taskCenterUrl())
+    if (generation !== refreshGeneration) return
+    applyPostprocessPayload(payload)
+    backendStatus.value = payload.worker_status || backendStatus.value
+    refreshError.value = ''
+  } catch (error) {
+    if (generation === refreshGeneration) refreshError.value = `列表刷新失败，当前数据可能已过期。${error.message || ''}`
+  }
 }
 
 async function testBackend() {
@@ -809,8 +833,11 @@ function transcodeFormatLabel(codec) {
 
 function applyPostprocessPayload(payload = {}) {
   const items = Array.isArray(payload.items) ? payload.items : []
-  postprocessTasks.value = items.filter((item) => item?.source_type === 'postprocess').map((item) => item.raw)
-  jobs.value = items.filter((item) => item?.source_type === 'subtitle').map((item) => item.raw)
+  taskItems.value = items
+  const visibleIds = new Set(items.map(item => `${item.source_type}:${item.raw.id}`))
+  for (const id of selectedIds) {
+    if (!visibleIds.has(id)) selectedIds.delete(id)
+  }
   Object.assign(taskCounts, payload.counts || {})
   Object.assign(taskPagination, payload.pagination || {})
   page.value = Number(taskPagination.page || 1)
@@ -833,18 +860,22 @@ async function changeTaskPage(nextPage) {
   const target = Math.max(1, Math.min(pageCount.value, Number(nextPage || 1)))
   if (target === page.value) return
   page.value = target
+  taskItems.value = []
   selectedIds.clear()
   await refreshAll()
 }
 
-async function runPostprocessQueue() {
-  try {
-    await postJson('/api/subscriptions/tasks/postprocess_qb/run', {})
-    notice.value = '后处理链路已触发。'
-    await refreshAll()
-  } catch (error) {
-    errorMessage.value = error.message || '执行队列失败'
-  }
+function runPostprocessQueue() {
+  return withTaskAction('queue', '', async () => {
+    const payload = await postJson('/api/subscriptions/tasks/postprocess_qb/run', {})
+    const tasks = payload.result?.queue_auto_run?.tasks || []
+    const failures = tasks.filter(task => task.error || ['failed', 'conflict'].includes(task.status))
+    if (failures.length) {
+      errorMessage.value = failures.map(task => task.error || task.message || task.validation?.reason || '后处理执行失败').join('；')
+    } else {
+      notice.value = '后处理链路已触发。'
+    }
+  })
 }
 
 function toggleJob(id) {
@@ -856,155 +887,49 @@ function toggleSelectVisible() {
   else visiblePagedJobs.value.forEach((job) => selectedIds.add(job.id))
 }
 
-async function retryJob(job) {
-  retryingJob[job.id] = true
-  try {
-    const payload = job.sourceType === 'postprocess'
-      ? await postJson(`/api/postprocess/tasks/${job.rawId}/retry`, {})
-      : await postJson(`/api/subtitle/jobs/${job.fileId}/retry`, {})
-    notice.value = payload.translation_only
-      ? '已复用原文字幕，只重新执行翻译。'
-      : payload.status === 'sent_to_worker' || payload.status === 'subtitle_processing'
-        ? '任务已重新派发到算力端。'
-        : `任务已进入${payload.status || '重试'}状态。`
-    await refreshAll()
-    return payload
-  } catch (error) {
-    errorMessage.value = error.message || '重试任务失败'
-    throw error
-  } finally {
-    retryingJob[job.id] = false
-  }
+function performAction(action, jobs, bulk = false) {
+  if (!jobs.length) return
+  return withTaskAction(action, bulk ? '' : jobs[0].id, async () => {
+    const results = await submitTasks(action, jobs, { postJson, deleteJson }, { bulk })
+    report.value = taskReport(action, results, selectedIds)
+  })
 }
 
-async function retrySelected() {
-  const retryable = selectedJobs.value.filter((job) => job.canRetry)
-  if (!retryable.length) {
-    notice.value = '选中的任务里没有可重试任务。'
-    return
-  }
-  retryingSelected.value = true
+async function withTaskAction(action, jobId, submit) {
+  if (busy.value) return
+  clearRefreshTimer()
+  pendingAction.value = action
+  pendingId.value = jobId
+  refreshGeneration += 1
   errorMessage.value = ''
+  notice.value = ''
+  report.value = null
   try {
-    let succeeded = 0
-    const failures = []
-    for (const job of retryable) {
-      try {
-        await retryJob(job)
-        succeeded += 1
-      } catch (error) {
-        failures.push(`${job.title}: ${error.message || error}`)
-      }
-    }
-    notice.value = `已实际提交 ${succeeded} 个重试任务${failures.length ? `，${failures.length} 个失败` : ''}。`
-    if (failures.length) errorMessage.value = failures.slice(0, 3).join('；')
-    await refreshAll()
-  } finally {
-    retryingSelected.value = false
-  }
-}
-
-async function runJob(job) {
-  if (job.sourceType !== 'postprocess' || !job.canRun) return
-  runningSelected.value = true
-  errorMessage.value = ''
-  try {
-    const payload = await postJson(`/api/postprocess/tasks/${job.rawId}/run`, {})
-    if (payload.status === 'skipped') {
-      errorMessage.value = `任务未运行：${payload.reason || '当前状态不可运行'}`
-    } else if (payload.status === 'ready_to_run' && payload.error) {
-      errorMessage.value = payload.error
-    } else {
-      notice.value = `任务已进入${payload.status || '运行'}状态。`
-    }
-    await refreshAll()
+    await submit()
   } catch (error) {
-    errorMessage.value = error.message || '运行任务失败'
+    errorMessage.value = error.message || '操作未确认，请刷新核对'
   } finally {
-    runningSelected.value = false
+    if (!disposed) await refreshAll()
+    pendingId.value = ''
+    pendingAction.value = ''
+    scheduleRefresh()
   }
 }
 
-async function runSelected() {
-  const runnable = runnableSelectedJobs.value
-  if (!runnable.length) {
-    notice.value = '选中的任务里没有可运行的等待任务。'
-    return
-  }
-  runningSelected.value = true
-  try {
-    const payload = await postJson('/api/postprocess/tasks/run-selected', {
-      task_ids: runnable.map((job) => job.rawId)
-    })
-    const updated = Number(payload.updated || 0)
-    const deferred = Number(payload.deferred || payload.queued || payload.waiting || 0)
-    const failed = Number(payload.failed || 0)
-    notice.value = `已处理 ${runnable.length} 个选中任务：派发 ${updated}，留队 ${deferred}${failed ? `，失败 ${failed}` : ''}。`
-    if (failed) {
-      errorMessage.value = (payload.failures || [])
-        .slice(0, 3)
-        .map((item) => item.error || `${item.task_id || '任务'}派发失败`)
-        .join('；') || '任务没有派发到算力端，请查看任务错误。'
-    }
-    selectedIds.clear()
-    await refreshAll()
-  } catch (error) {
-    errorMessage.value = error.message || '批量运行失败'
-  } finally {
-    runningSelected.value = false
-  }
-}
-
-async function deleteSelected() {
+function deleteSelected() {
   const targets = selectedJobs.value
-  if (!targets.length) {
-    notice.value = '请先选择要删除的任务。'
-    return
-  }
-  const activeCount = targets.filter((job) => cancellableStatusKeys.includes(job.statusKey)).length
+  if (busy.value || !targets.length) return
+  const activeCount = targets.filter(job => job.cancelBeforeDelete).length
   const names = targets.slice(0, 5).map((job) => job.title).join('、')
   const activeLabel = activeCount > 0 ? `\n其中 ${activeCount} 个运行中/等待中的任务会先终止，再删除记录。` : ''
   const ok = window.confirm(`将删除 ${targets.length} 个任务记录${names ? `：${names}` : ''}。不会删除媒体文件或字幕结果。${activeLabel}\n继续吗？`)
-  if (!ok) return
-  deletingSelected.value = true
-  errorMessage.value = ''
-  try {
-    let deleted = 0
-    for (const job of targets) {
-      if (job.sourceType === 'postprocess') {
-        if (cancellableStatusKeys.includes(job.statusKey)) {
-          await postJson(`/api/postprocess/tasks/${job.rawId}/cancel`, {})
-        }
-        await deleteJson(`/api/postprocess/tasks/${job.rawId}`)
-      } else {
-        if (cancellableStatusKeys.includes(job.statusKey)) {
-          await postJson(`/api/subtitle/jobs/${job.fileId}/cancel`, {})
-        }
-        await deleteJson(`/api/subtitle/jobs/${job.fileId}`)
-      }
-      selectedIds.delete(job.id)
-      deleted += 1
-    }
-    notice.value = `已删除 ${deleted} 个任务记录。`
-    await refreshAll()
-  } catch (error) {
-    errorMessage.value = error.message || '批量删除失败'
-  } finally {
-    deletingSelected.value = false
-  }
+  if (ok) return performAction('delete', targets, true)
 }
 
-async function cancelJob(job) {
-  if (job.sourceType !== 'postprocess') return
-  await postJson(`/api/postprocess/tasks/${job.rawId}/cancel`, {})
-  notice.value = '任务已取消。'
-  await refreshAll()
-}
-
-function adaptSubtitleJob(job) {
+function adaptSubtitleJob(job, statusKey) {
   const path = String(job.video_path || '')
   const title = path.replaceAll('\\', '/').split('/').filter(Boolean).pop() || path || '未命名任务'
-  const statusKey = subtitleStatusKey(job)
+  const percent = statusKey === 'completed' ? 100 : Math.round(clampPercent(Number(job.progress) || 0) * 100)
   return {
     raw: job,
     id: `subtitle:${job.id}`,
@@ -1022,7 +947,9 @@ function adaptSubtitleJob(job) {
     updatedAt: job.updated_at,
     finishedAt: job.finished_at,
     modelLabel: `${job.model || 'large-v3'} / ${job.source_language || 'auto'} => ${job.target_language || 'zh'}`,
-    canRetry: ['failed', 'completed'].includes(statusKey),
+    showProgress: runningStatusKeys.includes(statusKey) || percent > 0,
+    progressPercent: percent,
+    progressDetail: job.error || job.message || '',
     retryLabel: job.partial_success ? '仅重试翻译' : '重试',
     canDelete: true,
     canCancel: false,
@@ -1030,61 +957,16 @@ function adaptSubtitleJob(job) {
   }
 }
 
-function subtitleStatusKey(job) {
-  const status = String(job?.status || 'queued')
-  if (status === 'translating' && String(job?.message || '').includes('等待翻译字幕')) {
-    return 'translation_queued'
-  }
-  return status
-}
-
-function coalesceSubtitleJobs(items) {
-  const groups = new Map()
-  for (const job of items || []) {
-    if (!job || typeof job !== 'object') continue
-    const key = subtitleJobGroupKey(job)
-    const group = groups.get(key) || []
-    group.push(job)
-    groups.set(key, group)
-  }
-  return Array.from(groups.values()).map((group) => group.reduce((best, job) => (
-    compareSubtitleJobState(job, best) > 0 ? job : best
-  )))
-}
-
-function subtitleJobGroupKey(job) {
-  const path = String(job.video_path || '').trim().replaceAll('\\', '/').toLowerCase()
-  return path || `id:${job.id || ''}`
-}
-
-function compareSubtitleJobState(left, right) {
-  const rankDelta = subtitleStatusRank(left?.status) - subtitleStatusRank(right?.status)
-  if (rankDelta) return rankDelta
-  return subtitleJobTime(left) - subtitleJobTime(right)
-}
-
-function subtitleStatusRank(status) {
-  const value = String(status || 'queued')
-  if (['queued', 'running', 'translating'].includes(value)) return 3
-  if (value === 'completed') return 2
-  if (value === 'failed') return 1
-  return 0
-}
-
-function subtitleJobTime(job) {
-  return Number(job?.updated_at || job?.finished_at || job?.created_at || 0)
-}
-
-function adaptPostprocessJob(task) {
+function adaptPostprocessJob(task, statusKey, canRetry) {
   const phase = postprocessPhase(task.status)
-  const qbIssue = postprocessQbIssue(task)
-  const statusKey = qbIssue ? qbIssue.statusKey : postprocessStatusKey(task.status)
+  const repairingSubtitle = task.status === 'subtitle_processing' && !!task.data?.subtitle_repair_only
+  const qbIssue = postprocessQbIssue(task, statusKey)
   const avId = task.av_id || task.id || '后处理任务'
-  const workerJob = findTranscodeJob(task)
+  const workerJob = phase === 'transcode' ? findTranscodeJob(task) : null
   const progressInfo = postprocessProgressInfo(task, phase, statusKey, workerJob, qbIssue)
   const waitingDetail = postprocessWaitingDetail(task, statusKey, qbIssue)
   const displayPath = postprocessDisplayPath(task, waitingDetail, qbIssue)
-  const subtitleRepairable = String(task?.status || '') === 'completed' && String(task?.error_code || '') === 'subtitle_failed'
+  const subtitleRepairable = task.status === 'completed' && canRetry
   return {
     raw: task,
     id: `postprocess:${task.id}`,
@@ -1103,9 +985,10 @@ function adaptPostprocessJob(task) {
     finishedAt: task.finished_at,
     modelLabel: `${task.target_codec || postprocessSettings.target_codec || 'av1'} / ${task.task_type || '后处理'}`,
     ...progressInfo,
-    progressDetail: progressInfo.progressDetail || waitingDetail,
-    canRun: ['waiting_worker', 'ready_to_run'].includes(String(task.status || '')),
-    canRetry: subtitleRepairable || ['failed', 'ignored', 'conflict', 'expired'].includes(String(task.status || '')),
+    repairingSubtitle,
+    progressDetail: (['sent_to_worker', 'transcoding', 'subtitle_processing'].includes(task.status) && task.data?.worker_sync?.message)
+      || (task.status === 'completed' && task.data?.subtitle_failure?.message)
+      || task.error_message || progressInfo.progressDetail || waitingDetail,
     retryLabel: subtitleRepairable ? '仅重试翻译' : '重试',
     canDelete: true,
     canCancel: !['completed', 'ignored'].includes(String(task.status || '')),
@@ -1116,13 +999,15 @@ function adaptPostprocessJob(task) {
 function findTranscodeJob(task) {
   const data = task?.data || {}
   const workerJobId = data.worker_job_id || data.worker_result?.job_id || data.worker_result?.id
-  return transcodeJobLookup.value.get(String(workerJobId || '')) || transcodeJobLookup.value.get(String(task?.id || '')) || null
+  const live = transcodeJobLookup.value.get(String(workerJobId || task.id))
+  if (live && (!live.task_id || live.task_id === task.id)) return live
+  return data.worker_sync?.progress || null
 }
 
-function postprocessQbIssue(task) {
+function postprocessQbIssue(task, statusKey) {
   const state = String(task?.data?.qb_state || '').trim()
-  if (state === 'missingFiles') {
-    if (postprocessQbMissingIsExpected(task)) {
+  if (state === 'missingFiles' && ['failed', 'detached'].includes(statusKey)) {
+    if (statusKey === 'detached') {
       return {
         type: 'qb_source_trashed',
         statusKey: 'detached',
@@ -1140,18 +1025,6 @@ function postprocessQbIssue(task) {
     }
   }
   return null
-}
-
-function postprocessQbMissingIsExpected(task) {
-  const data = task?.data || {}
-  const sourceTrash = data.source_trash || {}
-  const status = String(task?.status || '')
-  return status === 'completed'
-    || sourceTrash.status === 'moved'
-    || sourceTrash.status === 'skipped'
-    || !!sourceTrash.target
-    || !!data.version_id
-    || !!data.activation
 }
 
 function postprocessProgressInfo(task, phase, statusKey, workerJob, qbIssue = null) {
@@ -1184,8 +1057,9 @@ function postprocessProgressInfo(task, phase, statusKey, workerJob, qbIssue = nu
       progressDetail: ''
     }
   }
-  const subtitleStatus = task?.data?.subtitle_status || {}
-  const rawProgress = Number(workerJob?.progress ?? subtitleStatus.progress ?? task?.data?.worker_result?.progress ?? task?.data?.transcode_progress)
+  const subtitleStatus = phase === 'subtitle' ? task?.data?.subtitle_status || {} : {}
+  const rawProgress = Number(phase === 'subtitle' ? subtitleStatus.progress
+    : workerJob?.progress ?? task?.data?.worker_result?.progress ?? task?.data?.transcode_progress)
   const fallbackProgress = statusKey === 'completed'
     ? 1
     : String(task?.status || '') === 'worker_done' || String(task?.status || '') === 'transcode_validating'
@@ -1243,20 +1117,12 @@ function postprocessPhase(status) {
   return 'postprocess'
 }
 
-function postprocessStatusKey(status) {
-  const value = String(status || '')
-  if (['waiting_worker', 'waiting_input', 'ready_to_run', 'created'].includes(value)) return 'queued'
-  if (['dispatching', 'sent_to_worker', 'transcoding', 'worker_done', 'transcode_validating'].includes(value)) return 'running'
-  if (['subtitle_processing', 'subtitle_validating', 'transcode_done'].includes(value)) return 'translating'
-  if (value === 'completed') return 'completed'
-  if (['failed', 'ignored', 'conflict', 'expired'].includes(value)) return 'failed'
-  return 'queued'
-}
-
 function postprocessStatusLabel(status, phase, statusKey, qbIssue = null) {
   if (qbIssue) return qbIssue.label
   if (String(status || '') === 'dispatching') return '派发中'
   if (statusKey === 'running' && phase === 'transcode') return '转码中'
+  if (statusKey === 'running') return { version_validating: '校验成品', jellyfin_refreshing: '刷新媒体库', mteam_searching: '搜索资源' }[status] || '运行中'
+  if (statusKey === 'cancelled') return '已取消'
   if (statusKey === 'translating' && phase === 'subtitle') return '生成字幕中'
   if (statusKey === 'queued') {
     const value = String(status || '')
@@ -1317,7 +1183,7 @@ function postprocessProgressTone(status, statusKey, qbIssue = null) {
 }
 
 function statusLabel(status) {
-  return { queued: '等待中', translation_queued: '等待翻译', running: '运行中', translating: '翻译中', failed: '失败', completed: '已完成', detached: '源文件已清理' }[status] || status
+  return { queued: '等待中', translation_queued: '等待翻译', cancelled: '已取消', running: '运行中', translating: '翻译中', failed: '失败', completed: '已完成', detached: '源文件已清理' }[status] || status
 }
 
 function normalizePostprocessSettings(payload = {}) {
@@ -1373,16 +1239,11 @@ function nextRefreshDelay() {
 }
 
 function scheduleRefresh() {
-  if (isCompareView) return
+  if (isCompareView || disposed || busy.value) return
   clearRefreshTimer()
   refreshTimer = window.setTimeout(async () => {
-    try {
-      await refreshAll()
-    } catch {
-      // Polling stays quiet; explicit refresh/load still surfaces errors.
-    } finally {
-      scheduleRefresh()
-    }
+    if (!busy.value && !loading.value) await refreshAll()
+    scheduleRefresh()
   }, nextRefreshDelay())
 }
 
@@ -1392,22 +1253,22 @@ function handleVisibilityChange() {
 
 watch([taskTab, taskStatusTab], async () => {
   page.value = 1
+  taskItems.value = []
   selectedIds.clear()
-  try {
-    await refreshAll()
-  } catch (error) {
-    errorMessage.value = error.message || '读取任务列表失败'
-  }
+  await refreshAll()
 })
 
 onMounted(async () => {
   if (isCompareView) return
   await loadConsole()
+  if (disposed) return
   document.addEventListener('visibilitychange', handleVisibilityChange)
   scheduleRefresh()
 })
 
 onUnmounted(() => {
+  disposed = true
+  refreshGeneration += 1
   clearRefreshTimer()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
@@ -1417,6 +1278,17 @@ onUnmounted(() => {
 .task-center {
   display: grid;
   gap: 24px;
+}
+
+.task-results summary {
+  cursor: pointer;
+}
+
+.task-results ul {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding-inline-start: 1.25rem;
 }
 
 .panel-head,

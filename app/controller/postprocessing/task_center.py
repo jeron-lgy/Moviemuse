@@ -11,17 +11,24 @@ from ...shared.jobs import job_payload
 from ...shared.runtime import settings
 from ...shared.subtitle_service import load_compute_config
 from ..dependencies import ComputeGateway, ControllerServices
+from ..postprocess_service import TERMINAL_TASK_STATUSES
 from ..subtitle_cache import normalize_subtitle_job_items
+from .queue import RUNNABLE_POSTPROCESS_STATUSES
+from .repairs import RETRYABLE_ERRORS
 
 
 TASK_CENTER_RUNNING_STATUS_KEYS = {"running", "translating"}
 TASK_CENTER_WAITING_STATUS_KEYS = {"queued", "translation_queued"}
 TASK_CENTER_CURRENT_STATUS_KEYS = TASK_CENTER_RUNNING_STATUS_KEYS | TASK_CENTER_WAITING_STATUS_KEYS | {"detached", "failed"}
-TASK_CENTER_HISTORY_STATUS_KEYS = {"completed", "detached", "failed"}
+TASK_CENTER_HISTORY_STATUS_KEYS = {"completed", "detached", "failed", "cancelled"}
 
 
 def task_center_postprocess_status_key(task: dict[str, Any]) -> str:
     data = task.get("data") if isinstance(task.get("data"), dict) else {}
+    if data.get("subtitle_repair_only") and task.get("status") == "subtitle_processing":
+        return "translating"
+    if task.get("status") == "ignored" and task.get("error_code") == "user_cancelled":
+        return "cancelled"
     if str(data.get("qb_state") or "") == "missingFiles":
         source_trash = data.get("source_trash") if isinstance(data.get("source_trash"), dict) else {}
         expected_missing = (
@@ -35,7 +42,8 @@ def task_center_postprocess_status_key(task: dict[str, Any]) -> str:
     status = str(task.get("status") or "")
     if status in {"waiting_worker", "waiting_input", "ready_to_run", "created"}:
         return "queued"
-    if status in {"dispatching", "sent_to_worker", "transcoding", "worker_done", "transcode_validating"}:
+    if status in {"dispatching", "sent_to_worker", "transcoding", "worker_done", "transcode_validating",
+                  "version_validating", "jellyfin_refreshing", "mteam_searching"}:
         return "running"
     if status in {"subtitle_processing", "subtitle_validating", "transcode_done"}:
         return "translating"
@@ -50,7 +58,9 @@ def task_center_subtitle_status_key(job: dict[str, Any]) -> str:
     status = str(job.get("status") or "queued")
     if status == "translating" and "等待翻译字幕" in str(job.get("message") or ""):
         return "translation_queued"
-    return status
+    if status in TASK_CENTER_RUNNING_STATUS_KEYS | TASK_CENTER_WAITING_STATUS_KEYS | {"completed", "failed", "cancelled"}:
+        return status
+    return "queued"
 
 
 def task_center_subtitle_job_time(job: dict[str, Any]) -> float:
@@ -61,9 +71,9 @@ def task_center_subtitle_job_time(job: dict[str, Any]) -> float:
 
 
 def task_center_subtitle_status_rank(job: dict[str, Any]) -> tuple[int, float]:
-    status = str(job.get("status") or "queued")
-    rank = 3 if status in {"queued", "running", "translating"} else 2 if status == "completed" else 1 if status == "failed" else 0
-    return rank, task_center_subtitle_job_time(job)
+    # A successful older attempt must not hide the latest failure.
+    active = task_center_subtitle_status_key(job) in TASK_CENTER_RUNNING_STATUS_KEYS | TASK_CENTER_WAITING_STATUS_KEYS
+    return int(active), task_center_subtitle_job_time(job)
 
 
 def coalesce_task_center_subtitle_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -78,11 +88,18 @@ def coalesce_task_center_subtitle_jobs(jobs: list[dict[str, Any]]) -> list[dict[
 
 
 def task_center_item(source_type: str, raw: dict[str, Any]) -> dict[str, Any]:
+    status = raw.get("status")
     if source_type == "subtitle":
         status_key = task_center_subtitle_status_key(raw)
         sort_time = task_center_subtitle_job_time(raw)
+        can_retry = status in {"failed", "completed"}
+        active = status in {"queued", "running", "translating", "translation_queued"}
     else:
         status_key = task_center_postprocess_status_key(raw)
+        active = status not in TERMINAL_TASK_STATUSES
+        can_retry = not active and (
+            status != "completed" or bool(RETRYABLE_ERRORS.intersection(str(raw.get("error_code") or "").split(";")))
+        )
         try:
             sort_time = float(raw.get("updated_at") or raw.get("created_at") or 0)
         except (TypeError, ValueError):
@@ -90,6 +107,9 @@ def task_center_item(source_type: str, raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "source_type": source_type,
         "status_key": status_key,
+        "can_run": source_type == "postprocess" and status in RUNNABLE_POSTPROCESS_STATUSES,
+        "can_retry": can_retry,
+        "cancel_before_delete": active,
         "sort_time": sort_time,
         "raw": raw,
     }

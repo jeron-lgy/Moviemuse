@@ -135,12 +135,17 @@ class SubtitleJobs:
             payload = {}
         translate_backend = str(payload.get("translate_backend") or self.submission.current_subtitle_job_defaults()["translate_backend"])
         retry_payload = {"translate_backend": translate_backend}
+        repair_only = payload.get("subtitle_repair_only") is True
+        if repair_only:
+            retry_payload["subtitle_repair_only"] = True
         if remote.backend_url():
             result = remote.remote_post_json(f"/api/subtitle/jobs/{job_id}/retry", retry_payload)
             upsert_subtitle_job_cache(subtitle_job_from_result(result))
             return result
         try:
-            job = self.subtitle_runtime.get_subtitle_service().retry_job(job_id, translate_backend=translate_backend)
+            job = self.subtitle_runtime.get_subtitle_service().retry_job(
+                job_id, translate_backend=translate_backend, subtitle_repair_only=repair_only,
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

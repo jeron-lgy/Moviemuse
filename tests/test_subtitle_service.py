@@ -176,6 +176,36 @@ class SubtitleServiceTest(unittest.TestCase):
         self.assertEqual(retried.message, "等待翻译字幕")
         queue_put.assert_called_once_with(retried.id)
 
+    def test_repair_requires_original_without_restarting_whisper(self) -> None:
+        source = self.add_job("missing-original", "failed")
+        with mock.patch.object(self.service, "create_job") as create:
+            with self.assertRaisesRegex(ValueError, "原文字幕"):
+                self.service.retry_job(source.id, subtitle_repair_only=True)
+            create.assert_not_called()
+            self.service.retry_job(source.id)
+            create.assert_called_once()
+
+    def test_worker_repair_writes_only_to_its_own_job_directory(self) -> None:
+        source = self.add_job("repair", "failed")
+        source.detected_language = "ja"
+        source.original_srt = str(self.root / "repair.ja.srt")
+        write_srt(Path(source.original_srt), [SubtitleSegment(start=0, end=1, text="原文")])
+        managed = self.root / "repair.zh-CN.srt"
+        managed.write_text("existing", encoding="utf-8")
+
+        def translate(segments, *args, **kwargs):
+            segments[0].translated_text = "新字幕"
+
+        with mock.patch.object(self.service.translation_queue, "put"):
+            job = self.service.retry_job(source.id, subtitle_repair_only=True)
+        with mock.patch.object(self.service, "_translate_segments", side_effect=translate):
+            self.service._run_translation_job(job.id)
+        self.assertEqual(job.status, "completed")
+        self.assertEqual(Path(job.output_dir), self.root / ".moviemuse-repairs" / job.id)
+        self.assertEqual(Path(job.translated_srt).parent, Path(job.output_dir))
+        self.assertIn("新字幕", Path(job.translated_srt).read_text(encoding="utf-8"))
+        self.assertEqual(managed.read_text(encoding="utf-8"), "existing")
+
     def test_failure_preserves_real_progress_instead_of_reporting_complete(self) -> None:
         job = self.add_job("progress-failed", "translating")
         with self.service.lock:

@@ -9,6 +9,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from fastapi import HTTPException
+
 from ...shared.ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
 from ...shared.jobs import job_payload
 from ...shared.runtime import frontend_api_token
@@ -55,7 +57,7 @@ def record_worker_offline(
     task: dict[str, Any],
     worker_status: dict[str, Any],
     message: str,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     task_id = str(task.get("id") or "")
     transitioned = (
         str(task.get("status") or "") != "waiting_worker"
@@ -66,10 +68,14 @@ def record_worker_offline(
     if transitioned:
         updated = post.update_task(
             task_id,
+            expected_status=task["status"],
+            expected_updated_at=task.get("updated_at"),
             status="waiting_worker",
             error_code="",
             error_message="",
-        ) or task
+        )
+        if not updated:
+            return None
     summary, fingerprint = compact_worker_status(worker_status)
     heartbeat_seconds = max(
         300,
@@ -121,6 +127,7 @@ class TaskDispatch:
             callback_url = self.compute.callback_url(task_id) if remote_worker else ""
             payload = {
                 "task_id": task_id,
+                "job_id": uuid.uuid4().hex,
                 "av_id": task.get("av_id", ""),
                 "input_path": rewrite_proxy_path(input_path) if remote_worker else input_path,
                 "output_path": rewrite_proxy_path(output_path) if remote_worker else output_path,
@@ -142,19 +149,45 @@ class TaskDispatch:
             if remote_worker:
                 output_preparation = prepare_remote_output_path(output_path)
                 payload["output_preparation"] = output_preparation
-                result = self.compute.post("/api/transcode/jobs", payload, timeout=60)
+            # Persist the attempt before sending. A callback can beat the HTTP response.
+            saved_payload = {k: v for k, v in payload.items() if k != "callback_token"}
+            pending = post.update_task(
+                task_id, expected_status=task["status"], expected_updated_at=task.get("updated_at"),
+                output_path=output_path, data={"worker_job_id": payload["job_id"], "worker_payload": saved_payload},
+            )
+            if not pending:
+                return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
+            if remote_worker:
+                try:
+                    result = self.compute.post("/api/transcode/jobs", payload, timeout=60)
+                except HTTPException as exc:
+                    if exc.status_code not in {502, 504}:
+                        raise
+                    # The worker may already be encoding. Reconcile before allowing any resend.
+                    message = "派发回执中断，等待核对算力端任务"
+                    if not post.update_task(task_id, expected_status=task["status"], expected_updated_at=pending["updated_at"],
+                                            status="sent_to_worker", error_code="worker_ack_pending", error_message=message):
+                        return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
+                    post.add_event(task_id, "warning", "worker_ack_pending", message, {"worker_job_id": payload["job_id"]})
+                    return {"task_id": task_id, "status": "sent_to_worker", "worker_job_id": payload["job_id"], "reason": "worker_ack_pending"}
             else:
-                payload["job_id"] = uuid.uuid4().hex
                 result = self.compute.create_transcode(payload, start=False)
             worker_job_id = str(result.get("job_id") or result.get("id") or "")
-            post.update_task(
+            if not worker_job_id or result.get("status") in {"error", "failed"}:
+                raise RuntimeError(result.get("error") or result.get("message") or "算力端未确认转码任务")
+            updated = post.update_task(
                 task_id,
+                expected_status=task["status"],
+                expected_updated_at=pending["updated_at"],
                 status="sent_to_worker",
                 output_path=output_path,
                 error_code="",
                 error_message="",
-                data={"worker_job_id": worker_job_id, "worker_payload": payload, "worker_result": result},
+                data={"worker_job_id": worker_job_id, "worker_payload": saved_payload,
+                      "worker_result": {k: v for k, v in result.items() if k != "job" and k != "callback_token"}},
             )
+            if not updated:
+                return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
             post.add_event(task_id, "info", "sent_to_worker", "转码任务已派发到算力端", {
                 "worker_job_id": worker_job_id,
                 "input_path": input_path,
@@ -170,14 +203,20 @@ class TaskDispatch:
             output_path = str(task.get("output_path") or self.media_products.avoid_output_conflict(build_postprocess_original_output_path(task, settings_payload, input_path), task_id))
             result = self.compute.submit_subtitle(input_path)
             subtitle_job_id = str(result.get("id") or result.get("job_id") or "")
-            post.update_task(
+            if not subtitle_job_id or result.get("status") in {"error", "failed"}:
+                raise RuntimeError(result.get("error") or result.get("message") or "算力端未确认字幕任务")
+            updated = post.update_task(
                 task_id,
+                expected_status=task["status"],
+                expected_updated_at=task.get("updated_at"),
                 status="subtitle_processing",
                 output_path=output_path,
                 error_code="",
                 error_message="",
                 data={"subtitle_job_id": subtitle_job_id, "subtitle_result": result, "planned_output_path": output_path},
             )
+            if not updated:
+                return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
             post.add_event(task_id, "info", "subtitle_processing", "字幕任务已派发到算力端", {
                 "subtitle_job_id": subtitle_job_id,
                 "input_path": input_path,
@@ -185,7 +224,8 @@ class TaskDispatch:
             })
             return {"task_id": task_id, "status": "subtitle_processing", "subtitle_job_id": subtitle_job_id}
 
-        post.update_task(task_id, status="version_validating", error_code="", error_message="")
+        if not post.claim_task_status(task_id, {task["status"]}, "version_validating"):
+            return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
         post.add_event(task_id, "info", "version_validating", "自动转码和自动字幕均未开启，开始本地托管成品校验", {
             "input_path": input_path,
         })
@@ -198,14 +238,19 @@ class TaskDispatch:
             raise RuntimeError("缺少字幕处理视频路径")
         result = self.compute.submit_subtitle(video_path)
         subtitle_job_id = str(result.get("id") or result.get("job_id") or "")
-        post.update_task(
+        if not subtitle_job_id:
+            raise RuntimeError(result.get("error") or result.get("message") or "算力端未确认字幕任务")
+        updated = post.update_task(
             task_id,
+            expected_status="transcode_done",
             status="subtitle_processing",
             output_path=video_path,
             error_code="",
             error_message="",
-            data={"subtitle_job_id": subtitle_job_id, "subtitle_result": result},
+            data={"subtitle_job_id": subtitle_job_id, "subtitle_result": result, "worker_sync": {}},
         )
+        if not updated:
+            return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
         post.add_event(task_id, "info", "subtitle_processing", "字幕任务已派发到算力端", {
             "subtitle_job_id": subtitle_job_id,
             "video_path": video_path,

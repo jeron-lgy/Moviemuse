@@ -2055,14 +2055,20 @@ class PostprocessFlowTest(unittest.TestCase):
             needs_subtitle=True,
             data={"subtitle_failure": {"subtitle_job_id": "failed-subtitle-job"}},
         )
+        product = self.root / "TEST-SUBTITLE-RETRY.mkv"
+        product.write_bytes(b"video")
+        version = post.add_version(av_id=task["av_id"], path=str(product), source_type="subscription", status="active")
         post.update_task(
             task["id"],
+            output_path=str(product),
+            data={"version_id": version["id"]},
             error_code="subtitle_failed",
             error_message="DeepSeek/OpenAI 兼容 API 未配置",
         )
 
         with (
             patch.object(self.main, "backend_url", return_value="http://worker:18181"),
+            patch.object(self.main, "subtitle_backend_status", return_value={"online": True, "isolated_subtitle_repair": True}),
             patch.object(
                 self.main,
                 "remote_post_json",
@@ -2079,7 +2085,7 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertTrue(updated["data"]["subtitle_repair_only"])
         remote_post.assert_called_once_with(
             "/api/subtitle/jobs/failed-subtitle-job/retry",
-            {"translate_backend": "google"},
+            {"translate_backend": "google", "subtitle_repair_only": True},
         )
 
     def test_retry_ready_task_with_input_dispatches_immediately(self) -> None:

@@ -12,6 +12,7 @@ from ..catalog import canonical_av_id
 from ..dependencies import ControllerServices
 from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR
 from ..postprocessing.media import path_under
+from ..postprocessing.repairs import is_repair_task, repair_in_progress
 from ..worker_results import postprocess_task_is_terminal
 from .library import SubscriptionLibrary, task_owned_input_media_path
 
@@ -74,7 +75,7 @@ class WashRequests:
             if not task_id:
                 continue
             task = post.get_task(task_id)
-            if task and task.get("status") not in {"completed", "failed", "ignored", "expired", "conflict"}:
+            if task and not postprocess_task_is_terminal(task) and not repair_in_progress(task):
                 post.update_task(task_id, status="expired", error_code="wash_expired", error_message="洗版任务超过设置期限，已自动取消")
                 post.add_event(task_id, "info", "wash_expired", "洗版任务超过设置期限，已自动取消", {"av_id": item.get("id", "")})
         return changed
@@ -145,6 +146,8 @@ class WashRequests:
         wash = av.get("wash") if isinstance(av.get("wash"), dict) else {}
         task_id = str(wash.get("task_id") or "")
         existing = post.get_task(task_id) if task_id else None
+        if repair_in_progress(existing):
+            existing = None
         if existing and str(existing.get("task_type") or "") != wash_task_type(mode):
             if not postprocess_task_is_terminal(existing):
                 post.update_task(
@@ -230,6 +233,8 @@ class WashRequests:
         checked = 0
         synced: list[dict[str, str]] = []
         for task in post.list_tasks(statuses=["completed"], limit=limit):
+            if is_repair_task(task):
+                continue
             mode = wash_mode_from_task_type(str(task.get("task_type") or ""))
             av_id = str(task.get("av_id") or "")
             if not mode or not av_id:

@@ -226,6 +226,7 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
         "online": True,
         **worker_runtime_control.snapshot(),
         "mode": "local",
+        "isolated_subtitle_repair": True,
         "settings": redact_secret_settings({
             **compute_settings,
             "default_model": service.settings.default_model,

@@ -746,7 +746,9 @@ class SubtitleService:
             self._save_jobs_locked()
             return replace(job)
 
-    def retry_job(self, job_id: str, translate_backend: str | None = None) -> SubtitleJob:
+    def retry_job(
+        self, job_id: str, translate_backend: str | None = None, *, subtitle_repair_only: bool = False,
+    ) -> SubtitleJob:
         source = self.get_job(job_id)
         if not source:
             raise FileNotFoundError("任务不存在")
@@ -757,7 +759,9 @@ class SubtitleService:
             ensure_translation_backend_configured(retry_backend, self.settings)
             original_srt = self._existing_original_srt(source)
             if original_srt:
-                return self._create_translation_retry(source, original_srt, retry_backend)
+                return self._create_translation_retry(source, original_srt, retry_backend, isolated=subtitle_repair_only)
+        if subtitle_repair_only:
+            raise ValueError("没有可复用的原文字幕，未重新执行视频识别")
         return self.create_job(
             video_path=source.video_path,
             output_dir=source.output_dir,
@@ -817,13 +821,22 @@ class SubtitleService:
                 return path
         return None
 
-    def _create_translation_retry(self, source: SubtitleJob, original_srt: Path, translate_backend: str) -> SubtitleJob:
+    def _create_translation_retry(
+        self, source: SubtitleJob, original_srt: Path, translate_backend: str, *, isolated: bool = False,
+    ) -> SubtitleJob:
         self._ensure_open()
         original_vtt = self._existing_original_vtt(source)
+        job_id = uuid.uuid4().hex
+        output_dir = Path(source.output_dir)
+        if isolated:
+            # Only the controller may publish a repair beside the active video.
+            output_dir = (output_dir / ".moviemuse-repairs" / job_id).resolve()
+            require_path_within(output_dir, [*self.settings.allowed_media_dirs, self.upload_dir], "字幕补做目录")
+            output_dir.mkdir(parents=True)
         job = SubtitleJob(
-            id=uuid.uuid4().hex,
+            id=job_id,
             video_path=source.video_path,
-            output_dir=source.output_dir,
+            output_dir=str(output_dir),
             source_language=source.source_language,
             target_language=source.target_language,
             model=source.model,

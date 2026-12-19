@@ -11,6 +11,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from ..catalog import GLOBAL_MAX_COACTORS, canonical_av_id
 from ..dependencies import ControllerServices
 from ..javdb_service import is_access_ban_error, javdb
+from ..postprocessing.repairs import repair_in_progress
 from ..subscription_status import subscription_api_record, subscription_is_in_library
 from ..worker_results import postprocess_task_is_terminal
 from .identities import ActorIdentities
@@ -165,7 +166,7 @@ class SubscriptionAPI:
         existing_wash = av.get("wash") if isinstance(av.get("wash"), dict) else {}
         existing_task_id = str(existing_wash.get("task_id") or "")
         task = self.wash_requests.ensure_wash_postprocess_task(av, mode) if status == "requested" else (self.services.postprocess().get_task(existing_task_id) if existing_task_id else None)
-        if status in {"cancelled", "expired"} and task and not postprocess_task_is_terminal(task):
+        if status in {"cancelled", "expired"} and task and not postprocess_task_is_terminal(task) and not repair_in_progress(task):
             task_status = "expired" if status == "expired" else "ignored"
             error_code = "wash_expired" if status == "expired" else "user_cancelled"
             message = "洗版任务超过设置期限，已自动取消" if status == "expired" else "用户取消洗版跟踪"
