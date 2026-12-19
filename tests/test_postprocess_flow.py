@@ -64,7 +64,7 @@ class PostprocessFlowTest(unittest.TestCase):
         main.postprocess_service = None
         main.subscription_service = None
         main.system_settings_service = None
-        main.subtitle_service = None
+        main.subtitle_runtime.subtitle_service = None
         main.app_log_service = None
         with main.transcode_jobs_lock:
             main.transcode_jobs.clear()
@@ -255,8 +255,8 @@ class PostprocessFlowTest(unittest.TestCase):
         (output_root / "SONE-250.mp4").write_bytes(b"video")
         self.main.get_postprocess_service().update_settings({"output_dir": str(output_root)})
 
-        with patch.object(self.main, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
-            patch.object(self.main, "find_jellyfin_item_for_video", return_value={
+        with patch.object(self.main.jellyfin, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
+            patch.object(self.main.repair, "find_jellyfin_item_for_video", return_value={
                 "Id": "item-1",
                 "Name": "SONE-250",
                 "Path": str(output_root / "SONE-250.mp4"),
@@ -279,14 +279,14 @@ class PostprocessFlowTest(unittest.TestCase):
         (output_root / "SONE-250.mp4").write_bytes(b"video")
         self.main.get_postprocess_service().update_settings({"output_dir": str(output_root)})
 
-        with patch.object(self.main, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
-            patch.object(self.main, "find_jellyfin_item_for_video", return_value={
+        with patch.object(self.main.jellyfin, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
+            patch.object(self.main.repair, "find_jellyfin_item_for_video", return_value={
                 "Id": "item-1",
                 "Name": "SONE-250",
                 "Path": str(output_root / "SONE-250.mp4"),
                 "People": [],
             }), \
-            patch.object(self.main, "refresh_jellyfin_item_metadata", return_value={"status": "refreshed"}) as refresh:
+            patch.object(self.main.repair, "refresh_jellyfin_item_metadata", return_value={"status": "refreshed"}) as refresh:
             applied = self.main.jellyfin_actor_refresh_candidates(apply=True)
 
         self.assertEqual(applied["target_items"], 1)
@@ -294,7 +294,7 @@ class PostprocessFlowTest(unittest.TestCase):
         refresh.assert_called_once()
 
     def test_postprocess_schema_migrates_existing_partial_table(self) -> None:
-        from app.postprocess_service import PostprocessService
+        from app.controller.postprocess_service import PostprocessService
 
         data_dir = self.root / "migrate-data"
         data_dir.mkdir()
@@ -857,7 +857,7 @@ class PostprocessFlowTest(unittest.TestCase):
         task = post.create_task(av_id=av_id, task_type="wash_chinese", status="ready_to_run")
         service.update_av_wash(av_id, {"mode": "chinese", "status": "requested", "task_id": task["id"]})
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.post(f"/api/postprocess/tasks/{task['id']}/cancel")
 
@@ -893,7 +893,7 @@ class PostprocessFlowTest(unittest.TestCase):
         task = post.create_task(av_id="DELETE-FAILED-001", task_type="subscription", status="failed")
         post.add_event(task["id"], "error", "failed", "测试失败任务")
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.delete(f"/api/postprocess/tasks/{task['id']}")
 
@@ -905,7 +905,7 @@ class PostprocessFlowTest(unittest.TestCase):
         post = self.main.get_postprocess_service()
         task = post.create_task(av_id="DELETE-ACTIVE-001", task_type="subscription", status="ready_to_run")
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.delete(f"/api/postprocess/tasks/{task['id']}")
 
@@ -920,7 +920,7 @@ class PostprocessFlowTest(unittest.TestCase):
         task = post.create_task(av_id=av_id, task_type="wash_chinese", status="ready_to_run")
         service.update_av_wash(av_id, {"mode": "chinese", "status": "requested", "task_id": task["id"]})
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.post(f"/api/subscriptions/av/{av_id}/wash", json={"mode": "chinese", "status": "cancelled"})
 
@@ -1905,7 +1905,7 @@ class PostprocessFlowTest(unittest.TestCase):
         task = post.create_task(av_id="TEST-WARN", task_type="subscription", status="ready_to_run")
         post.update_task(task["id"], status="completed", error_code="source_trash_failed", error_message="源文件清理失败")
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.get("/api/postprocess/tasks?limit=10")
 
@@ -2036,7 +2036,7 @@ class PostprocessFlowTest(unittest.TestCase):
         target.parent.mkdir(parents=True)
 
         with (
-            patch.object(self.main, "Path", return_value=target),
+            patch("app.controller.postprocessing.media.Path", return_value=target),
             patch.object(self.main.os, "name", "posix"),
             patch.object(Path, "chmod") as chmod,
         ):

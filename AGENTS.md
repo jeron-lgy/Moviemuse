@@ -1,8 +1,10 @@
 # AGENTS.md
 
 ## 项目结构
-- 后端：`app/` 里的 FastAPI。
-- 前端：`frontend/` 里的 Vue 3 + Vite。
+- MovieMuse 本体（控制端）：`app/controller/`、`frontend/src/`，负责媒体库、订阅、任务编排和入库。
+- Windows 接收端（Worker）：`app/worker/`、`frontend/worker/src/`，负责模型、GPU 环境、就绪检查和更新。
+- 两端共享：`app/shared/` 负责字幕执行、路径策略和日志。共享模块不导入两端专属服务。两端专属服务不互相导入，也不反向导入 `app.main`。
+- 两端沿用 FastAPI 入口 `app/main.py`。新增业务逻辑优先放入所属服务，入口负责路由和组装。修改 API 时同时检查调用方和接收方。
 - Unraid/Docker 部署：`deploy/unraid-frontend/`。
 - Windows 算力端：`run_worker.py` 与 `deploy/windows-backend/`。
 - Unraid 主机稳定性监控：`deploy/unraid-frontend/monitoring/`。它是独立的临时诊断工具，不进入 MovieMuse 容器；运行数据只能写入 `/mnt/user/appdata/moviemuse/monitoring-data/`。

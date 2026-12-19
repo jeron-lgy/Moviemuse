@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from app.javlibrary_service import JavLibraryService
+from app.controller.javlibrary_service import JavLibraryService
 
 
 class FakeResponse:
@@ -43,7 +43,7 @@ class JavLibraryServiceSessionTest(unittest.TestCase):
                 return FakeResponse({"status": "ok"})
             return FakeResponse({"status": "error", "message": cmd})
 
-        with patch("app.javlibrary_service.requests.post", side_effect=fake_post):
+        with patch("app.controller.javlibrary_service.requests.post", side_effect=fake_post):
             first = service.fetch_with_flaresolverr("https://www.javlibrary.com/cn/vl_star.php?s=abc", cooldown=0)
             second = service.fetch_with_flaresolverr("https://www.javlibrary.com/cn/vl_star.php?s=def", cooldown=0)
 
@@ -77,7 +77,7 @@ class JavLibraryServiceSessionTest(unittest.TestCase):
                 return FakeResponse(ok_html("<html><div>recovered</div></html>"))
             return FakeResponse({"status": "error", "message": "unexpected"})
 
-        with patch("app.javlibrary_service.requests.post", side_effect=fake_post):
+        with patch("app.controller.javlibrary_service.requests.post", side_effect=fake_post):
             html = service.fetch_with_flaresolverr(
                 "https://www.javlibrary.com/cn/vl_star.php?s=abc",
                 retries=1,
@@ -110,7 +110,7 @@ class JavLibraryServiceSessionTest(unittest.TestCase):
                 return FakeResponse(ok_html("<html><div>recovered</div></html>"))
             return FakeResponse({"status": "error", "message": "unexpected"})
 
-        with patch("app.javlibrary_service.requests.post", side_effect=fake_post):
+        with patch("app.controller.javlibrary_service.requests.post", side_effect=fake_post):
             html = service.fetch_with_flaresolverr(
                 "https://www.javlibrary.com/cn/vl_star.php?s=abc",
                 retries=2,
@@ -134,8 +134,8 @@ class JavLibraryServiceSessionTest(unittest.TestCase):
                 return FakeResponse({}, status_code=500)
             return FakeResponse(ok_html("<html><div>ok</div></html>"))
 
-        with patch("app.javlibrary_service.requests.post", side_effect=fake_post), \
-            patch("app.javlibrary_service.time.sleep", return_value=None):
+        with patch("app.controller.javlibrary_service.requests.post", side_effect=fake_post), \
+            patch("app.controller.javlibrary_service.time.sleep", return_value=None):
             service.fetch_with_flaresolverr(
                 "https://www.javlibrary.com/cn/vl_star.php?s=abc",
                 cooldown=0,

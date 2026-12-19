@@ -1,0 +1,347 @@
+"""Controller HTTP operations for subscriptions, replacements and schedules."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+
+from ..catalog import GLOBAL_MAX_COACTORS, canonical_av_id
+from ..dependencies import ControllerServices
+from ..javdb_service import is_access_ban_error, javdb
+from ..subscription_status import subscription_api_record, subscription_is_in_library
+from ..worker_results import postprocess_task_is_terminal
+from .identities import ActorIdentities
+from .metadata import SubscriptionMetadata
+from .polling import SubscriptionPolling
+from .schedule import SubscriptionSchedule
+from .selection import SubscriptionSelection
+from .wash import WashRequests
+
+
+@dataclass(frozen=True)
+class SubscriptionAPI:
+    services: ControllerServices
+    actor_identities: ActorIdentities
+    cached_actress_profile: Callable[[str], dict[str, Any]]
+    cached_subscription_search: Callable[[str, str], list[dict[str, Any]]]
+    download_av_from_mteam: Callable[..., dict[str, Any]]
+    javdb_source_enabled: Callable[[], bool]
+    prepare_subscription_av_payload: Callable[..., dict[str, Any]]
+    search_mteam: Callable[..., dict[str, Any]]
+    subscribed_avs_with_global_filter: Callable[..., list[dict[str, Any]]]
+    subscription_avs_for_actress: Callable[..., list[dict[str, Any]]]
+    subscription_polling: SubscriptionPolling
+    subscription_schedule: SubscriptionSchedule
+    subscription_selection: SubscriptionSelection
+    wash_requests: WashRequests
+
+    def api_search_subscriptions(self, q: str = "", type: str = "av", include_mteam: bool = False) -> dict[str, object]:
+        """搜索番号或女优。"""
+        if not q.strip():
+            return {"results": [], "type": type}
+        try:
+            mteam = self.search_mteam(q.strip(), self.services.system_settings().get()) if include_mteam else None
+            search_type = "actress" if type == "actress" else "av"
+            results = self.cached_subscription_search(q.strip(), search_type)
+            if self.javdb_source_enabled() and not results and is_access_ban_error(javdb.stats().get("last_error")):
+                target = "女优" if search_type == "actress" else "番号"
+                return {"status": "error", "message": f"JavDB 当前访问被限制，DMM 预售数据源也没有找到该{target}。请暂停抓取或更换代理后再试。", "results": [], "type": search_type, "mteam": mteam}
+            return {"results": results, "type": search_type, "mteam": mteam}
+        except Exception as e:
+            print(f"[API] search error: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    async def api_subscribe_av(self, request: Request, background_tasks: BackgroundTasks) -> dict[str, object]:
+        """订阅番号"""
+        payload = await request.json()
+        if not isinstance(payload, dict) or not payload.get("id"):
+            raise HTTPException(status_code=400, detail="番号信息格式不正确")
+        payload["id"] = canonical_av_id(payload.get("id"))
+        self.services.log("info", "subscription", "开始订阅番号", {"stage": "subscribe_start", "av_id": payload.get("id")})
+        payload = self.prepare_subscription_av_payload(payload, allow_live_detail=False)
+        verification = self.subscription_selection.actor_limit_verification(payload, context="manual_subscribe")
+        if not verification["ok"]:
+            raise HTTPException(status_code=400, detail=verification["reason"] or f"该番号超过全局 {GLOBAL_MAX_COACTORS} 人共演限制，已自动过滤")
+        payload = verification["payload"]
+        if not payload.get("download_status"):
+            payload["download_status"] = "queued"
+        if not payload.get("download_message"):
+            payload["download_message"] = "已加入订阅，后台检查 Jellyfin 与 MTeam"
+        service = self.services.subscriptions()
+        result = service.subscribe_av(payload)
+        download_result = {"status": "queued", "message": "后台检查 Jellyfin 与 MTeam"}
+        if not subscription_is_in_library(result):
+            background_tasks.add_task(self.subscription_polling.background_download_subscription_av, str(result.get("id") or ""))
+        self.services.notify("av_subscribed", {
+            "status": result.get("status") or "subscribed",
+            "title": str(result.get("title") or result.get("id") or ""),
+            "detail": f"已订阅 {result.get('id', '')}：{result.get('title') or ''}".strip(),
+            "av_id": result.get("id", ""),
+            "cover": result.get("cover") or result.get("cover_url") or "",
+            "release_date": result.get("date") or result.get("release_date") or "",
+        })
+        self.services.log("info", "subscription", "订阅番号已写入，后台检查已入队", {"stage": "subscribe_queued", "av_id": result.get("id"), "status": result.get("status"), "download_status": download_result.get("status")})
+        return {"status": "ok", "subscription": subscription_api_record(result), "download": download_result}
+
+    def api_unsubscribe_av(self, av_id: str) -> dict[str, object]:
+        """取消订阅番号"""
+        service = self.services.subscriptions()
+        if not service.unsubscribe_av(av_id):
+            raise HTTPException(status_code=404, detail="番号未订阅")
+        return {"status": "ok"}
+
+    def api_get_subscribed_av(self) -> dict[str, object]:
+        """获取已订阅番号列表"""
+        self.wash_requests.expire_wash_requests_with_postprocess()
+        self.subscription_polling.reconcile_local_subscription_states()
+        return {"subscriptions": [subscription_api_record(item) for item in self.subscribed_avs_with_global_filter("subscription_list")]}
+
+    def api_download_subscription_av(self, av_id: str) -> dict[str, object]:
+        service = self.services.subscriptions()
+        av = next((item for item in service.get_subscribed_av() if item.get("id") == av_id), None)
+        if not av:
+            raise HTTPException(status_code=404, detail="番号未订阅")
+        result = self.download_av_from_mteam(av)
+        latest = next((item for item in service.get_subscribed_av() if item.get("id") == av_id), av)
+        return {"status": "ok", "result": result, "subscription": subscription_api_record(latest)}
+
+    def api_download_pending_av(self) -> dict[str, object]:
+        return {"status": "ok", **self.subscription_polling.download_pending_subscriptions()}
+
+    async def api_cleanup_dirty_subscriptions(self, request: Request) -> dict[str, object]:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        dry_run = bool(payload.get("dry_run", True))
+        return {"status": "ok", "result": self.subscription_selection.cleanup_dirty_subscriptions(dry_run=dry_run)}
+
+    async def api_update_av_status(self, av_id: str, request: Request) -> dict[str, object]:
+        """重新打开订阅；完成状态只允许由 Jellyfin 自动确认。"""
+        payload = await request.json()
+        status = payload.get("status", "pending")
+        if status != "pending":
+            raise HTTPException(status_code=400, detail="完成状态由 Jellyfin 自动确认，不能手动标记")
+        service = self.services.subscriptions()
+        updated = service.update_av_download(av_id, {
+            "status": "pending",
+            "library_status": "not_in_library",
+            "library_checked_at": 0,
+            "library_confirmed_at": 0,
+            "library_confirmation_source": "",
+            "library_notification_armed": True,
+            "library_notification_key": "",
+            "library_notified_at": 0,
+            "jellyfin_item_id": "",
+            "jellyfin_item_name": "",
+            "download_status": "queued",
+            "download_message": "已重新加入订阅，等待 Jellyfin 与下载检查",
+        })
+        if not updated:
+            raise HTTPException(status_code=404, detail="番号未订阅")
+        return {"status": "ok", "subscription": subscription_api_record(updated)}
+
+    async def api_update_av_wash(self, av_id: str, request: Request) -> dict[str, object]:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="洗版信息格式不正确")
+        mode = str(payload.get("mode") or "").strip().lower()
+        status = str(payload.get("status") or "requested").strip().lower()
+        if mode not in {"chinese", "4k"}:
+            raise HTTPException(status_code=400, detail="洗版类型必须是 chinese 或 4k")
+        if status not in {"requested", "downloading", "completed", "expired", "cancelled", "error"}:
+            raise HTTPException(status_code=400, detail="洗版状态不正确")
+        service = self.services.subscriptions()
+        av = next((item for item in service.get_subscribed_av() if item.get("id") == av_id), None)
+        if not av:
+            raise HTTPException(status_code=404, detail="番号未订阅")
+        if status == "completed":
+            raise HTTPException(status_code=400, detail="洗版完成必须由下载、后处理校验和版本激活流程自动判定")
+        existing_wash = av.get("wash") if isinstance(av.get("wash"), dict) else {}
+        existing_task_id = str(existing_wash.get("task_id") or "")
+        task = self.wash_requests.ensure_wash_postprocess_task(av, mode) if status == "requested" else (self.services.postprocess().get_task(existing_task_id) if existing_task_id else None)
+        if status in {"cancelled", "expired"} and task and not postprocess_task_is_terminal(task):
+            task_status = "expired" if status == "expired" else "ignored"
+            error_code = "wash_expired" if status == "expired" else "user_cancelled"
+            message = "洗版任务超过设置期限，已自动取消" if status == "expired" else "用户取消洗版跟踪"
+            self.services.postprocess().update_task(task["id"], status=task_status, error_code=error_code, error_message=message)
+            self.services.postprocess().add_event(task["id"], "info", "wash_status_cancelled", message, {"av_id": av_id, "status": status})
+        wash_payload: dict[str, Any] = {
+            "mode": mode,
+            "status": status,
+            "task_id": task["id"] if task else existing_task_id,
+        }
+        if status == "requested":
+            wash_payload.update({
+                "requested_at": time.time(),
+                "download_status": "waiting",
+                "download_message": "已加入洗版轮询，等待定时任务匹配资源",
+                "mteam_torrent_id": "",
+                "mteam_torrent_title": "",
+                "qb_hash": "",
+                "completion_notification_key": "",
+                "completion_notified_at": 0,
+            })
+        elif status in {"cancelled", "expired"}:
+            wash_payload.update({
+                "download_status": status,
+                "download_message": "洗版任务已过期" if status == "expired" else "洗版任务已取消",
+            })
+        result = service.update_av_wash(av_id, wash_payload)
+        if not result:
+            raise HTTPException(status_code=404, detail="番号未订阅")
+        self.services.log("info", "wash", "洗版状态已更新", {
+            "stage": "wash_request_queued",
+            "av_id": av_id,
+            "mode": mode,
+            "status": status,
+        })
+        download_result = {
+            "status": "queued" if status == "requested" else status,
+            "message": "已加入洗版轮询，等待定时任务匹配资源" if status == "requested" else str(wash_payload.get("download_message") or ""),
+        }
+        latest = next((item for item in service.get_subscribed_av() if item.get("id") == av_id), result)
+        return {"status": "ok", "subscription": latest, "download": download_result}
+
+    async def api_subscribe_actress(self, request: Request, background_tasks: BackgroundTasks) -> dict[str, object]:
+        """订阅女优"""
+        payload = await request.json()
+        if not isinstance(payload, dict) or not payload.get("id"):
+            raise HTTPException(status_code=400, detail="女优信息格式不正确")
+        service = self.services.subscriptions()
+        payload = self.subscription_polling.cached_only_enriched_actress_payload(payload)
+        result = service.subscribe_actress(payload)
+        self.actor_identities.remember_actor_identity(result, match_reason=str(result.get("match_reason") or "subscribed_actor"), confidence=str(result.get("confidence") or "medium"))
+        self.services.log("info", "subscription", "订阅女优", {"actress_id": result.get("id"), "name": result.get("name"), "since_date": result.get("since_date")})
+        background_tasks.add_task(self.subscription_polling.background_enrich_and_subscribe_latest_actress, str(result.get("id") or ""), future_only=True, download=True)
+        latest = {"status": "queued", "message": "后台补全身份并扫描未发售番号", "added": [], "skipped": [], "errors": []}
+        self.services.log("info", "subscription", "订阅女优已写入，后台扫描已入队", {
+            "stage": "actress_subscribe_queued",
+            "actress_id": result.get("id"),
+            "name": result.get("name"),
+        })
+        return {"status": "ok", "subscription": result, "latest": latest}
+
+    async def api_update_actress_subscription(self, actress_id: str, request: Request) -> dict[str, object]:
+        """更新女优订阅配置"""
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="女优订阅配置格式不正确")
+        service = self.services.subscriptions()
+        result = service.update_actress_subscription(actress_id, payload)
+        if not result:
+            raise HTTPException(status_code=404, detail="女优未订阅")
+        return {"status": "ok", "subscription": result}
+
+    def api_subscribe_actress_latest(self, actress_id: str, background_tasks: BackgroundTasks) -> dict[str, object]:
+        service = self.services.subscriptions()
+        actress = next((item for item in service.get_subscribed_actresses() if item.get("id") == actress_id), None)
+        if not actress:
+            raise HTTPException(status_code=404, detail="女优未订阅")
+        background_tasks.add_task(self.subscription_polling.background_enrich_and_subscribe_latest_actress, actress_id, future_only=True, download=True)
+        result = {"status": "queued", "message": "后台扫描未发售番号", "added": [], "skipped": [], "errors": []}
+        return {"status": "ok", "result": result}
+
+    def api_unsubscribe_actress(self, actress_id: str) -> dict[str, object]:
+        """取消订阅女优"""
+        service = self.services.subscriptions()
+        if not service.unsubscribe_actress(actress_id):
+            raise HTTPException(status_code=404, detail="女优未订阅")
+        return {"status": "ok"}
+
+    def api_get_subscribed_actresses(self) -> dict[str, object]:
+        """获取已订阅女优列表"""
+        service = self.services.subscriptions()
+        return {"subscriptions": self.subscription_polling.hydrate_actress_subscriptions_cached(service.get_subscribed_actresses())}
+
+    def api_get_actress_profile(self, actress_id: str) -> dict[str, object]:
+        if not actress_id:
+            raise HTTPException(status_code=400, detail="actress_id required")
+        profile = self.cached_actress_profile(actress_id)
+        if not profile:
+            profile = {"id": actress_id, "name": "", "cover": ""}
+        service = self.services.subscriptions()
+        if service.is_actress_subscribed(actress_id) and (profile.get("name") or profile.get("cover")):
+            service.update_actress_subscription(actress_id, {
+                "name": profile.get("name") or "",
+                "cover": profile.get("cover") or "",
+            })
+        return {"profile": profile}
+
+    def api_get_actress_avs(self, actress_id: str) -> dict[str, object]:
+        """获取女优全部作品。"""
+        try:
+            service = self.services.subscriptions()
+            actress = next((item for item in service.get_subscribed_actresses() if item.get("id") == actress_id), None)
+            if not actress:
+                actress = {"id": actress_id, "name": actress_id}
+            results = self.subscription_avs_for_actress(actress, limit=100)
+            if self.javdb_source_enabled() and not results and is_access_ban_error(javdb.stats().get("last_error")):
+                return {"status": "error", "message": "JavDB 当前访问被限制，DMM 预售数据源也没有找到作品。请暂停抓取或更换代理后再试。", "results": []}
+            return {"results": results}
+        except Exception as e:
+            print(f"[API] actress_avs error: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+
+    def api_get_subscription_settings(self) -> dict[str, object]:
+        service = self.services.subscriptions()
+        return {"settings": service.get_settings()}
+
+    async def api_update_subscription_settings(self, request: Request) -> dict[str, object]:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="设置格式不正确")
+        service = self.services.subscriptions()
+        return {"status": "ok", "settings": service.update_settings(payload)}
+
+    def api_poll_subscriptions(self) -> dict[str, object]:
+        """手动执行一次女优订阅轮询"""
+        return {"status": "ok", "result": self.subscription_schedule.run_subscription_task("actress_poll")}
+
+    def api_get_subscription_tasks(self) -> dict[str, object]:
+        return {"tasks": self.subscription_schedule.subscription_tasks_payload()}
+
+    def api_run_subscription_task(self, task_id: str) -> dict[str, object]:
+        return {"status": "ok", "result": self.subscription_schedule.run_subscription_task(task_id)}
+
+    def register_routes(self, app: FastAPI, metadata: SubscriptionMetadata) -> None:
+        app.add_api_route("/api/subscriptions/search", self.api_search_subscriptions, methods=["GET"])
+        app.add_api_route("/api/subscriptions/av", self.api_subscribe_av, methods=["POST"])
+        app.add_api_route("/api/subscriptions/av/{av_id}", self.api_unsubscribe_av, methods=["DELETE"])
+        app.add_api_route("/api/subscriptions/av", self.api_get_subscribed_av, methods=["GET"])
+        app.add_api_route("/api/subscriptions/av/{av_id}/download", self.api_download_subscription_av, methods=["POST"])
+        app.add_api_route("/api/subscriptions/av/download-pending", self.api_download_pending_av, methods=["POST"])
+        app.add_api_route("/api/subscriptions/av/cleanup-dirty", self.api_cleanup_dirty_subscriptions, methods=["POST"])
+        app.add_api_route("/api/subscriptions/av/{av_id}/status", self.api_update_av_status, methods=["POST"])
+        app.add_api_route("/api/subscriptions/av/{av_id}/wash", self.api_update_av_wash, methods=["POST"])
+        app.add_api_route("/api/subscriptions/actor-identities", self.actor_identities.api_list_actor_identities, methods=["GET"])
+        app.add_api_route("/api/subscriptions/actor-identities", self.actor_identities.api_save_actor_identity, methods=["POST"])
+        app.add_api_route("/api/subscriptions/actor-identities/merge", self.actor_identities.api_merge_actor_identity, methods=["POST"])
+        app.add_api_route("/api/subscriptions/actor-identities/delete-alias", self.actor_identities.api_delete_actor_identity_alias, methods=["POST"])
+        app.add_api_route("/api/subscriptions/actor-identities/{canonical_id}", self.actor_identities.api_delete_actor_identity, methods=["DELETE"])
+        app.add_api_route("/api/subscriptions/actress", self.api_subscribe_actress, methods=["POST"])
+        app.add_api_route("/api/subscriptions/actress/{actress_id}", self.api_update_actress_subscription, methods=["POST"])
+        app.add_api_route("/api/subscriptions/actress/{actress_id}/subscribe-latest", self.api_subscribe_actress_latest, methods=["POST"])
+        app.add_api_route("/api/subscriptions/actress/{actress_id}", self.api_unsubscribe_actress, methods=["DELETE"])
+        app.add_api_route("/api/subscriptions/actress", self.api_get_subscribed_actresses, methods=["GET"])
+        app.add_api_route("/api/subscriptions/actress/{actress_id}/profile", self.api_get_actress_profile, methods=["GET"])
+        app.add_api_route("/api/subscriptions/actress/{actress_id}/avs", self.api_get_actress_avs, methods=["GET"])
+        app.add_api_route("/api/subscriptions/av/actresses", metadata.api_get_av_actresses, methods=["GET"])
+        app.add_api_route("/api/subscriptions/av/detail", metadata.api_get_av_detail, methods=["GET"])
+        app.add_api_route("/api/javdb/listing", metadata.api_get_javdb_listing, methods=["GET"])
+        app.add_api_route("/api/dmm/ranking", metadata.api_get_dmm_ranking, methods=["GET"])
+        app.add_api_route("/api/javdb/status", metadata.api_get_javdb_status, methods=["GET"])
+        app.add_api_route("/api/subscriptions/metadata-cache/status", metadata.api_subscription_metadata_cache_status, methods=["GET"])
+        app.add_api_route("/api/subscriptions/asset-cache/status", metadata.api_subscription_asset_cache_status, methods=["GET"])
+        app.add_api_route("/api/subscriptions/asset-cache/maintenance", metadata.api_subscription_asset_cache_maintenance, methods=["POST"])
+        app.add_api_route("/api/subscriptions/asset-cache/cleanup", metadata.api_subscription_asset_cache_cleanup, methods=["POST"])
+        app.add_api_route("/api/subscriptions/settings", self.api_get_subscription_settings, methods=["GET"])
+        app.add_api_route("/api/subscriptions/settings", self.api_update_subscription_settings, methods=["POST"])
+        app.add_api_route("/api/subscriptions/poll", self.api_poll_subscriptions, methods=["POST"])
+        app.add_api_route("/api/subscriptions/tasks", self.api_get_subscription_tasks, methods=["GET"])
+        app.add_api_route("/api/subscriptions/tasks/{task_id}/run", self.api_run_subscription_task, methods=["POST"])

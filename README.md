@@ -2,9 +2,12 @@
 
 MovieMuse 是一个面向 NAS / Unraid 媒体库的整理控制台，重点解决重复视频清理、洗版后处理、字幕生成和字幕翻译这些日常维护问题。
 
-仓库维护三个边界清晰的运行单元：Unraid 上的 Web 控制台、可选的 Windows GPU 算力端，以及按需启用的 Unraid 主机稳定性监控工具。控制台负责扫描媒体库、管理任务和保存配置；Windows 算力端负责使用 `faster-whisper` 生成字幕、执行转码/后处理任务；监控工具只采集运行证据，不参与业务和自动处置。
+| 应用 | 职责 | 后端服务 | 前端页面 |
+| --- | --- | --- | --- |
+| MovieMuse 本体 | 管理媒体、订阅、任务调度和入库 | [controller](app/controller/) | [控制台](frontend/src/) |
+| Windows 接收端（Worker） | 接收任务，使用本机 GPU 识别字幕、执行转码，管理模型和运行环境 | [worker](app/worker/) | [客户端](frontend/worker/src/) |
 
-新会话或维护者请先读 [`PROJECT_STRUCTURE.md`](PROJECT_STRUCTURE.md)，其中列出了三个运行单元的目录、数据和 Git 边界。
+两端复用[共享服务](app/shared/)。Unraid 主机监控独立运行，按需启用。开发、联调和部署请查看[项目结构与分工](PROJECT_STRUCTURE.md)。
 
 ## 实现功能
 - [x] 扫描 NAS 媒体目录，按番号/标题识别重复视频和不同版本。

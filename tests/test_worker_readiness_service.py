@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.worker_readiness_service import WorkerReadinessService
+from app.worker.worker_readiness_service import WorkerReadinessService
 
 
 class WorkerReadinessServiceTest(unittest.TestCase):
@@ -29,8 +29,8 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             (root / "media.mkv").write_bytes(b"video")
             service = WorkerReadinessService()
             encoder_output = " V..... av1_nvenc NVIDIA NVENC av1 encoder\n V..... hevc_nvenc NVIDIA NVENC hevc encoder"
-            with patch("app.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
-                "app.worker_readiness_service.subprocess.run",
+            with patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
+                "app.worker.worker_readiness_service.subprocess.run",
                 return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout=encoder_output, stderr=""),
             ):
                 result = service.scan(**self.ready_inputs(root))
@@ -49,8 +49,8 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             service = WorkerReadinessService()
             payload = self.ready_inputs(Path(temp_dir))
             payload["settings"] = SimpleNamespace(path_map=[])
-            with patch("app.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
-                "app.worker_readiness_service.subprocess.run",
+            with patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
+                "app.worker.worker_readiness_service.subprocess.run",
                 return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout="av1_nvenc", stderr=""),
             ):
                 result = service.scan(**payload)
@@ -65,8 +65,8 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             service = WorkerReadinessService()
             payload = self.ready_inputs(Path(temp_dir))
             payload["compute_enabled"] = False
-            with patch("app.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
-                "app.worker_readiness_service.subprocess.run",
+            with patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
+                "app.worker.worker_readiness_service.subprocess.run",
                 return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout="av1_nvenc", stderr=""),
             ):
                 result = service.scan(**payload)
@@ -81,8 +81,8 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             payload = self.ready_inputs(Path(temp_dir))
             payload["compute_enabled"] = False
             payload["gpu_runtime"] = {"status": "installing", "job": {"message": "正在安装 GPU 运行环境"}}
-            with patch("app.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
-                "app.worker_readiness_service.subprocess.run",
+            with patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
+                "app.worker.worker_readiness_service.subprocess.run",
                 return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout="av1_nvenc", stderr=""),
             ):
                 result = service.scan(**payload)

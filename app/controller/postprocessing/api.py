@@ -1,0 +1,315 @@
+"""Postprocessing operations, retries, callbacks and task settings."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+
+from ...shared.access import require_subtitle_token
+from ...shared.ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
+from ...shared.jobs import job_payload
+from ..dependencies import ComputeGateway, ControllerServices
+from ..subscriptions.library import SubscriptionLibrary
+from ..subscriptions.wash import WashRequests
+from ..subtitle_cache import subtitle_job_from_result
+from ..worker_results import postprocess_task_is_terminal
+from .queue import TaskQueue
+
+
+def postprocess_subtitle_retry_job_id(task: dict[str, Any]) -> str:
+    data = task.get("data") if isinstance(task.get("data"), dict) else {}
+    subtitle_failure = data.get("subtitle_failure") if isinstance(data.get("subtitle_failure"), dict) else {}
+    subtitle_status = data.get("subtitle_status") if isinstance(data.get("subtitle_status"), dict) else {}
+    worker_result = data.get("worker_result") if isinstance(data.get("worker_result"), dict) else {}
+    worker_job = worker_result.get("subtitle_job") if isinstance(worker_result.get("subtitle_job"), dict) else {}
+    return str(
+        subtitle_failure.get("subtitle_job_id")
+        or data.get("subtitle_job_id")
+        or subtitle_status.get("id")
+        or worker_job.get("id")
+        or ""
+    )
+
+
+@dataclass(frozen=True)
+class PostprocessAPI:
+    services: ControllerServices
+    compute: ComputeGateway
+    api_run_postprocess_task: Callable[[str], dict[str, object]]
+    download_av_from_mteam: Callable[..., dict[str, Any]]
+    subscription_library: SubscriptionLibrary
+    task_queue: TaskQueue
+    validate_and_activate_postprocess_task: Callable[..., dict[str, Any]]
+    wash_requests: WashRequests
+
+    def api_postprocess_tasks(self, status: str | None = None, limit: int = 200) -> dict[str, object]:
+        statuses = [item.strip() for item in str(status or "").split(",") if item.strip()]
+        post = self.services.postprocess()
+        worker_status = self.compute.status()
+        tasks = post.list_tasks(statuses=statuses or None, limit=limit)
+        qb_rows = post.list_qb_torrents(limit=500)
+        return {
+            "tasks": tasks,
+            "qb_torrents": qb_rows,
+            "settings": post.get_settings(),
+            "worker_status": worker_status,
+            "recovered_finished": [],
+        }
+
+    def api_postprocess_task_events(self, task_id: str, limit: int = 200) -> dict[str, object]:
+        post = self.services.postprocess()
+        task = post.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="后处理任务不存在")
+        return {"task": task, "events": post.list_events(task_id, limit=limit)}
+
+    def retry_completed_postprocess_subtitle(self, task: dict[str, Any]) -> dict[str, object]:
+        """Retry only the failed subtitle stage of an otherwise completed postprocess task."""
+        post = self.services.postprocess()
+        task_id = str(task.get("id") or "")
+        source_job_id = postprocess_subtitle_retry_job_id(task)
+        if not source_job_id:
+            raise HTTPException(status_code=409, detail="已完成任务缺少原字幕任务 ID，无法只重试翻译")
+        translate_backend = str(self.compute.subtitle_defaults()["translate_backend"])
+        retry_payload = {"translate_backend": translate_backend}
+        if self.compute.backend_url():
+            result = self.compute.post(f"/api/subtitle/jobs/{source_job_id}/retry", retry_payload)
+        else:
+            try:
+                retried = self.compute.subtitles().retry_job(source_job_id, translate_backend=translate_backend)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            result = {"status": "ok", "job": job_payload(retried)}
+        retry_job = subtitle_job_from_result(result) or {}
+        retry_job_id = str(retry_job.get("id") or retry_job.get("job_id") or "")
+        if not retry_job_id:
+            raise HTTPException(status_code=502, detail="算力端没有返回新的字幕任务 ID")
+        updated = post.update_task(
+            task_id,
+            status="subtitle_processing",
+            error_code="",
+            error_message="",
+            data={
+                "subtitle_job_id": retry_job_id,
+                "subtitle_result": retry_job,
+                "subtitle_repair_only": True,
+                "subtitle_retry_source_job_id": source_job_id,
+            },
+        )
+        post.add_event(task_id, "info", "subtitle_retry", "已复用原文字幕，仅重新执行翻译", {
+            "source_job_id": source_job_id,
+            "retry_job_id": retry_job_id,
+            "translate_backend": translate_backend,
+        })
+        return {"status": "subtitle_processing", "task": updated, "subtitle_job": retry_job, "translation_only": True}
+
+    def api_retry_postprocess_task(self, task_id: str) -> dict[str, object]:
+        post = self.services.postprocess()
+        task = post.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if str(task.get("status") or "") == "completed" and str(task.get("error_code") or "") == "subtitle_failed":
+            return self.retry_completed_postprocess_subtitle(task)
+        acquisition_errors = {"download_push_failed", "mteam_missing_id", "mteam_not_found"}
+        if (
+            str(task.get("task_type") or "") == "subscription"
+            and str(task.get("error_code") or "") in acquisition_errors
+            and not str(task.get("torrent_hash") or "").strip()
+            and not str(task.get("input_path") or "").strip()
+        ):
+            av_id = str(task.get("av_id") or "")
+            av = next((item for item in self.services.subscriptions().get_subscribed_av() if str(item.get("id") or "") == av_id), None)
+            if not av:
+                raise HTTPException(status_code=404, detail="订阅番号不存在，无法重新获取 MTeam 资源")
+            post.update_task(task_id, status="mteam_searching", error_code="", error_message="")
+            post.add_event(task_id, "info", "task_retry_acquisition", "用户手动重试 MTeam 获取和 qB 推送", {
+                "previous_status": task.get("status", ""),
+                "previous_error_code": task.get("error_code", ""),
+            })
+            result = self.download_av_from_mteam(av, post_task=post.get_task(task_id) or task)
+            updated = post.get_task(task_id)
+            if updated:
+                self.subscription_library.sync_subscription_task_state(updated)
+            return {"status": result.get("status", "error"), "task": updated, "download_result": result}
+        next_status = self.task_queue.reset_postprocess_task_for_retry(task)
+        updated = post.get_task(task_id) or post.update_task(task_id, status=next_status, error_code="", error_message="")
+        post.add_event(task_id, "info", "task_retry", "用户手动重试后处理任务", {
+            "previous_status": task.get("status", ""),
+            "next_status": next_status,
+        })
+        if next_status == "ready_to_run" and str(updated.get("input_path") or "").strip():
+            dispatched = self.api_run_postprocess_task(task_id)
+            return {"status": dispatched.get("status", next_status), "task": post.get_task(task_id), "dispatch": dispatched}
+        return {"status": next_status, "task": updated}
+
+    def api_cancel_postprocess_task(self, task_id: str) -> dict[str, object]:
+        post = self.services.postprocess()
+        task = post.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if task.get("status") == "completed":
+            raise HTTPException(status_code=400, detail="已完成任务不能取消")
+        updated = post.update_task(task_id, status="ignored", error_code="user_cancelled", error_message="用户手动取消")
+        torrent_hash = str(task.get("torrent_hash") or "")
+        if torrent_hash:
+            post.update_qb_torrent(torrent_hash, status="ignored")
+        self.wash_requests.sync_wash_status_for_postprocess_task(task, "cancelled", "用户手动取消后处理任务")
+        post.add_event(task_id, "info", "task_cancelled", "用户手动取消后处理任务", {"previous_status": task.get("status", "")})
+        return {"status": "ignored", "task": updated}
+
+    def api_delete_postprocess_task(self, task_id: str) -> dict[str, object]:
+        post = self.services.postprocess()
+        task = post.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if not postprocess_task_is_terminal(task):
+            raise HTTPException(status_code=400, detail="运行中或排队中的后处理任务不能删除，请先取消或等待结束")
+        deleted = post.delete_task(task_id)
+        return {"status": "ok", "deleted": deleted}
+
+    async def api_postprocess_worker_done(self, task_id: str, request: Request) -> dict[str, object]:
+        payload = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        status = str(payload.get("status") or "worker_done").lower()
+        post = self.services.postprocess()
+        task = post.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if postprocess_task_is_terminal(task):
+            post.add_event(task_id, "info", "worker_callback_ignored", "算力端回调到达时任务已终止，忽略回调", {
+                "current_status": task.get("status", ""),
+                "worker_payload": payload,
+            })
+            return {"status": "ignored", "message": "任务已终止，忽略 worker 回调", "task": task}
+        if status in {"failed", "error"}:
+            message = str(payload.get("error") or payload.get("message") or "算力端任务失败")
+            if str(task.get("status") or "") == "subtitle_processing":
+                post.add_event(task_id, "error", "worker_done", "字幕算力端回报失败，继续保留并激活视频成品", payload)
+                return self.validate_and_activate_postprocess_task(
+                    task_id,
+                    output_path=str(task.get("output_path") or payload.get("output_path") or payload.get("video_path") or ""),
+                    subtitle_error={"error_code": "subtitle_failed", "message": message, "worker_payload": payload},
+                    worker_result=payload,
+                )
+            post.update_task(task_id, status="failed", error_code="worker_failed", error_message=message, data={"worker_done": payload})
+            post.add_event(task_id, "error", "worker_done", "算力端回报失败", payload)
+            return {"status": "failed", "message": message}
+        post.update_task(task_id, status="worker_done", data={"worker_done": payload})
+        post.add_event(task_id, "info", "worker_done", "算力端回报完成，开始 Unraid 校验", payload)
+        worker_payload = (task.get("data") or {}).get("worker_payload") if isinstance(task.get("data"), dict) else {}
+        if not isinstance(worker_payload, dict):
+            worker_payload = {}
+        return self.validate_and_activate_postprocess_task(
+            task_id,
+            output_path=str(payload.get("console_output_path") or worker_payload.get("console_output_path") or payload.get("output_path") or payload.get("video_path") or ""),
+            subtitle_path=str(payload.get("subtitle_path") or payload.get("srt_path") or ""),
+            worker_result=payload,
+        )
+
+    async def api_validate_postprocess_task(self, task_id: str, request: Request) -> dict[str, object]:
+        payload = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+        if not isinstance(payload, dict):
+            payload = {}
+        return self.validate_and_activate_postprocess_task(
+            task_id,
+            output_path=str(payload.get("output_path") or ""),
+            subtitle_path=str(payload.get("subtitle_path") or ""),
+            worker_result=payload,
+        )
+
+    def api_postprocess_versions(self, av_id: str | None = None, limit: int = 100) -> dict[str, object]:
+        return {"versions": self.services.postprocess().list_versions(av_id, limit=limit)}
+
+    def api_postprocess_settings(self) -> dict[str, object]:
+        return {"settings": self.services.postprocess().get_settings()}
+
+    async def api_update_postprocess_settings(self, request: Request) -> dict[str, object]:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="设置内容必须是对象")
+        if "target_codec" in payload or "target_encoder" in payload:
+            payload = normalize_transcode_settings_payload(payload)
+        settings_payload = self.services.postprocess().update_settings(payload)
+        self.services.log("info", "postprocess", "后处理设置已保存", {
+            "stage": "postprocess_settings_saved",
+            "auto_transcode_enabled": settings_payload.get("auto_transcode_enabled"),
+            "auto_subtitle_enabled": settings_payload.get("auto_subtitle_enabled"),
+            "target_codec": settings_payload.get("target_codec"),
+        })
+        return {"settings": settings_payload}
+
+    async def api_apply_postprocess_ffmpeg_settings(self, request: Request) -> dict[str, object]:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="FFmpeg 设置内容必须是对象")
+        payload = normalize_transcode_settings_payload(payload)
+        settings_payload = self.services.postprocess().update_settings(payload)
+        ffmpeg_payload = {
+            "target_codec": settings_payload.get("target_codec"),
+            "target_encoder": settings_payload.get("target_encoder"),
+            "crf": settings_payload.get("crf"),
+            "preset": settings_payload.get("preset"),
+            "preset_flag": settings_payload.get("preset_flag"),
+            "ffmpeg_mode": settings_payload.get("ffmpeg_mode"),
+            "ffmpeg_standard_enabled": settings_payload.get("ffmpeg_standard_enabled"),
+            "ffmpeg_custom_enabled": settings_payload.get("ffmpeg_custom_enabled"),
+            "ffmpeg_custom_template": settings_payload.get("ffmpeg_custom_template"),
+            "ffmpeg_standard_command": build_ffmpeg_preview(settings_payload),
+        }
+        remote_result: dict[str, Any] | None = None
+        warning = ""
+        if self.compute.backend_url():
+            try:
+                remote_result = self.compute.post("/api/transcode/settings", ffmpeg_payload, timeout=30)
+            except HTTPException as exc:
+                warning = f"FFmpeg 设置已保存到控制台，但暂时无法同步算力端: {exc.detail}"
+        self.services.log("info", "postprocess", "FFmpeg 设置已应用", {
+            "stage": "ffmpeg_settings_applied",
+            "target_codec": settings_payload.get("target_codec"),
+            "preset": settings_payload.get("preset"),
+            "ffmpeg_custom_enabled": settings_payload.get("ffmpeg_custom_enabled"),
+            "synced": bool(remote_result),
+        })
+        return {
+            "status": "ok",
+            "settings": settings_payload,
+            "ffmpeg": ffmpeg_payload,
+            "remote": remote_result,
+            "warning": warning,
+        }
+
+    def api_run_postprocess_queue(self) -> dict[str, object]:
+        return self.task_queue.run_postprocess_queue()
+
+    async def api_run_selected_postprocess_tasks(self, request: Request) -> dict[str, object]:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="请求内容必须是对象")
+        task_ids = payload.get("task_ids")
+        if not isinstance(task_ids, list):
+            raise HTTPException(status_code=400, detail="task_ids 必须是数组")
+        return self.task_queue.run_selected_postprocess_tasks([str(item) for item in task_ids if str(item or "").strip()])
+
+    def register_routes(self, app: FastAPI) -> None:
+        app.add_api_route("/api/postprocess/tasks", self.api_postprocess_tasks, methods=["GET"])
+        app.add_api_route("/api/postprocess/tasks/{task_id}/events", self.api_postprocess_task_events, methods=["GET"])
+        app.add_api_route("/api/postprocess/tasks/{task_id}/run", self.task_queue.api_run_postprocess_task, methods=["POST"])
+        app.add_api_route("/api/postprocess/tasks/{task_id}/retry", self.api_retry_postprocess_task, methods=["POST"])
+        app.add_api_route("/api/postprocess/tasks/{task_id}/cancel", self.api_cancel_postprocess_task, methods=["POST"])
+        app.add_api_route("/api/postprocess/tasks/{task_id}", self.api_delete_postprocess_task, methods=["DELETE"])
+        app.add_api_route(
+            "/api/postprocess/tasks/{task_id}/worker-done", self.api_postprocess_worker_done,
+            methods=["POST"], dependencies=[Depends(require_subtitle_token)],
+        )
+        app.add_api_route("/api/postprocess/tasks/{task_id}/validate", self.api_validate_postprocess_task, methods=["POST"])
+        app.add_api_route("/api/postprocess/versions", self.api_postprocess_versions, methods=["GET"])
+        app.add_api_route("/api/postprocess/settings", self.api_postprocess_settings, methods=["GET"])
+        app.add_api_route("/api/postprocess/settings", self.api_update_postprocess_settings, methods=["POST"])
+        app.add_api_route("/api/postprocess/ffmpeg-settings/apply", self.api_apply_postprocess_ffmpeg_settings, methods=["POST"])
+        app.add_api_route("/api/postprocess/queue/run", self.api_run_postprocess_queue, methods=["POST"])
+        app.add_api_route("/api/postprocess/tasks/run-selected", self.api_run_selected_postprocess_tasks, methods=["POST"])

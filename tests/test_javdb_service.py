@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.javdb_service import JavDBService
+from app.controller.javdb_service import JavDBService
 
 
 class JavDBServiceLifecycleTest(unittest.TestCase):

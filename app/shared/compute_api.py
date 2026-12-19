@@ -1,0 +1,93 @@
+"""Compute settings and transcode endpoints used for local and remote execution."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+
+from .access import require_subtitle_token
+from .compute_settings import (
+    compute_settings_payload,
+    local_model_dirs,
+    redact_secret_settings,
+    translation_backend_options,
+)
+from .ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
+from .runtime import compute_node_only, settings
+from .subtitle_service import SubtitleService, load_compute_config
+from .transcode import transcode_job_snapshot, transcode_jobs_payload
+
+
+def register_compute_routes(
+    app: FastAPI,
+    *,
+    get_subtitle_service: Callable[[], SubtitleService],
+    save_local_compute_settings: Callable[[dict[str, Any]], dict[str, object]],
+    update_transcode_settings: Callable[[dict[str, Any]], dict[str, Any]],
+    create_transcode_job: Callable[[dict[str, Any]], dict[str, Any]],
+    require_worker_compute_enabled: Callable[[], None],
+) -> None:
+    @app.get("/api/compute/settings", dependencies=[Depends(require_subtitle_token)])
+    def api_get_compute_settings() -> dict[str, object]:
+        service = get_subtitle_service()
+        _, _, data_dir = settings()
+        return {
+            "status": "ok",
+            "settings": redact_secret_settings(compute_settings_payload(service.settings, load_compute_config(data_dir))),
+            "translation_backends": translation_backend_options(service.settings),
+            "local_models": local_model_dirs(service.settings.model_dir),
+        }
+
+    @app.post("/api/compute/settings", dependencies=[Depends(require_subtitle_token)])
+    async def api_save_compute_settings(request: Request) -> dict[str, object]:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="设置内容格式不正确")
+        if compute_node_only():
+            payload["controller_synced_at"] = time.time()
+        try:
+            result = save_local_compute_settings(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        service = get_subtitle_service()
+        _, _, data_dir = settings()
+        return {
+            **result,
+            "settings": redact_secret_settings(compute_settings_payload(service.settings, load_compute_config(data_dir))),
+        }
+
+    @app.get("/api/transcode/jobs", dependencies=[Depends(require_subtitle_token)])
+    def api_list_transcode_jobs(limit: int = 100) -> dict[str, object]:
+        jobs = transcode_jobs_payload(limit or None)
+        active = [job for job in jobs if job.get("status") in {"queued", "running"}]
+        return {"jobs": jobs, "total": len(transcode_jobs_payload()), "active": len(active)}
+
+    @app.post("/api/transcode/settings", dependencies=[Depends(require_subtitle_token)])
+    async def api_save_transcode_worker_settings(request: Request) -> dict[str, object]:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="转码算力端设置格式不正确")
+        payload = normalize_transcode_settings_payload(payload)
+        settings_payload = update_transcode_settings(payload)
+        return {
+            "status": "ok",
+            "settings": settings_payload,
+            "ffmpeg_standard_command": build_ffmpeg_preview(settings_payload),
+        }
+
+    @app.post(
+        "/api/transcode/jobs",
+        dependencies=[Depends(require_subtitle_token), Depends(require_worker_compute_enabled)],
+    )
+    async def api_create_transcode_job(request: Request) -> dict[str, object]:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="转码任务格式不正确")
+        job = create_transcode_job(payload)
+        return {"status": "queued", "job_id": job["id"], "job": job}
+
+    @app.get("/api/transcode/jobs/{job_id}", dependencies=[Depends(require_subtitle_token)])
+    def api_get_transcode_job(job_id: str) -> dict[str, object]:
+        return {"job": transcode_job_snapshot(job_id)}

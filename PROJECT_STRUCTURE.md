@@ -2,12 +2,73 @@
 
 这份文件是新会话和维护者的快速导航。判断某项修改属于哪里时，先确定它运行在哪台机器、由哪个进程拥有、数据写到哪里，再进入对应目录。
 
-## 三个核心运行单元
+## 两个应用的开发分工
+
+| 需求 | MovieMuse 本体（控制端） | Windows 接收端（Worker） |
+| --- | --- | --- |
+| 页面 | [控制台](frontend/src/) 管理媒体、订阅、队列和翻译设置 | [客户端](frontend/worker/src/) 展示本机活动、模型和设备状态 |
+| 后端 | [控制端服务](app/controller/) 持有媒体库、订阅和后处理状态，负责派发、验收和入库 | [接收端服务](app/worker/) 管理 GPU 环境、模型、就绪检查和软件更新 |
+| 本地联调 | `start_local_console.bat`，默认 18180，使用 `data/local-console` | `start_local_backend.bat`，默认 18181，使用 `data/local-backend` |
+| 前端构建（从 frontend 运行） | `npm run build` → `dist/` | `npm run build:worker` → `worker-dist/` |
+| 发布入口 | [Dockerfile](deploy/unraid-frontend/Dockerfile) | [Windows 打包脚本](deploy/windows-backend/build_release.ps1) |
+
+两端都加载 [app/main.py](app/main.py)。Windows 启动脚本和桌面启动器默认设置 `COMPUTE_NODE_ONLY=1`。直接运行 `run_worker.py` 时需要自行设置这个变量。当前两个发布包仍包含共用的 Python 应用代码。
+
+**以字幕任务为例**，控制端保存配置、选择媒体并派发任务。接收端准备模型，调用 [共享字幕服务](app/shared/subtitle_service.py) 识别和翻译。控制端取回结果，校验字幕并关联视频。选用本地计算时，控制端也能调用同一份字幕服务。
+
+- 两端服务都可以导入 `app/shared/`，彼此通过 API 协作。共享层只依赖本层和外部库。依赖方向由 [边界测试](tests/test_app_boundaries.py) 检查。
+- [app/main.py](app/main.py) 创建 FastAPI 应用，组装服务、跨端回调和路由，并保留部分本地 Python 调用入口。新增业务逻辑请放到下表对应模块。
+- 本机双端联调用 `start_local_dev.bat`。日常单独调试重复扫描仍用 18183，见 [AGENTS.md](AGENTS.md)。
+- 文档分类为 [部署调试](docs/deployment/UNRAID_DEPLOY_DEBUG.md)、[设计资料](docs/design/) 和 [历史交接](docs/archive/)。历史文档保留当时的目录名。
+
+### 后端代码导航
+
+| 场景 | 负责模块 |
+| --- | --- |
+| 控制台页面、仪表盘、重复扫描、移动 | `controller/ui.py`、`dashboard.py`、`scan.py`、`moves.py` |
+| 发现和配对 | 本体由 `controller/worker_connection.py` 发起，接收端由 `worker/api.py` 和 `worker/pairing.py` 验证并保存连接信息 |
+| 接收端控制台和设备状态 | `worker/ui.py`、`worker/status.py`、`worker/runtime.py` |
+| 配置、令牌校验和硬件检测 | `shared/compute_settings.py`、`shared/access.py`、`shared/metrics.py` |
+| 转码 | `shared/compute_api.py` 接收请求，`shared/transcode.py` 管理队列和执行，`shared/ffmpeg.py` 构造命令并解析进度 |
+| 结果归属 | 有回调地址时只回传结果；本机任务通过入口传入的回调交给 `controller/worker_results.py`。共享层不直接修改订阅和媒体库 |
+| 路径和缓存 | 本体将远端路径映射回控制台并缓存任务，见 `controller/path_mapping.py`、`controller/subtitle_cache.py`。两端执行前共用 `shared/path_policy.py` |
+| 控制台会话与系统设置 | [auth.py](app/controller/auth.py) 维护登录会话和访问检查，[console.py](app/controller/console.py) 提供仪表盘和媒体页面，[network.py](app/controller/network.py) 处理系统配置、代理与连接测试 |
+| 字幕任务 | [subtitles/](app/controller/subtitles/) 中的 `jobs.py` 注册任务和文件接口，`submission.py` 选择本地执行或远程派发，`batches.py` 接收扫描和批量提交，`remote.py` 封装对算力端的请求 |
+| 字幕设置与状态 | [subtitles/](app/controller/subtitles/) 中的 `settings.py` 和 `config.py` 管理控制台设置与同步，`status.py` 处理配对和离线状态，`compare.py` 负责翻译对比 |
+| 字幕执行环境 | 两端各自持有一个 [SubtitleRuntime](app/shared/subtitle_runtime.py)。[ComputeConfig](app/shared/compute_settings.py) 保存本地配置，运行中只热更新翻译参数，Worker 并发限制由入口注入 |
+| 元数据与资源 | [metadata/](app/controller/metadata/) 中的 `search.py`、`listings.py`、`rankings.py` 和 `details.py` 查询与合并数据，`cache.py` 在外部请求失败时尝试过期缓存，`assets.py` 和 `maintenance.py` 负责封面、预告和定时维护 |
+| Jellyfin 与下载集成 | [jellyfin/](app/controller/jellyfin/) 中的 `library.py` 查询媒体库，`integration.py` 解析媒体并派发任务，`repair.py` 处理演员信息修复和刷新。[integrations.py](app/controller/integrations.py) 提供 MTeam、下载器选项和集成测试接口 |
+| 消息与日志 | [messaging/](app/controller/messaging/) 中的 `log_events.py` 将业务日志映射为通知，`delivery.py` 调用 [通知模板与去重逻辑](app/controller/notifications.py)，`api.py`、`commands.py` 和 `wechat_client.py` 处理企业微信回调、指令与发送 |
+
+应用通过 [ApplicationLifecycle](app/controller/lifecycle.py) 管理启动和关闭。控制端启动订阅轮询，接收端只初始化字幕引擎。退出时先通知轮询停止，控制端关闭外部数据源，再释放已加载的字幕引擎。相关回归用例见 [test_application_services.py](tests/test_application_services.py)。
+
+### 订阅与后处理
+
+这两个流程都属于控制端。入口通过 [dependencies.py](app/controller/dependencies.py) 提供现有数据库服务、通知和计算接口。订阅持久化继续由 [subscription_service.py](app/controller/subscription_service.py) 负责，任务与媒体版本继续由 [postprocess_service.py](app/controller/postprocess_service.py) 负责。
+
+| 修改目标 | 代码位置 |
+| --- | --- |
+| 订阅、洗版和计划任务接口 | [subscriptions/api.py](app/controller/subscriptions/api.py) |
+| 定时触发、同分钟去重、结果记录 | [schedule.py](app/controller/subscriptions/schedule.py) |
+| 轮询、筛选和待下载队列 | [polling.py](app/controller/subscriptions/polling.py)、[selection.py](app/controller/subscriptions/selection.py) |
+| 演员身份、订阅详情与缓存接口 | [identities.py](app/controller/subscriptions/identities.py)、[metadata.py](app/controller/subscriptions/metadata.py) |
+| 已有媒体比对、订阅状态和洗版关联 | [library.py](app/controller/subscriptions/library.py)、[wash.py](app/controller/subscriptions/wash.py) |
+| 按番号加锁、挑选资源、推送与绑定种子 | [acquisition.py](app/controller/subscriptions/acquisition.py)、[qbittorrent.py](app/controller/postprocessing/qbittorrent.py) |
+| 下载进度、种子接管、主文件识别 | [downloads.py](app/controller/postprocessing/downloads.py) |
+| 任务列表、重试、取消、Worker 回调 | [postprocessing/api.py](app/controller/postprocessing/api.py)、[task_center.py](app/controller/postprocessing/task_center.py) |
+| 认领任务、并发限制、派发和离线恢复 | [queue.py](app/controller/postprocessing/queue.py)、[dispatch.py](app/controller/postprocessing/dispatch.py)、[recovery.py](app/controller/postprocessing/recovery.py) |
+| 文件和字幕校验、版本激活、回收站与附属文件 | [validation.py](app/controller/postprocessing/validation.py)、[activation.py](app/controller/postprocessing/activation.py)、[media.py](app/controller/postprocessing/media.py) |
+
+排查任务时先确认触发来源。手动运行从任务 API 进入队列，定时下载检查由 `SubscriptionSchedule` 调用 `TaskRecovery.poll_postprocess_once()`。任务列表只读。远程回调先检查令牌和任务终态，再决定是否进入成品校验。跨模块回归见 [控制端流程测试](tests/test_controller_workflows.py) 和 [后处理测试](tests/test_postprocess_flow.py)。
+
+新增模块后，检查 Windows 打包脚本使用的 `git ls-files -- app` 清单是否包含新文件。启动环境应分别验证控制端和 `COMPUTE_NODE_ONLY=1` 接收端。
+
+## 三个核心运行单元的部署和数据归属
 
 | 运行单元 | 属性 | 运行位置 | 代码归属 | 自有数据 | 不负责 |
 | --- | --- | --- | --- | --- | --- |
 | MovieMuse Web 控制台 | 主业务应用/控制端 | Unraid Docker 或本机调试服务 | `app/`、`frontend/`、`deploy/unraid-frontend/`（不含 `monitoring/`） | `/data`，正式环境映射到 `/mnt/user/appdata/moviemuse/data` | Windows GPU 计算、宿主稳定性采样 |
-| Windows 算力端 | 可选远程 worker | Windows GPU 主机 | `run_worker.py`、`app/subtitle_service.py`、`app/transcode_service.py`、`deploy/windows-backend/` | Windows 本地 worker 数据和 Whisper 模型 | Web 页面、订阅数据库、Unraid 容器管理 |
+| Windows 算力端 | 可选远程 worker | Windows GPU 主机 | `run_worker.py`、`app/worker/`、`frontend/worker/`、`deploy/windows-backend/` | Windows 本地 worker 数据和 Whisper 模型 | 控制台页面、订阅数据库、Unraid 容器管理 |
 | Unraid 稳定性监控 | 临时诊断工具/观察端 | Unraid 宿主机 | `deploy/unraid-frontend/monitoring/` | `/mnt/user/appdata/moviemuse/monitoring-data` | 业务处理、自动修复、容器或 session 处置 |
 
 这里的“运行单元”按部署位置和进程所有权划分，不表示必须拆成三个仓库。
@@ -23,15 +84,15 @@
 ## Web 控制台
 
 ```text
-app/                         FastAPI 后端、服务层和后端静态资源
-frontend/                    Vue 3 + Vite 控制台源码
+app/controller/              扫描、存储、订阅、元数据、后处理和系统设置
+frontend/src/                Vue 3 + Vite 控制台源码
 deploy/unraid-frontend/      Dockerfile、Compose 和 Unraid 部署说明
 tests/                       后端与业务流程 unittest
 ```
 
 开发顺序：
 
-1. 后端行为先改 `app/`。
+1. 本体业务改 `app/controller/`，共享实现改 `app/shared/`。
 2. UI 先读附近 Vue 文件，复用 `frontend/src/components/ui/` 和 `tokens.css`。
 3. 前端请求统一走 `frontend/src/lib/api.js`。
 4. 本地测试通过后才构建部署产物。
@@ -52,9 +113,8 @@ requirements-windows-worker.lock.txt  Windows 依赖锁定
 
 共享代码例外：
 
-- `app/subtitle_service.py` 和 `app/transcode_service.py` 是控制端本地模式与 Windows worker 共用的实现，不是 worker 私有副本。
-- 修改这两个共享模块时，需要同时考虑控制端的“远程模式不得加载本地模型”边界和 Windows worker 的实际计算行为。
-- `app/postprocess_service.py`、订阅数据库和调度循环仍由 Web 控制端拥有，Windows worker 不直接管理。
+- `app/shared/` 包含字幕执行、路径策略和日志。选择远程计算后，控制端查询状态时不得加载本地模型。
+- `app/controller/postprocess_service.py`、订阅数据库和调度循环由 Web 控制端拥有，Windows Worker 不直接管理。
 
 ## Unraid 稳定性监控
 

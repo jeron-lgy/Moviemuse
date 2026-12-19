@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.worker_update_service import WorkerSoftwareUpdateService, newer_version, version_key
+from app.worker.worker_update_service import WorkerSoftwareUpdateService, newer_version, version_key
 
 
 class WorkerSoftwareUpdateServiceTests(unittest.TestCase):
@@ -50,7 +50,7 @@ class WorkerSoftwareUpdateServiceTests(unittest.TestCase):
                 return FakeResponse()
 
         with tempfile.TemporaryDirectory() as temp_dir, patch(
-            "app.worker_update_service.httpx.Client", FakeClient
+            "app.worker.worker_update_service.httpx.Client", FakeClient
         ):
             service = WorkerSoftwareUpdateService("v2.1.0", Path(temp_dir) / "update.json")
             first = service.check(force=True)

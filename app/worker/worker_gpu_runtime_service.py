@@ -51,7 +51,7 @@ def _path_key(path: Path | str) -> str:
 class WorkerGpuRuntimeService:
     def __init__(self, data_dir: Path, package_root: Path | None = None) -> None:
         self.data_dir = data_dir.resolve()
-        self.package_root = (package_root or Path(__file__).resolve().parent.parent).resolve()
+        self.package_root = (package_root or Path(__file__).resolve().parents[2]).resolve()
         self.runtime_dir = self.data_dir / GPU_RUNTIME_DIRNAME
         self.requirements_path = self.package_root / GPU_REQUIREMENTS_FILENAME
         self.pip_path = self.package_root / "pip.pyz"

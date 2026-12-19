@@ -8,7 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
-from app.subtitle_service import SubtitleSettings
+from app.controller.subtitles import settings as settings_module
+from app.controller.subtitles import status as status_module
+from app.shared import subtitle_runtime as runtime_module
+from app.shared.subtitle_service import SubtitleSettings
 
 
 class WorkerSystemMetricsTests(TestCase):
@@ -36,14 +39,14 @@ class WorkerSystemMetricsTests(TestCase):
 
     def test_controller_reports_reachable_worker_as_waiting_for_pairing(self) -> None:
         with (
-            mock.patch.object(self.main, "backend_url", return_value="http://192.168.2.46:18181"),
+            mock.patch.object(self.main.remote, "backend_url", return_value="http://192.168.2.46:18181"),
             mock.patch.object(
-                self.main,
+                self.main.remote,
                 "remote_get_with_timeout",
                 side_effect=self.main.HTTPException(status_code=401, detail="字幕 API token 不正确"),
             ),
-            mock.patch.object(self.main, "load_subtitle_jobs_cache", return_value={}),
-            mock.patch.object(self.main, "console_settings_payload", return_value={}),
+            mock.patch.object(status_module, "load_subtitle_jobs_cache", return_value={}),
+            mock.patch.object(status_module, "console_settings_payload", return_value={}),
         ):
             status = self.main.subtitle_backend_status()
 
@@ -62,11 +65,11 @@ class WorkerSystemMetricsTests(TestCase):
 
         with (
             mock.patch.object(
-                self.main,
+                settings_module,
                 "load_compute_config",
                 return_value={"subtitle_backend_token": "paired-token"},
             ),
-            mock.patch.object(self.main, "remote_http_client", return_value=context),
+            mock.patch.object(self.main.remote, "remote_http_client", return_value=context),
         ):
             result = self.main.test_subtitle_backend(
                 subtitle_backend_url="http://192.168.2.46:18181",
@@ -199,13 +202,13 @@ class WorkerSystemMetricsTests(TestCase):
             openai_model="deepseek-chat",
         )
         service = SimpleNamespace(settings=current, lock=threading.RLock())
-        previous_service = self.main.subtitle_service
-        self.main.subtitle_service = service
+        previous_service = self.main.subtitle_runtime.subtitle_service
+        self.main.subtitle_runtime.subtitle_service = service
         try:
-            with mock.patch.object(self.main, "load_subtitle_settings", return_value=refreshed):
+            with mock.patch.object(runtime_module, "load_subtitle_settings", return_value=refreshed):
                 changed = self.main.refresh_active_translation_settings(Path(self.temporary.name))
         finally:
-            self.main.subtitle_service = previous_service
+            self.main.subtitle_runtime.subtitle_service = previous_service
 
         self.assertTrue(changed)
         self.assertEqual(current.default_translate_backend, "deepseek")

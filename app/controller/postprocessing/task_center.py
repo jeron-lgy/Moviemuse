@@ -1,0 +1,203 @@
+"""Combine subtitle and postprocessing jobs for the paged task center."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import HTTPException
+
+from ...shared.jobs import job_payload
+from ...shared.runtime import settings
+from ...shared.subtitle_service import load_compute_config
+from ..dependencies import ComputeGateway, ControllerServices
+from ..subtitle_cache import normalize_subtitle_job_items
+
+
+TASK_CENTER_RUNNING_STATUS_KEYS = {"running", "translating"}
+TASK_CENTER_WAITING_STATUS_KEYS = {"queued", "translation_queued"}
+TASK_CENTER_CURRENT_STATUS_KEYS = TASK_CENTER_RUNNING_STATUS_KEYS | TASK_CENTER_WAITING_STATUS_KEYS | {"detached", "failed"}
+TASK_CENTER_HISTORY_STATUS_KEYS = {"completed", "detached", "failed"}
+
+
+def task_center_postprocess_status_key(task: dict[str, Any]) -> str:
+    data = task.get("data") if isinstance(task.get("data"), dict) else {}
+    if str(data.get("qb_state") or "") == "missingFiles":
+        source_trash = data.get("source_trash") if isinstance(data.get("source_trash"), dict) else {}
+        expected_missing = (
+            str(task.get("status") or "") == "completed"
+            or str(source_trash.get("status") or "") in {"moved", "skipped"}
+            or bool(source_trash.get("target"))
+            or bool(data.get("version_id"))
+            or bool(data.get("activation"))
+        )
+        return "detached" if expected_missing else "failed"
+    status = str(task.get("status") or "")
+    if status in {"waiting_worker", "waiting_input", "ready_to_run", "created"}:
+        return "queued"
+    if status in {"dispatching", "sent_to_worker", "transcoding", "worker_done", "transcode_validating"}:
+        return "running"
+    if status in {"subtitle_processing", "subtitle_validating", "transcode_done"}:
+        return "translating"
+    if status == "completed":
+        return "completed"
+    if status in {"failed", "ignored", "conflict", "expired"}:
+        return "failed"
+    return "queued"
+
+
+def task_center_subtitle_status_key(job: dict[str, Any]) -> str:
+    status = str(job.get("status") or "queued")
+    if status == "translating" and "等待翻译字幕" in str(job.get("message") or ""):
+        return "translation_queued"
+    return status
+
+
+def task_center_subtitle_job_time(job: dict[str, Any]) -> float:
+    try:
+        return float(job.get("updated_at") or job.get("finished_at") or job.get("created_at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def task_center_subtitle_status_rank(job: dict[str, Any]) -> tuple[int, float]:
+    status = str(job.get("status") or "queued")
+    rank = 3 if status in {"queued", "running", "translating"} else 2 if status == "completed" else 1 if status == "failed" else 0
+    return rank, task_center_subtitle_job_time(job)
+
+
+def coalesce_task_center_subtitle_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, dict[str, Any]] = {}
+    for job in jobs:
+        path = str(job.get("video_path") or "").strip().replace("\\", "/").lower()
+        key = path or f"id:{job.get('id') or ''}"
+        current = grouped.get(key)
+        if current is None or task_center_subtitle_status_rank(job) > task_center_subtitle_status_rank(current):
+            grouped[key] = job
+    return list(grouped.values())
+
+
+def task_center_item(source_type: str, raw: dict[str, Any]) -> dict[str, Any]:
+    if source_type == "subtitle":
+        status_key = task_center_subtitle_status_key(raw)
+        sort_time = task_center_subtitle_job_time(raw)
+    else:
+        status_key = task_center_postprocess_status_key(raw)
+        try:
+            sort_time = float(raw.get("updated_at") or raw.get("created_at") or 0)
+        except (TypeError, ValueError):
+            sort_time = 0.0
+    return {
+        "source_type": source_type,
+        "status_key": status_key,
+        "sort_time": sort_time,
+        "raw": raw,
+    }
+
+
+@dataclass(frozen=True)
+class TaskCenter:
+    services: ControllerServices
+    compute: ComputeGateway
+
+    def postprocess_page_payload(self) -> dict[str, Any]:
+        post = self.services.postprocess()
+        tasks = post.list_tasks(limit=200)
+        qb_rows = {row["task_id"]: row for row in post.list_qb_torrents(limit=500)}
+        settings_payload = post.get_settings()
+        worker_status = self.compute.status()
+        _, _, data_dir = settings()
+        compute_config = load_compute_config(data_dir)
+        waiting_count = sum(1 for task in tasks if task.get("status") == "waiting_worker")
+        ready_count = sum(1 for task in tasks if task.get("status") == "ready_to_run")
+        transcode_running_statuses = {
+            "sent_to_worker",
+            "transcoding",
+            "worker_done",
+            "transcode_validating",
+            "subtitle_processing",
+            "subtitle_validating",
+            "downloading",
+        }
+        transcode_waiting_statuses = {"waiting_worker", "ready_to_run", "created"}
+        transcode_failed_statuses = {"failed", "ignored", "conflict", "expired"}
+        return {
+            "tasks": tasks,
+            "qb_torrents": qb_rows,
+            "postprocess_settings": settings_payload,
+            "compute_config": compute_config,
+            "worker_status": worker_status,
+            "waiting_count": waiting_count,
+            "ready_count": ready_count,
+            "transcode_waiting_count": sum(1 for task in tasks if str(task.get("status") or "") in transcode_waiting_statuses),
+            "transcode_running_count": sum(1 for task in tasks if str(task.get("status") or "") in transcode_running_statuses),
+            "transcode_failed_count": sum(1 for task in tasks if str(task.get("status") or "") in transcode_failed_statuses),
+            "transcode_completed_count": sum(1 for task in tasks if str(task.get("status") or "") == "completed"),
+        }
+
+    def api_task_center(
+        self,
+        scope: str = "current",
+        category: str = "all",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, object]:
+        normalized_scope = "history" if str(scope or "").lower() == "history" else "current"
+        normalized_category = str(category or "all").lower()
+        if normalized_category not in {"all", "running", "waiting", "detached", "failed", "completed"}:
+            raise HTTPException(status_code=400, detail="不支持的任务状态筛选")
+        safe_page_size = max(1, min(100, int(page_size or 20)))
+
+        post = self.services.postprocess()
+        postprocess_items = [task_center_item("postprocess", task) for task in post.list_tasks(limit=None)]
+        if self.compute.backend_url():
+            subtitle_payload = self.compute.subtitle_jobs(limit=0)
+            subtitle_jobs = normalize_subtitle_job_items(subtitle_payload.get("jobs"))
+        else:
+            subtitle_jobs = [job_payload(job) for job in self.compute.subtitles().list_jobs()]
+        subtitle_items = [
+            task_center_item("subtitle", job)
+            for job in coalesce_task_center_subtitle_jobs(subtitle_jobs)
+        ]
+        all_items = sorted(postprocess_items + subtitle_items, key=lambda item: float(item["sort_time"]), reverse=True)
+
+        counts = {
+            "current": sum(1 for item in all_items if item["status_key"] in TASK_CENTER_CURRENT_STATUS_KEYS),
+            "history": sum(1 for item in all_items if item["status_key"] in TASK_CENTER_HISTORY_STATUS_KEYS),
+            "running": sum(1 for item in all_items if item["status_key"] in TASK_CENTER_RUNNING_STATUS_KEYS),
+            "waiting": sum(1 for item in all_items if item["status_key"] in TASK_CENTER_WAITING_STATUS_KEYS),
+            "detached": sum(1 for item in all_items if item["status_key"] == "detached"),
+            "failed": sum(1 for item in all_items if item["status_key"] == "failed"),
+            "completed": sum(1 for item in all_items if item["status_key"] == "completed"),
+            "total": len(all_items),
+        }
+
+        if normalized_scope == "history":
+            filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_HISTORY_STATUS_KEYS]
+        elif normalized_category == "all":
+            filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_CURRENT_STATUS_KEYS]
+        elif normalized_category == "running":
+            filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_RUNNING_STATUS_KEYS]
+        elif normalized_category == "waiting":
+            filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_WAITING_STATUS_KEYS]
+        else:
+            filtered = [item for item in all_items if item["status_key"] == normalized_category]
+
+        total = len(filtered)
+        page_count = max(1, (total + safe_page_size - 1) // safe_page_size)
+        safe_page = max(1, min(page_count, int(page or 1)))
+        start = (safe_page - 1) * safe_page_size
+        return {
+            "items": filtered[start : start + safe_page_size],
+            "counts": counts,
+            "pagination": {
+                "page": safe_page,
+                "page_size": safe_page_size,
+                "page_count": page_count,
+                "total": total,
+                "start": start + 1 if total else 0,
+                "end": min(start + safe_page_size, total),
+            },
+            "settings": post.get_settings(),
+            "worker_status": self.compute.status(),
+        }

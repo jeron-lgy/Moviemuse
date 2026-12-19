@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from .log_service import append_json_log
+from ..shared.log_service import append_json_log
 
 
 DEFAULT_POSTPROCESS_DOWNLOAD_DIR = "/media/downloads"

@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from app.subtitle_service import (
+from app.shared.subtitle_service import (
     SubtitleJob,
     SubtitleSegment,
     SubtitleService,

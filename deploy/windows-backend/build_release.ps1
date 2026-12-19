@@ -117,8 +117,8 @@ if ($LASTEXITCODE -ne 0 -or $appFiles.Count -eq 0) {
 foreach ($relativePath in $appFiles) {
     Copy-ReleaseFile $relativePath
 }
-if ($appFiles -notcontains "app/worker_service.py") {
-    Copy-ReleaseFile "app/worker_service.py"
+if ($appFiles -notcontains "app/worker/worker_service.py") {
+    Copy-ReleaseFile "app/worker/worker_service.py"
 }
 
 $workerFrontendRoot = Join-Path $repoRoot "frontend"

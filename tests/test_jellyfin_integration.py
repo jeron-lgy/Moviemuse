@@ -22,7 +22,7 @@ class JellyfinIntegrationTest(unittest.TestCase):
         main.postprocess_service = None
         main.subscription_service = None
         main.system_settings_service = None
-        main.subtitle_service = None
+        main.subtitle_runtime.subtitle_service = None
         main.app_log_service = None
         with main.transcode_jobs_lock:
             main.transcode_jobs.clear()
@@ -46,8 +46,8 @@ class JellyfinIntegrationTest(unittest.TestCase):
             ],
         }
 
-        with patch.object(self.main, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
-            patch.object(self.main, "fetch_jellyfin_item", return_value=item):
+        with patch.object(self.main.jellyfin, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
+            patch.object(self.main.jellyfin, "fetch_jellyfin_item", return_value=item):
             media = self.main.resolve_jellyfin_media(request)
 
         self.assertEqual(media["path"], "/media/ABF-358.mkv")
@@ -65,7 +65,7 @@ class JellyfinIntegrationTest(unittest.TestCase):
         })
         request = self.main.JellyfinIntegrationRequest(item_id="jf-known", title="SNOS-250")
 
-        with patch.object(self.main, "fetch_jellyfin_item", side_effect=AssertionError("Jellyfin API should not be called")):
+        with patch.object(self.main.jellyfin, "fetch_jellyfin_item", side_effect=AssertionError("Jellyfin API should not be called")):
             media = self.main.resolve_jellyfin_media(request)
 
         self.assertEqual(media["source"], "subscription_db")
