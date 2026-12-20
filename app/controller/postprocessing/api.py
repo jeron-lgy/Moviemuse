@@ -15,8 +15,11 @@ from ..postprocess_service import WorkerCapacityFull
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions.wash import WashRequests
 from ..subtitle_cache import subtitle_job_from_result
-from ..worker_results import guarded_activation, accepts_transcode_result, postprocess_task_is_terminal, request_task_stop, transcode_attempt
-from . import repairs
+from ..worker_results import (
+    accepts_transcode_result, cancel_review_attempt, finish_task_stop, guarded_activation,
+    postprocess_task_is_terminal, request_task_stop, same_execution_mode, transcode_attempt, worker_online, worker_snapshot,
+)
+from . import repairs, storage
 from .queue import TaskQueue, effective_postprocess_worker_limit
 
 
@@ -46,6 +49,12 @@ class PostprocessAPI:
     task_queue: TaskQueue
     validate_and_activate_postprocess_task: Callable[..., dict[str, Any]]
     wash_requests: WashRequests
+
+    def api_storage_report(self) -> dict[str, Any]:
+        return storage.storage_report(self.services.postprocess(), self.compute)
+
+    def api_storage_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return storage.storage_action(self.services.postprocess(), self.compute, payload)
 
     def api_postprocess_tasks(self, status: str | None = None, limit: int = 200) -> dict[str, object]:
         statuses = [item.strip() for item in str(status or "").split(",") if item.strip()]
@@ -202,6 +211,28 @@ class PostprocessAPI:
         post.add_event(task_id, "info", "task_cancelled", "用户手动取消后处理任务", {"previous_status": task.get("status", "")})
         return {"status": updated["status"], "task": updated, "worker_cancel_confirmed": True}
 
+    def api_confirm_transcode_stopped(self, task_id: str, payload: dict[str, Any]) -> dict[str, object]:
+        post = self.services.postprocess()
+        task = post.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="后处理任务不存在")
+        attempt = cancel_review_attempt(task)
+        if (not attempt or payload.get("job_id") != attempt or payload.get("confirmed") is not True
+                or not same_execution_mode(task, self.compute)):
+            raise HTTPException(status_code=409, detail="请核对此次转码，刷新后确认")
+        status = self.compute.status()
+        if not worker_online(status):
+            raise HTTPException(status_code=409, detail="算力端离线，无法核对当前执行清单")
+        jobs, complete = worker_snapshot(self.compute, status)
+        if not complete or any((job.get("id") or job.get("job_id")) == attempt for job in jobs):
+            raise HTTPException(status_code=409, detail="执行清单不完整或任务仍存在，请重试取消")
+        updated = finish_task_stop(post, task, "manual")
+        if updated["status"] == "ignored" and updated["error_code"] == "user_cancelled":
+            if task.get("torrent_hash"):
+                post.update_qb_torrent(task["torrent_hash"], status="ignored")
+            self.wash_requests.sync_wash_status_for_postprocess_task(task, "cancelled", "用户确认转码已停止")
+        return {"status": updated["status"], "task": updated, "confirmation": "manual", "job_id": attempt}
+
     def api_delete_postprocess_task(self, task_id: str) -> dict[str, object]:
         post = self.services.postprocess()
         task = post.get_task(task_id)
@@ -355,11 +386,14 @@ class PostprocessAPI:
         return self.task_queue.run_selected_postprocess_tasks([str(item) for item in task_ids if str(item or "").strip()])
 
     def register_routes(self, app: FastAPI) -> None:
+        app.add_api_route("/api/postprocess/storage", self.api_storage_report, methods=["GET"])
+        app.add_api_route("/api/postprocess/storage", self.api_storage_action, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks", self.api_postprocess_tasks, methods=["GET"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/events", self.api_postprocess_task_events, methods=["GET"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/run", self.task_queue.api_run_postprocess_task, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/retry", self.api_retry_postprocess_task, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/cancel", self.api_cancel_postprocess_task, methods=["POST"])
+        app.add_api_route("/api/postprocess/tasks/{task_id}/confirm-stopped", self.api_confirm_transcode_stopped, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks/{task_id}", self.api_delete_postprocess_task, methods=["DELETE"])
         app.add_api_route(
             "/api/postprocess/tasks/{task_id}/worker-done", self.api_postprocess_worker_done,

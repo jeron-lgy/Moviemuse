@@ -12,7 +12,7 @@ from ...shared.runtime import settings
 from ...shared.subtitle_service import load_compute_config
 from ..dependencies import ComputeGateway, ControllerServices
 from ..postprocess_service import TERMINAL_TASK_STATUSES
-from ..worker_results import transcode_attempt
+from ..worker_results import cancel_review_attempt, transcode_attempt
 from ..subtitle_cache import normalize_subtitle_job_items
 from .queue import RUNNABLE_POSTPROCESS_STATUSES
 from .repairs import RETRYABLE_ERRORS
@@ -31,7 +31,7 @@ def task_center_postprocess_status_key(task: dict[str, Any]) -> str:
     if task.get("status") == "ignored" and task.get("error_code") == "user_cancelled":
         return "cancelled"
     if task.get("status") == "cancel_pending":
-        return "running"
+        return "queued" if task.get("error_code") == "worker_cancel_review" else "running"
     if str(data.get("qb_state") or "") == "missingFiles":
         source_trash = data.get("source_trash") if isinstance(data.get("source_trash"), dict) else {}
         expected_missing = (
@@ -115,6 +115,7 @@ def task_center_item(source_type: str, raw: dict[str, Any]) -> dict[str, Any]:
         "can_cancel_transcode": source_type == "postprocess" and status in {
             "dispatching", "sent_to_worker", "transcoding", "cancel_pending"
         } and bool(transcode_attempt(raw)),
+        "cancel_review_job_id": cancel_review_attempt(raw) if source_type == "postprocess" else "",
         "cancel_before_delete": active,
         "sort_time": sort_time,
         "raw": raw,

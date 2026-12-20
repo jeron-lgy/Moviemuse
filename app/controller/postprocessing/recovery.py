@@ -10,12 +10,12 @@ from typing import Any, Callable
 
 from fastapi import HTTPException
 
-from ...shared.transcode import transcode_jobs_payload
 from ..dependencies import ComputeGateway, ControllerServices
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions.wash import WashRequests
 from ..worker_results import (
-    WORKER_ACTIVE_TASK_STATUSES,
+    observe_unconfirmed_stop,
+    worker_snapshot,
     VALIDATION_STATES,
     guarded_activation,
     local_step_active,
@@ -37,13 +37,6 @@ from .queue import TaskQueue
 
 TRANSCODE_STATES = ["sent_to_worker", "transcoding"]
 INTERRUPTIBLE_STATES = sorted(VALIDATION_STATES | {"dispatching"})
-
-
-def _snapshot_complete(items: Any, total: Any) -> bool:
-    if not isinstance(items, list) or not isinstance(total, int) or total != len(items):
-        return False
-    ids = {str(item.get("id") or item.get("job_id") or "") for item in items if isinstance(item, dict)}
-    return "" not in ids and len(ids) == total
 
 
 def _guard(task: dict[str, Any]) -> dict[str, Any]:
@@ -170,44 +163,38 @@ class TaskRecovery:
             self.refresh_worker_queue_readiness(status)
             self.poll_subtitles(status)
 
-    def _worker_snapshot(self, status: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
-        info = status.get("transcode_jobs") or {}
-        items = info.get("items") if isinstance(info, dict) else None
-        if _snapshot_complete(items, info.get("total") if isinstance(info, dict) else None):
-            return items, True
-        if not self.compute.backend_url():
-            local = transcode_jobs_payload()
-            return local, True
-        payload, error = self.compute.get_safe("/api/transcode/jobs?limit=0")
-        if not error and isinstance(payload, dict) and _snapshot_complete(payload.get("jobs"), payload.get("total")):
-            return payload["jobs"], True
-        # Partial status can confirm presence, never absence.
-        return [job for job in (items or []) if isinstance(job, dict)], False
-
     def worker_transcode_jobs(self, worker_status: dict[str, Any]) -> list[dict[str, Any]]:
-        return self._worker_snapshot(worker_status)[0]
+        return worker_snapshot(self.compute, worker_status)[0]
 
     def sync_worker(self, status: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         post = self.services.postprocess()
-        if worker_online(status):
-            for task in post.list_tasks(statuses=["cancel_pending"], limit=None):
-                try:
-                    updated = request_task_stop(post, self.compute, task)
-                except HTTPException as exc:
-                    if exc.status_code == 409:
-                        continue
-                    raise
-                if updated["status"] == "ignored" and updated["error_code"] == "user_cancelled":
-                    if task.get("torrent_hash"):
-                        post.update_qb_torrent(task["torrent_hash"], status="ignored")
-                    self.wash_requests.sync_wash_status_for_postprocess_task(task, "cancelled", "用户手动取消后处理任务")
+        pending = post.list_tasks(statuses=["cancel_pending"], limit=None)
+        snapshot = None
+        online = worker_online(status)
+        if pending and online:
+            snapshot = worker_snapshot(self.compute, status)
+        for task in pending:
+            try:
+                if not online:
+                    if (task["data"].get("worker_sync") or {}).get("state") in {"cancel_missing", "cancel_unconfirmed"}:
+                        observe_unconfirmed_stop(post, task)
+                    continue
+                updated = request_task_stop(post, self.compute, task, snapshot=snapshot)
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    continue
+                raise
+            if updated["status"] == "ignored" and updated["error_code"] == "user_cancelled":
+                if task.get("torrent_hash"):
+                    post.update_qb_torrent(task["torrent_hash"], status="ignored")
+                self.wash_requests.sync_wash_status_for_postprocess_task(task, "cancelled", "用户手动取消后处理任务")
         if not post.list_tasks(statuses=TRANSCODE_STATES, limit=1):
             return [], []
-        if not worker_online(status):
+        if not online:
             for task in post.list_tasks(statuses=TRANSCODE_STATES, limit=None):
                 self._observe(task, "offline", "算力端断线，保留当前任务等待重连")
             return [], []
-        snapshot = self._worker_snapshot(status)
+        snapshot = snapshot or worker_snapshot(self.compute, status)
         return (self.recover_finished_worker_jobs(status, snapshot),
                 self.recover_missing_worker_jobs(status, snapshot))
 
@@ -311,7 +298,7 @@ class TaskRecovery:
     def recover_missing_worker_jobs(self, worker_status: dict[str, Any], snapshot=None) -> list[dict[str, Any]]:
         if not worker_online(worker_status):
             return []
-        jobs, complete = snapshot if snapshot is not None else self._worker_snapshot(worker_status)
+        jobs, complete = snapshot if snapshot is not None else worker_snapshot(self.compute, worker_status)
         grace = max(10, int(os.getenv("POSTPROCESS_WORKER_MISSING_GRACE_SECONDS", "60")))
         post = self.services.postprocess()
         recovered = []
@@ -338,7 +325,7 @@ class TaskRecovery:
                 continue
             if now - since < grace:
                 continue
-            # The worker may have finished just before losing its in-memory registry.
+            # A recovered snapshot may predate the dispatch or its completion.
             # File presence alone proves neither success nor safety to overwrite it.
             if task.get("output_path") and Path(task["output_path"]).is_file():
                 message = "算力端任务记录已丢失，但输出文件已存在，请核对成品后再重试"
@@ -346,6 +333,14 @@ class TaskRecovery:
                                     error_message=message, data={"worker_sync": {}}):
                     post.add_event(task["id"], "warning", "worker_output_unconfirmed", message, {"worker_job_id": attempt})
                     recovered.append({"task_id": task["id"], "status": "failed", "reason": "output_unconfirmed"})
+                continue
+            storage = (worker_status.get("transcode_jobs") or {}).get("storage") or {}
+            if storage.get("history_complete") is False:
+                message = "算力端恢复过任务库，无法核实本次执行，请核对文件后手动重试"
+                if post.update_task(task["id"], **_guard(task), status="failed", error_code="worker_history_uncertain",
+                                    error_message=message, data={"worker_sync": {}}):
+                    post.add_event(task["id"], "warning", "worker_history_uncertain", message, {"worker_job_id": attempt})
+                    recovered.append({"task_id": task["id"], "status": "failed", "reason": "history_uncertain"})
                 continue
             if not post.update_task(
                 task["id"], **_guard(task), status="ready_to_run", error_code="worker_job_missing",
@@ -359,4 +354,4 @@ class TaskRecovery:
         return recovered
 
     def active_postprocess_worker_count(self) -> int:
-        return len(self.services.postprocess().list_tasks(statuses=sorted(WORKER_ACTIVE_TASK_STATUSES), limit=500))
+        return self.services.postprocess().active_worker_count()

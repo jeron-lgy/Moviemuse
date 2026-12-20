@@ -112,6 +112,41 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.activate.assert_not_called()
         self.compute.post.assert_not_called()
 
+    def test_storage_history_gap_does_not_automatically_resend(self):
+        task_id = self.task(worker_job_id="job", worker_sync={"state": "missing", "since": 1})
+        status = self.snapshot()
+        status["transcode_jobs"]["storage"] = {"status": "restored", "history_complete": False}
+        self.recovery.sync_worker(status)
+        self.assertEqual(self.post.get_task(task_id)["error_code"], "worker_history_uncertain")
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 0)
+        self.compute.post.assert_not_called()
+
+    def test_review_works_offline_and_never_activates_or_deletes_existing_product(self):
+        task_id = self.task(worker_job_id="job", worker_sync={"state": "missing", "since": 1})
+        self.output.write_bytes(b"unconfirmed")
+        self.recovery.sync_worker(self.snapshot())
+        self.compute.get.side_effect = HTTPException(status_code=502, detail="offline")
+        report = self.api.api_storage_report()
+        self.assertEqual(report["database"]["status"], "unavailable")
+        item, = report["products"]
+        payload = {"scope": "controller", "task_id": task_id, "job_id": "job",
+                   "stamp": item["output"]["stamp"], "action": "verify"}
+        self.assertFalse(self.api.api_storage_action(payload)["ok"])
+        for change in [{"action": "clean", "confirmed": True}, {"action": "keep"},
+                       {"action": "keep", "confirmed": True, "job_id": "old"}]:
+            with self.assertRaises(HTTPException):
+                self.api.api_storage_action({**payload, **change})
+        keep = {**payload, "action": "keep", "confirmed": True}
+        self.assertEqual(self.api.api_storage_action(keep)["status"], "kept")
+        self.assertEqual(self.api.api_storage_report()["products"], [])
+        self.assertEqual(self.output.read_bytes(), b"unconfirmed")
+        self.assertEqual(self.post.get_task(task_id)["status"], "failed")
+        self.output.write_bytes(b"different version")
+        self.assertEqual(len(self.api.api_storage_report()["products"]), 1)
+        with self.assertRaises(HTTPException):
+            self.api.api_storage_action(keep)
+        self.activate.assert_not_called()
+
     def test_reappearance_resets_absence_and_does_not_redispatch(self):
         task_id = self.task(worker_job_id="job", worker_sync={"state": "missing", "since": 1})
         self.recovery.sync_worker(self.snapshot({"id": "job", "status": "queued"}))

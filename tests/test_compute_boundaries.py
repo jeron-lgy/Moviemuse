@@ -99,7 +99,7 @@ class ComputeBoundaryTests(TestCase):
             patch.object(transcode, "transcode_ffmpeg_command", side_effect=command),
             patch.object(transcode, "run_ffprobe", return_value=probe),
             patch.object(transcode, "copy_transcode_output_timestamps", return_value={}),
-            patch.object(transcode.subprocess, "Popen", return_value=process),
+            patch.object(transcode, "_launch_ffmpeg", return_value=process),
             patch.object(transcode.httpx, "Client") as transport,
         ):
             transcode.run_transcode_job_background("j1", local)
@@ -118,7 +118,7 @@ class ComputeBoundaryTests(TestCase):
         transcode.transcode_jobs["j"] = {"id": "j", "task_id": "t", "status": "queued"}
         result = transcode.cancel_transcode_job("j", "t")
         self.assertEqual(result["status"], "cancelled")
-        with patch.object(transcode.subprocess, "Popen") as spawn:
+        with patch.object(transcode, "_launch_ffmpeg") as spawn:
             transcode.run_transcode_job_background("j", Mock())
             spawn.assert_not_called()
 

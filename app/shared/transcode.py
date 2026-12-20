@@ -7,10 +7,12 @@ import logging
 import os
 import queue
 import sqlite3
+from contextlib import contextmanager
 import subprocess
 import threading
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,11 +31,13 @@ from .ffmpeg import (
     transcode_progress_message,
 )
 from .jobs import prune_finished_job_registry
+from .metrics import worker_safe_concurrency_limits
 from .path_policy import require_path_within
 from .runtime import WINDOWS_CREATE_NO_WINDOW, settings
 from .subtitle_service import load_subtitle_settings, map_remote_path
 from .transcode_output import check_video_streams, file_identity, publish_output, stage_command, staging_path
 from .transcode_store import TERMINAL, TranscodeStore
+from .transcode_storage import StorageError, check_recorded_output, check_space, inspect_artifact, inspect_file, volume_status
 
 
 LocalResultHandler = Callable[[str, dict[str, Any]], None]
@@ -47,28 +51,124 @@ def postprocess_callback_headers(job: dict[str, Any] | None) -> dict[str, str]:
 transcode_jobs: dict[str, dict[str, Any]] = {}
 transcode_jobs_lock = threading.RLock()
 # Process handles never enter the JSON registry. Only stop a child owned by this runtime.
-_transcode_processes: dict[str, subprocess.Popen] = {}
+_transcode_processes: dict[str, Any] = {}
+# All three collections are protected by transcode_jobs_lock. A reservation covers
+# preparation, child execution and publication, but not a slow controller callback.
+_waiting: dict[str, LocalResultHandler] = {}
+_executing: set[str] = set()
 
 
 _store: TranscodeStore | None = None
 _last_checkpoint: dict[str, float] = {}
+_storage_unavailable = False
+
+
+def start_transcode_storage() -> None:
+    global _storage_unavailable
+    try:
+        initialize_transcode_jobs()
+    except (OSError, sqlite3.Error):
+        _storage_unavailable = True
+        logging.getLogger(__name__).exception("转码任务库暂不可用，暂停转码接单，保留其他服务")
 
 
 def initialize_transcode_jobs() -> TranscodeStore:
-    global _store
-    data_dir = settings()[2]
+    global _store, _storage_unavailable
+    data_dir = settings()[2].absolute()
     with transcode_jobs_lock:
-        if _store is None or _store.path.parent != data_dir:
+        if _storage_unavailable and _store is not None and _store.path.parent == data_dir:
+            # Reloading receipts while a child owns a path would mark live work interrupted.
+            if (_executing or _waiting or _transcode_processes
+                    or any(job["status"] not in TERMINAL for job in transcode_jobs.values())):
+                raise sqlite3.OperationalError("等待运行中的任务停止后再恢复任务库")
+        if _store is None or _store.path.parent != data_dir or _storage_unavailable:
             store = TranscodeStore(data_dir)
             restored = store.restore()
             transcode_jobs.clear()
             transcode_jobs.update(restored)
             _last_checkpoint.clear()
+            _waiting.clear()
             _store = store
+        _storage_unavailable = False
         return _store
 
 
+@contextmanager
+def _storage_access():
+    global _storage_unavailable
+    try:
+        yield initialize_transcode_jobs()
+    except (sqlite3.Error, OSError) as exc:
+        if isinstance(exc, sqlite3.Error):
+            _storage_unavailable = True
+        raise HTTPException(status_code=503, detail="转码任务库或文件不可用，请检查磁盘、权限和锁定状态") from exc
+
+
+def _artifact_busy(record: dict[str, Any]) -> bool:
+    key = record["id"]
+    with transcode_jobs_lock:
+        if key in _executing or key in _waiting or key in _transcode_processes:
+            return True
+        paths = {Path(record["temporary_path"]), Path(record["output_path"])}
+        return any(job.get("status") not in TERMINAL and (
+            job.get("id") == key or any(Path(job.get(field) or "") in paths
+                                        for field in ("temporary_path", "output_path", "input_path"))
+        ) for job in transcode_jobs.values())
+
+
+def transcode_storage_report() -> dict[str, Any]:
+    with _storage_access() as store:
+        roots = load_subtitle_settings(store.path.parent).allowed_media_dirs
+        artifacts = [inspect_artifact(row, roots, _artifact_busy(row)) for row in store.artifacts()]
+        for item in artifacts:
+            item["artifact_id"] = Path(item["temporary_path"]).name
+        artifacts = [item for item in artifacts if item["temporary"]["state"] != "missing"
+                     or item["output"]["state"] != "missing"]
+        return {
+            "database": dict(store.health),
+            "volumes": [volume_status(store.path.parent, data=True), *(volume_status(root) for root in roots)],
+            "artifacts": artifacts,
+            "temporary_bytes": sum(item["temporary"].get("size", 0) for item in artifacts),
+        }
+
+
+def manage_transcode_artifact(payload: dict[str, Any]) -> dict[str, Any]:
+    action = payload.get("action")
+    if action not in ("clean", "verify", "keep") or (action != "verify" and payload.get("confirmed") is not True):
+        raise HTTPException(status_code=400, detail="需要明确确认本次文件操作")
+    with _storage_access() as store:
+        roots = load_subtitle_settings(store.path.parent).allowed_media_dirs
+        record = next((row for row in store.artifacts()
+                       if row["id"] == payload.get("job_id") and row["task_id"] == payload.get("task_id")
+                       and Path(row["temporary_path"]).name == payload.get("artifact_id")), None)
+        if not record:
+            raise HTTPException(status_code=404, detail="未找到对应的异常文件记录")
+        with transcode_jobs_lock:
+            item = inspect_artifact(record, roots, _artifact_busy(record))
+            selected = item["temporary" if action == "clean" else "output"]
+            if (item["busy"] or not selected.get("stamp") or selected["stamp"] != payload.get("stamp")):
+                raise HTTPException(status_code=409, detail="任务仍在执行或文件已变化，请刷新后核对")
+            if action == "clean":
+                if not item["can_clean"]:
+                    raise HTTPException(status_code=409, detail="无法确认临时文件归属，拒绝清理")
+                temporary = Path(record["temporary_path"])
+                # Recheck after probing the destination, which can block on a remote share.
+                if inspect_file(temporary, roots) != selected:
+                    raise HTTPException(status_code=409, detail="临时文件已变化，请重新核对")
+                temporary.unlink()
+                if item["output"]["state"] == "missing":
+                    store.forget_artifact(record["temporary_path"])
+                return {"status": "cleaned", "bytes": selected["size"]}
+            if action == "keep":
+                if item["temporary"]["state"] != "missing":
+                    raise HTTPException(status_code=409, detail="请先核对该任务的临时文件")
+                store.forget_artifact(record["temporary_path"])
+                return {"status": "kept"}
+        return check_recorded_output(record, roots)
+
+
 def _checkpoint(job: dict[str, Any], *, force: bool = False, required: bool = False) -> None:
+    global _storage_unavailable
     key = job["id"]
     if _store is None or key not in _last_checkpoint:
         return
@@ -77,7 +177,11 @@ def _checkpoint(job: dict[str, Any], *, force: bool = False, required: bool = Fa
         return
     try:
         _store.save(job)
-    except Exception:
+        _store.health["write_failed"] = False
+    except Exception as exc:
+        if isinstance(exc, sqlite3.Error):
+            _storage_unavailable = True
+        _store.health["write_failed"] = True
         if required:
             raise
         # Never prevent an attempted stop, or turn an already published file into a failure.
@@ -89,7 +193,15 @@ def public_transcode_job(job: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in job.items() if k not in {"callback_token", "callback_url", "publication"}}
 
 
-def _stop_process(process: subprocess.Popen) -> None:
+def _launch_ffmpeg(command: list[str]):
+    if os.name == "nt":
+        from .windows_encoder import WindowsEncoder
+        return WindowsEncoder(command)
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, creationflags=WINDOWS_CREATE_NO_WINDOW)
+
+
+def _stop_process(process) -> None:
     if process.poll() is None:
         try:
             process.terminate()
@@ -112,6 +224,7 @@ def cancel_transcode_job(job_id: str, task_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=409, detail="转码任务归属不匹配")
         if job["status"] in {"cancelled", "failed", "worker_done"}:
             return {**identity, "status": job["status"]}
+        _waiting.pop(job_id, None)
         process = _transcode_processes.get(job_id)
         job.update(status="cancelling", message="正在终止转码", updated_at=time.time())
         _checkpoint(job, force=True)
@@ -145,6 +258,22 @@ def transcode_jobs_payload(limit: int | None = None) -> list[dict[str, Any]]:
         return json.loads(json.dumps([public_transcode_job(job) for job in jobs], ensure_ascii=False))
 
 
+def transcode_inventory() -> dict[str, Any]:
+    """Report receipt and live child IDs from one instant, without exposing PIDs."""
+    with transcode_jobs_lock:
+        jobs = transcode_jobs_payload()
+        live = [key for key, child in _transcode_processes.items() if child.poll() is None]
+        active = {job["id"] for job in jobs if job.get("status") in {"queued", "running", "cancelling"}}
+        inventory = {"jobs": jobs, "total": len(jobs), "active": len(active.union(live))}
+        if _storage_unavailable:
+            inventory["storage"] = {"status": "unavailable", "history_complete": False}
+        elif _store and _store.path.parent == settings()[2].absolute():
+            inventory["storage"] = dict(_store.health)
+        if live:
+            inventory["process_job_ids"] = live
+        return inventory
+
+
 def set_transcode_job(job_id: str, **fields: Any) -> dict[str, Any]:
     with transcode_jobs_lock:
         job = transcode_jobs.get(job_id)
@@ -160,6 +289,7 @@ def set_transcode_job(job_id: str, **fields: Any) -> dict[str, Any]:
 
 
 def create_transcode_job(payload: dict[str, Any], *, on_local_result: LocalResultHandler, start: bool = True) -> dict[str, Any]:
+    global _storage_unavailable
     payload = normalize_transcode_settings_payload(payload)
     input_path = str(payload.get("input_path") or payload.get("video_path") or "").strip()
     output_path = str(payload.get("output_path") or "").strip()
@@ -236,6 +366,7 @@ def create_transcode_job(payload: dict[str, Any], *, on_local_result: LocalResul
         try:
             store = initialize_transcode_jobs()
         except (OSError, sqlite3.Error) as exc:
+            _storage_unavailable = True
             raise HTTPException(status_code=503, detail="接收端任务存储不可用") from exc
         existing = transcode_jobs.get(job_id)
         if existing:
@@ -251,7 +382,11 @@ def create_transcode_job(payload: dict[str, Any], *, on_local_result: LocalResul
         removed = transcode_jobs.keys() - pending.keys()
         try:
             store.save(job, removed)
+            store.health["write_failed"] = False
         except Exception as exc:
+            if isinstance(exc, sqlite3.Error):
+                _storage_unavailable = True
+            store.health["write_failed"] = True
             raise HTTPException(status_code=503, detail="无法保存转码任务，未启动 FFmpeg") from exc
         for key in removed:
             transcode_jobs.pop(key)
@@ -263,8 +398,36 @@ def create_transcode_job(payload: dict[str, Any], *, on_local_result: LocalResul
     return transcode_job_snapshot(job_id)
 
 
+@lru_cache(maxsize=1)
+def _encoder_limit() -> int:
+    # Only the local hardware determines this ceiling. Remote settings cannot raise it.
+    return max(1, int(worker_safe_concurrency_limits()["transcode"]))
+
+
+def _drain_locked(limit: int) -> None:
+    while _waiting and len(_executing) < limit:
+        key = next(iter(_waiting))
+        callback = _waiting.pop(key)
+        if transcode_jobs.get(key, {}).get("status") != "queued":
+            continue
+        _executing.add(key)
+        try:
+            threading.Thread(target=run_transcode_job_background, args=(key, callback), daemon=True).start()
+        except RuntimeError as exc:
+            _executing.discard(key)
+            set_transcode_job(key, status="failed", error=str(exc), message="转码线程启动失败", finished_at=time.time())
+
+
 def start_transcode_job(job_id: str, on_local_result: LocalResultHandler) -> None:
-    threading.Thread(target=run_transcode_job_background, args=(job_id, on_local_result), daemon=True).start()
+    limit = _encoder_limit()
+    with transcode_jobs_lock:
+        job = transcode_jobs.get(job_id)
+        if not job or job["status"] != "queued" or job_id in _executing or job_id in _waiting:
+            return
+        _waiting[job_id] = on_local_result
+        if len(_executing) >= limit:
+            job["message"] = "接收端转码并发已满，等待执行"
+        _drain_locked(limit)
 
 
 def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandler) -> None:
@@ -283,6 +446,8 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if os.path.lexists(output_path):
             raise FileExistsError("目标文件已存在，未覆盖，请核对文件后重试")
+        data_dir = settings()[2]
+        check_space(output_path, data_dir)
         duration = probe_video_duration(str(job.get("input_path") or ""))
         command = stage_command(
             transcode_ffmpeg_command({**job, "output_path": str(temporary)}), temporary, output_path,
@@ -293,10 +458,7 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
         with transcode_jobs_lock:
             if transcode_jobs[job_id]["status"] != "running":
                 return
-            process = subprocess.Popen(
-                command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                creationflags=WINDOWS_CREATE_NO_WINDOW,
-            )
+            process = _launch_ffmpeg(command)
             _transcode_processes[job_id] = process
         chunks: queue.Queue[str | None] = queue.Queue()
         if process.stderr:
@@ -304,7 +466,11 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
         stderr_tail = ""
         line_buffer = ""
         deadline = time.time() + timeout if timeout > 0 else 0
+        next_check = time.monotonic() + 5
         while True:
+            if time.monotonic() >= next_check:
+                check_space(output_path, data_dir)
+                next_check = time.monotonic() + 5
             if deadline and time.time() > deadline and process.poll() is None:
                 _stop_process(process)
                 raise subprocess.TimeoutExpired(command, timeout)
@@ -374,6 +540,7 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
             identity = file_identity(temporary)
             if any(identity[key] != before[key] for key in ("device", "inode", "size")):
                 raise ValueError("校验后临时文件发生变化")
+            check_space(output_path, data_dir)
             error_code = "publish_failed"
             with transcode_jobs_lock:
                 if transcode_jobs[job_id]["status"] != "running":
@@ -402,9 +569,16 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
             }
     except Exception as exc:
         if process is not None and process.poll() is None:
-            _stop_process(process)
+            try:
+                _stop_process(process)
+            except (OSError, subprocess.TimeoutExpired):
+                # Never free capacity while a child can still write to the staged file.
+                logging.getLogger(__name__).exception("等待 FFmpeg 退出 %s", job_id)
+                process.wait()
         try:
-            if isinstance(exc, FileExistsError):
+            if isinstance(exc, StorageError):
+                error_code = exc.code
+            elif isinstance(exc, FileExistsError):
                 error_code = "output_conflict"
             job = set_transcode_job(job_id, status="failed", error_code=error_code,
                                     error=str(exc), message=str(exc), finished_at=time.time())
@@ -415,6 +589,9 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
         with transcode_jobs_lock:
             if process is not None and _transcode_processes.get(job_id) is process and process.poll() is not None:
                 _transcode_processes.pop(job_id, None)
+            if job_id in _executing:
+                _executing.remove(job_id)
+                _drain_locked(_encoder_limit())
     if job.get("status") in {"cancelling", "cancelled"}:
         return
     if callback_payload["status"] == "failed":

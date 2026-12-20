@@ -5,6 +5,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from dataclasses import asdict
 from pathlib import Path
@@ -40,6 +43,151 @@ class TranscodeRecoveryTests(unittest.TestCase):
         worker._store = None
         worker.initialize_transcode_jobs()
         return worker.transcode_job_snapshot("job")
+
+    def test_simultaneous_submissions_queue_locally_and_cancel_before_spawning(self):
+        release = threading.Event()
+        full = threading.Event()
+        started = []
+        lock = threading.Lock()
+
+        def launch(command):
+            with lock:
+                started.append(command)
+                if len(started) == 2:
+                    full.set()
+            child = Mock()
+            def read(_):
+                release.wait(5)
+                return b""
+
+            child.stderr.read.side_effect = read
+            child.poll.side_effect = lambda: 1 if release.is_set() else None
+            child.wait.return_value = 1
+            return child
+
+        def submit(index):
+            return worker.create_transcode_job(
+                dict(self.payload, job_id=str(index), output_path=str(self.root / f"{index}.mkv"),
+                     max_concurrency=100, worker_safe_transcode_max_workers=100),
+                on_local_result=self.callback,
+            )
+
+        with (patch.object(worker, "_encoder_limit", return_value=2),
+              patch.object(worker, "probe_video_duration", return_value=10),
+              patch.object(worker, "_launch_ffmpeg", side_effect=launch)):
+            try:
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    list(pool.map(submit, range(6)))
+                self.assertTrue(full.wait(5))
+                jobs = worker.transcode_jobs_payload()
+                waiting = [item for item in jobs if item["status"] == "queued"]
+                self.assertEqual(len(waiting), 4)
+                self.assertEqual(len(started), 2)
+                key = waiting[0]["id"]
+                worker.start_transcode_job(key, self.callback)
+                worker.cancel_transcode_job(key, "task")
+            finally:
+                release.set()
+                self.wait_idle()
+        self.assertEqual(len(started), 5)
+        self.assertEqual(worker.transcode_job_snapshot(key)["status"], "cancelled")
+        self.assertEqual(worker.transcode_inventory()["active"], 0)
+
+    def wait_idle(self):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with worker.transcode_jobs_lock:
+                if not worker._executing and not worker._waiting:
+                    return
+            time.sleep(0.01)
+        self.fail("encoder queue did not drain")
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("ffmpeg"), "Windows FFmpeg required")
+    def test_worker_crash_kills_only_its_encoder_before_recovery(self):
+        import _winapi
+
+        # Capture the live process handle before the crash so PID reuse cannot fake a pass.
+        script = """
+import os,sys,time
+from pathlib import Path
+from app.shared import transcode as worker
+root=Path(os.environ['MEDIA_DIRS'])
+worker.create_transcode_job({
+    'job_id':'job', 'task_id':'task', 'input_path':str(root/'input.mkv'),
+    'output_path':str(root/'output.mkv'), 'ffmpeg_mode':'custom',
+    'ffmpeg_custom_template':'ffmpeg -nostdin -loglevel quiet -nostats -re -f lavfi -i testsrc2=size=128x96:rate=10 -t 20 -c:v mpeg4 -flush_packets 1 -cluster_time_limit 100 -metadata comment="{input}" "{output}"'
+}, on_local_result=lambda *_:None)
+for _ in range(500):
+    with worker.transcode_jobs_lock:
+        p=worker._transcode_processes.get('job')
+        stage=Path(worker.transcode_jobs['job']['temporary_path']) if p else None
+        if p and p.poll() is None and stage.is_file() and stage.stat().st_size:
+            print(p.pid,flush=True)
+            break
+    time.sleep(.01)
+else:
+    raise RuntimeError(worker.transcode_job_snapshot('job').get('error'))
+sys.stdin.readline()
+os._exit(23)
+"""
+        with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NO_WINDOW) as parent:
+            try:
+                line = parent.stdout.readline()
+                self.assertTrue(line, parent.stderr.read() if not line else "")
+                child = _winapi.OpenProcess(0x00100000, False, int(line))  # SYNCHRONIZE
+                try:
+                    self.assertEqual(_winapi.WaitForSingleObject(child, 0), _winapi.WAIT_TIMEOUT)
+                    parent.communicate(input="exit\n", timeout=6)
+                    self.assertEqual(parent.returncode, 23)
+                    self.assertEqual(_winapi.WaitForSingleObject(child, 3000), _winapi.WAIT_OBJECT_0)
+                finally:
+                    _winapi.CloseHandle(child)
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+        job = self.restart()
+        self.assertEqual(job["error_code"], "worker_interrupted")
+        self.assertTrue(Path(job["temporary_path"]).is_file())
+        self.assertFalse(Path(job["output_path"]).exists())
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg required")
+    def test_real_encoder_queue_starts_next_only_after_first_exits(self):
+        def submit(key):
+            return worker.create_transcode_job(
+                dict(self.payload, job_id=key, output_path=str(self.root / (key + ".mkv")),
+                     ffmpeg_mode="custom", ffmpeg_custom_template=(
+                         'ffmpeg -nostdin -loglevel quiet -re -f lavfi -i testsrc2=size=128x96:rate=10 '
+                         '-t 15 -c:v mpeg4 -metadata comment="{input}" "{output}"')),
+                on_local_result=self.callback,
+            )
+
+        def running(key):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if worker.transcode_inventory().get("process_job_ids") == [key]:
+                    with worker.transcode_jobs_lock:
+                        return worker._transcode_processes[key]
+                time.sleep(0.01)
+            self.fail(f"{key} did not start")
+
+        with (patch.object(worker, "_encoder_limit", return_value=1),
+              patch.object(worker, "probe_video_duration", return_value=15)):
+            try:
+                submit("one")
+                first = running("one")
+                self.assertEqual(submit("two")["status"], "queued")
+                self.assertEqual(worker.transcode_inventory()["process_job_ids"], ["one"])
+                worker.cancel_transcode_job("one", "task")
+                second = running("two")
+                self.assertIsNotNone(first.poll())
+                self.assertIsNone(second.poll())
+            finally:
+                for key in ("one", "two"):
+                    if key in worker.transcode_jobs:
+                        worker.cancel_transcode_job(key, "task")
+                self.wait_idle()
+        self.callback.assert_not_called()
 
     def test_process_exit_restores_inflight_without_relaunch_or_credentials(self):
         script = """
@@ -147,7 +295,7 @@ os._exit(23)
 
         with (patch.object(worker, "probe_video_duration", return_value=10),
               patch.object(worker, "run_ffprobe", side_effect=probe),
-              patch.object(worker.subprocess, "Popen", side_effect=launch)):
+              patch.object(worker, "_launch_ffmpeg", side_effect=launch)):
             worker.run_transcode_job_background("job", self.callback)
         return worker.transcode_job_snapshot("job")
 
@@ -171,7 +319,7 @@ os._exit(23)
             self.create(job_id="other")
         self.assertEqual(error.exception.status_code, 409)
         self.output.write_bytes(b"keep")
-        with patch.object(worker.subprocess, "Popen") as spawn:
+        with patch.object(worker, "_launch_ffmpeg") as spawn:
             worker.run_transcode_job_background("job", self.callback)
             spawn.assert_not_called()
         self.assertEqual(self.output.read_bytes(), b"keep")

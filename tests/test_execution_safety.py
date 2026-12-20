@@ -1,6 +1,8 @@
 """Integration checks for slot ownership, cancellation and exception recovery."""
 
 import asyncio
+import os
+import time
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +31,7 @@ class ExecutionSafetyTests(unittest.TestCase):
         self.services.postprocess.return_value = self.post
         self.worker = Mock()
         self.worker.backend_url.return_value = "http://worker.test"
+        self.worker.get_safe.return_value = (None, "unavailable")
         self.worker.status.return_value = {"online": True, "effective_config": {"safe_limits": {"transcode": 1}}}
         self.dispatch = Mock(return_value={"status": "sent_to_worker"})
         self.validate = Mock(side_effect=RuntimeError("validator interrupted"))
@@ -131,6 +134,96 @@ class ExecutionSafetyTests(unittest.TestCase):
         self.assertEqual(self.worker.post.call_count, 2)
         self.assertEqual(self.post.get_task(task_id)["status"], "ignored")
         self.assertEqual(self.recovery.active_postprocess_worker_count(), 0)
+
+    def missing_cancel(self):
+        self.enterContext(patch.dict(os.environ, POSTPROCESS_CANCEL_MISSING_GRACE_SECONDS="60"))
+        task_id = self.task("sent_to_worker", worker_job_id="missing", worker_remote=True)
+        self.worker.post.side_effect = HTTPException(status_code=404, detail="unknown job")
+        self.api.api_cancel_postprocess_task(task_id)
+        self.empty = {"online": True, "transcode_jobs": {"total": 0, "items": []}}
+        self.worker.status.return_value = self.empty
+        self.base_time = time.time()
+        self.sync_at(0)
+        return task_id
+
+    def sync_at(self, seconds, status=None):
+        with patch("time.time", return_value=self.base_time + seconds):
+            self.recovery.sync_worker(status or self.empty)
+
+    def test_permanent_404_releases_only_capacity_and_requires_matching_manual_confirmation(self):
+        task_id = self.missing_cancel()
+        self.sync_at(59)
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 1)
+        self.sync_at(61)
+        self.sync_at(86400)
+        task = self.post.get_task(task_id)
+        self.assertEqual(task["status"], "cancel_pending")
+        self.assertEqual(task["error_code"], "worker_cancel_review")
+        self.assertFalse(task["data"]["worker_cancel_confirmed"])
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 0)
+        with self.assertRaises(HTTPException):
+            self.api.api_delete_postprocess_task(task_id)
+        self.assertEqual(self.queue.api_run_postprocess_task(self.task())["status"], "sent_to_worker")
+        self.assertEqual(self.callback(task_id, "missing")["status"], "ignored")
+        for payload in [{"job_id": "old", "confirmed": True}, {"job_id": "missing", "confirmed": False}]:
+            with self.assertRaises(HTTPException):
+                self.api.api_confirm_transcode_stopped(task_id, payload)
+        confirm = {"job_id": "missing", "confirmed": True}
+        self.worker.status.return_value = {"online": False}
+        with self.assertRaises(HTTPException):
+            self.api.api_confirm_transcode_stopped(task_id, confirm)
+        self.worker.status.return_value = self.empty
+        result = self.api.api_confirm_transcode_stopped(task_id, confirm)
+        self.assertEqual(result["status"], "ignored")
+        self.assertEqual(result["task"]["data"]["cancel_confirmation"], "manual")
+
+    def test_cancel_absence_resets_on_disconnect_incomplete_list_and_live_process(self):
+        task_id = self.missing_cancel()
+        self.sync_at(70, {"online": False})
+        self.sync_at(80)
+        self.sync_at(150, {"online": True, "transcode_jobs": {"items": [], "total": 2}})
+        self.sync_at(160)
+        self.sync_at(230, {"online": True, "transcode_jobs": {"items": [], "total": 0, "process_job_ids": ["missing"]}})
+        self.sync_at(240)
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 1)
+        self.sync_at(305)
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 0)
+        job = {"id": "missing", "task_id": task_id, "status": "running"}
+        live = {"online": True, "transcode_jobs": {"items": [job], "total": 1}}
+        self.worker.status.return_value = live
+        with self.assertRaises(HTTPException):
+            self.api.api_confirm_transcode_stopped(task_id, {"job_id": "missing", "confirmed": True})
+        self.sync_at(315, live)
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 1)
+        job.update(status="failed", task_id="other")
+        self.sync_at(400, live)
+        self.assertEqual(self.post.get_task(task_id)["status"], "cancel_pending")
+        job.update(task_id=task_id)
+        self.sync_at(420, live)
+        self.assertEqual(self.post.get_task(task_id)["status"], "ignored")
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 0)
+
+    def test_manual_retry_without_polling_uses_two_complete_snapshots(self):
+        task_id = self.task("transcoding", worker_job_id="j", worker_remote=True)
+        self.worker.status.return_value = {"online": True, "transcode_jobs": {"total": 0, "items": []}}
+        self.worker.post.side_effect = HTTPException(status_code=405, detail="unsupported")
+        with patch.dict(os.environ, POSTPROCESS_CANCEL_MISSING_GRACE_SECONDS="60"):
+            self.api.api_cancel_postprocess_task(task_id)
+            self.assertEqual(self.recovery.active_postprocess_worker_count(), 1)
+            with patch("time.time", return_value=time.time() + 65):
+                self.api.api_cancel_postprocess_task(task_id)
+            self.assertEqual(self.recovery.active_postprocess_worker_count(), 0)
+        self.worker.backend_url.return_value = ""
+        with self.assertRaises(HTTPException):
+            self.api.api_confirm_transcode_stopped(task_id, {"job_id": "j", "confirmed": True})
+
+    def test_timeout_and_empty_snapshot_never_imply_stopped(self):
+        task_id = self.missing_cancel()
+        self.worker.post.side_effect = TimeoutError()
+        self.sync_at(100)
+        self.sync_at(86400)
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 1)
+        self.assertEqual(self.post.get_task(task_id)["status"], "cancel_pending")
 
     def test_local_result_exception_does_not_block_next_task(self):
         task_id = self.task("transcoding", worker_job_id="j")

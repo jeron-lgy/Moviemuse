@@ -55,13 +55,17 @@ class WorkerCapacityFull(Exception):
     """No slot was available at the instant of the write."""
 
 
-def _check_worker_capacity(conn: sqlite3.Connection, limit: int) -> None:
+def _worker_count(conn: sqlite3.Connection) -> int:
     placeholders = ",".join("?" for _ in WORKER_ACTIVE_TASK_STATUSES)
-    active = conn.execute(
-        f"SELECT COUNT(*) FROM postprocess_tasks WHERE status IN ({placeholders})",
+    return conn.execute(
+        f"SELECT COUNT(*) FROM postprocess_tasks WHERE status IN ({placeholders}) "
+        "AND NOT (status = 'cancel_pending' AND COALESCE(error_code, '') = 'worker_cancel_review')",
         tuple(WORKER_ACTIVE_TASK_STATUSES),
     ).fetchone()[0]
-    if active >= limit:
+
+
+def _check_worker_capacity(conn: sqlite3.Connection, limit: int) -> None:
+    if _worker_count(conn) >= limit:
         raise WorkerCapacityFull
 
 
@@ -563,6 +567,10 @@ class PostprocessService:
                 )
             if version and version["has_chinese_subtitle"] and not active["has_chinese_subtitle"]:
                 conn.execute("UPDATE media_versions SET has_chinese_subtitle=1 WHERE id=?", (active["id"],))
+
+    def active_worker_count(self) -> int:
+        with self._connect() as conn:
+            return _worker_count(conn)
 
     def claim_task_status(self, task_id: str, expected_statuses: list[str] | set[str] | tuple[str, ...], next_status: str) -> dict[str, Any] | None:
         statuses = [str(item) for item in expected_statuses if str(item or "").strip()]

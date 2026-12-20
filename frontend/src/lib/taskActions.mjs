@@ -44,6 +44,13 @@ async function submitOne(action, job, { postJson, deleteJson }) {
   const path = job.sourceType === 'postprocess'
     ? `/api/postprocess/tasks/${encodeURIComponent(job.rawId)}`
     : `/api/subtitle/jobs/${encodeURIComponent(job.fileId)}`
+  if (action === 'confirmStopped') {
+    const response = await postJson(`${path}/confirm-stopped`, { job_id: job.cancelReviewJobId, confirmed: true })
+    if (response.confirmation !== 'manual' || response.job_id !== job.cancelReviewJobId) {
+      return result(job, 'failed', '未确认本次执行，请刷新后核对。')
+    }
+    return result(job, 'accepted', '已记录人工核对结果，任务记录和文件已保留。')
+  }
   if (action === 'retry' || action === 'run') {
     return classify(job, await postJson(`${path}/${action}`, {}))
   }
@@ -73,6 +80,7 @@ export async function submitTasks(action, jobs, api, { bulk = false } = {}) {
   const eligible = (job) => {
     if (action === 'retry') return job.canRetry
     if (action === 'run') return job.canRun
+    if (action === 'confirmStopped') return !bulk && jobs.length === 1 && !!job.cancelReviewJobId
     if (action === 'cancel') return job.repairingSubtitle || job.canCancelTranscode
     return action === 'delete'
   }
@@ -115,7 +123,7 @@ export function taskReport(action, results, selectedIds) {
   const summary = Object.keys(counts).filter(key => counts[key]).map(key => `${labels[key]} ${counts[key]}`).join('，')
   return {
     summary: results.length === 1 && results[0].outcome === 'accepted' && results[0].message
-      ? results[0].message : `${{ run: '运行', retry: '重试', delete: '删除', cancel: '取消' }[action]}共 ${results.length} 项，${summary}。`,
+      ? results[0].message : `${{ run: '运行', retry: '重试', delete: '删除', cancel: '取消', confirmStopped: '核对停止' }[action]}共 ${results.length} 项，${summary}。`,
     failed: counts.failed > 0,
     details
   }

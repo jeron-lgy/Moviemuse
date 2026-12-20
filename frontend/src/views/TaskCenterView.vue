@@ -4,6 +4,7 @@
     <PageHeader kicker="任务中心" title="任务中心" description="集中查看字幕生成、翻译、转码、失败重试和历史记录。">
       <template #actions>
         <BaseButton type="button" :disabled="loading || busy" @click="refreshAll">刷新</BaseButton>
+        <BaseButton type="button" :disabled="busy" @click="storageDialog = true">文件与存储</BaseButton>
         <BaseButton as="a" href="/docs" target="_blank" rel="noreferrer">API 文档</BaseButton>
       </template>
     </PageHeader>
@@ -85,6 +86,7 @@
         @retry="performAction('retry', [$event])"
         @run="performAction('run', [$event])"
         @cancel="cancelTask"
+        @confirm-stopped="confirmStopped"
       />
 
       <div v-if="!visibleJobs.length" class="empty">这个状态暂时没有任务。</div>
@@ -95,6 +97,7 @@
       </div>
     </BaseCard>
 
+    <TaskStorageDialog v-if="storageDialog" @close="storageDialog = false" />
     <TaskDialog v-if="computeDialog" title="Windows 算力端" @close="computeDialog = false">
       <div class="compute-settings">
         <section class="settings-section">
@@ -314,9 +317,11 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import CompareView from '../components/CompareView.vue'
 import TaskDialog from '../components/TaskDialog.vue'
 import TaskTable from '../components/TaskTable.vue'
+import TaskStorageDialog from '../components/TaskStorageDialog.vue'
 import { api, deleteJson, postJson } from '../lib/api'
 import { submitTasks, taskReport } from '../lib/taskActions.mjs'
 
+const storageDialog = ref(false)
 const isCompareView = window.location.pathname === '/subtitles/compare'
 const PAGE_SIZE = 20
 const ACTIVE_POLL_MS = 4000
@@ -489,7 +494,7 @@ const adaptedJobs = computed(() => taskItems.value.map(item => {
     ? adaptSubtitleJob(item.raw, item.status_key)
     : adaptPostprocessJob(item.raw, item.status_key, item.can_retry)
   return { ...job, canRun: item.can_run, canRetry: item.can_retry,
-    canCancelTranscode: item.can_cancel_transcode, cancelBeforeDelete: item.cancel_before_delete }
+    cancelReviewJobId: item.cancel_review_job_id, canCancelTranscode: item.can_cancel_transcode, cancelBeforeDelete: item.cancel_before_delete }
 }))
 const runningStatusKeys = ['running', 'translating']
 const statusTabs = computed(() => [
@@ -917,6 +922,11 @@ async function withTaskAction(action, jobId, submit) {
   }
 }
 
+function confirmStopped(job) {
+  const message = `请先在接收端核对「${job.title}」的 FFmpeg 进程。\n执行 ID  ${job.cancelReviewJobId}\n\n确认本次转码已经停止？此操作将结束取消等待，保留任务记录和文件，不会终止进程。`
+  if (job.cancelReviewJobId && window.confirm(message)) return performAction('confirmStopped', [job])
+}
+
 function cancelTask(job) {
   if (job.canCancelTranscode && !window.confirm(`确认停止「${job.title}」的转码？将终止本次 FFmpeg 进程，保留任务记录和已有文件。`)) return
   return performAction('cancel', [job])
@@ -983,7 +993,7 @@ function adaptPostprocessJob(task, statusKey, canRetry) {
     title: phase === 'subtitle' ? `${avId} · 生成字幕` : phase === 'transcode' ? `${avId} · 转码` : avId,
     path: displayPath,
     statusKey,
-    statusLabel: postprocessStatusLabel(task.status, phase, statusKey, qbIssue),
+    statusLabel: task.error_code === 'worker_cancel_review' ? '待核对停止' : postprocessStatusLabel(task.status, phase, statusKey, qbIssue),
     progressTone: postprocessProgressTone(task.status, statusKey, qbIssue),
     createdLabel: formatTime(task.created_at),
     createdAt: task.created_at,

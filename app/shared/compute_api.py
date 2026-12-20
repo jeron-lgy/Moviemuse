@@ -17,7 +17,10 @@ from .compute_settings import (
 from .ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
 from .runtime import compute_node_only, settings
 from .subtitle_service import SubtitleService, load_compute_config
-from .transcode import cancel_transcode_job, public_transcode_job, transcode_job_snapshot, transcode_jobs_payload
+from .transcode import (
+    cancel_transcode_job, manage_transcode_artifact, public_transcode_job, transcode_inventory,
+    transcode_job_snapshot, transcode_storage_report,
+)
 
 
 def register_compute_routes(
@@ -58,11 +61,24 @@ def register_compute_routes(
             "settings": redact_secret_settings(compute_settings_payload(service.settings, load_compute_config(data_dir))),
         }
 
+    @app.get("/api/transcode/storage", dependencies=[Depends(require_subtitle_token)])
+    def api_storage_report() -> dict[str, Any]:
+        if not compute_node_only():
+            raise HTTPException(status_code=404, detail="请从任务中心访问")
+        return transcode_storage_report()
+
+    @app.post("/api/transcode/storage", dependencies=[Depends(require_subtitle_token)])
+    def api_storage_action(payload: dict[str, Any]) -> dict[str, Any]:
+        if not compute_node_only():
+            raise HTTPException(status_code=404, detail="请从任务中心访问")
+        return manage_transcode_artifact(payload)
+
     @app.get("/api/transcode/jobs", dependencies=[Depends(require_subtitle_token)])
     def api_list_transcode_jobs(limit: int = 100) -> dict[str, object]:
-        jobs = transcode_jobs_payload(limit or None)
-        active = [job for job in jobs if job.get("status") in {"queued", "running", "cancelling"}]
-        return {"jobs": jobs, "total": len(transcode_jobs_payload()), "active": len(active)}
+        inventory = transcode_inventory()
+        if limit:
+            inventory["jobs"] = inventory["jobs"][:max(1, min(500, limit))]
+        return inventory
 
     @app.post("/api/transcode/settings", dependencies=[Depends(require_subtitle_token)])
     async def api_save_transcode_worker_settings(request: Request) -> dict[str, object]:

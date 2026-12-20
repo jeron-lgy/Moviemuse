@@ -12,6 +12,7 @@ from typing import Any
 
 from ...shared.jobs import SUBTITLE_FILE_KINDS
 from ...shared.runtime import settings
+from ...shared.transcode_storage import check_space
 from ..catalog import canonical_av_id
 from ..dependencies import ControllerServices
 from ..media_paths import (
@@ -413,6 +414,7 @@ class MediaProducts:
             target = Path(build_postprocess_original_output_path(task, settings_payload, str(source)))
         target = Path(self.avoid_output_conflict(str(target), str(task.get("id") or "")))
         target.parent.mkdir(parents=True, exist_ok=True)
+        check_space(target, settings()[2], required_bytes=source.stat().st_size)
         shutil.copy2(source, target)
         return str(target)
 

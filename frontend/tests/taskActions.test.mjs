@@ -133,3 +133,22 @@ test('单项重试保留仅翻译提示，运行显示具体校验错误', async
   const run = await submitTasks('run', jobs, { postJson: async () => ({ status: 'failed', validation: { reason: '缺少视频流' } }) })
   assert.equal(run[0].message, '缺少视频流')
 })
+
+test('核对停止只允许单项确认，回执必须匹配本次执行 ID', async () => {
+  const job = task('worker', { canCancelTranscode: true, cancelReviewJobId: 'attempt', cancelBeforeDelete: true })
+  const calls = []
+  const api = {
+    postJson: async (path, body) => {
+      calls.push({ path, body })
+      return { confirmation: 'manual', job_id: calls.length === 1 ? 'old' : 'attempt' }
+    }
+  }
+  assert.equal((await submitTasks('confirmStopped', [job], api, { bulk: true }))[0].outcome, 'skipped')
+  assert.equal(calls.length, 0)
+  assert.equal((await submitTasks('confirmStopped', [job], api))[0].outcome, 'failed')
+  assert.equal((await submitTasks('confirmStopped', [job], api))[0].outcome, 'accepted')
+  assert.deepEqual(calls[0], {
+    path: '/api/postprocess/tasks/worker/confirm-stopped',
+    body: { job_id: 'attempt', confirmed: true }
+  })
+})

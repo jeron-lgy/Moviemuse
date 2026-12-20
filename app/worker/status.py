@@ -22,7 +22,7 @@ from ..shared.metrics import (
 )
 from ..shared.runtime import PROCESS_STARTED_AT, settings
 from ..shared.subtitle_service import SubtitleJob, SubtitleService, load_compute_config
-from ..shared.transcode import transcode_jobs_payload
+from ..shared.transcode import transcode_inventory, transcode_jobs_payload
 from .pairing import worker_pairing_payload
 from .runtime import (
     get_worker_gpu_runtime_service,
@@ -216,9 +216,8 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
     compute_settings = compute_settings_payload(service.settings, config)
     jobs = [job_payload(job) for job in service.list_jobs()]
     active_jobs = [job for job in jobs if job.get("status") in {"queued", "running", "translating"}]
-    all_transcode_items = transcode_jobs_payload()
-    transcode_items = all_transcode_items[:10]
-    active_transcode = [job for job in all_transcode_items if job.get("status") in {"queued", "running", "cancelling"}]
+    inventory = transcode_inventory()
+    inventory["items"] = inventory.pop("jobs")[:10]
     gpus = gpu_summary()
     safe_limits = worker_safe_concurrency_limits(gpus)
     return {
@@ -266,11 +265,7 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
             "active": len(active_jobs),
             "items": jobs[:10],
         },
-        "transcode_jobs": {
-            "total": len(all_transcode_items),
-            "active": len(active_transcode),
-            "items": transcode_items,
-        },
+        "transcode_jobs": inventory,
         "path_map": service.settings.path_map,
         "updated_at": time.time(),
     }
