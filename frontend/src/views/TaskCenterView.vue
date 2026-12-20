@@ -84,7 +84,7 @@
         @toggle="toggleJob"
         @retry="performAction('retry', [$event])"
         @run="performAction('run', [$event])"
-        @cancel="performAction('cancel', [$event])"
+        @cancel="cancelTask"
       />
 
       <div v-if="!visibleJobs.length" class="empty">这个状态暂时没有任务。</div>
@@ -488,7 +488,8 @@ const adaptedJobs = computed(() => taskItems.value.map(item => {
   const job = item.source_type === 'subtitle'
     ? adaptSubtitleJob(item.raw, item.status_key)
     : adaptPostprocessJob(item.raw, item.status_key, item.can_retry)
-  return { ...job, canRun: item.can_run, canRetry: item.can_retry, cancelBeforeDelete: item.cancel_before_delete }
+  return { ...job, canRun: item.can_run, canRetry: item.can_retry,
+    canCancelTranscode: item.can_cancel_transcode, cancelBeforeDelete: item.cancel_before_delete }
 }))
 const runningStatusKeys = ['running', 'translating']
 const statusTabs = computed(() => [
@@ -916,12 +917,17 @@ async function withTaskAction(action, jobId, submit) {
   }
 }
 
+function cancelTask(job) {
+  if (job.canCancelTranscode && !window.confirm(`确认停止「${job.title}」的转码？将终止本次 FFmpeg 进程，保留任务记录和已有文件。`)) return
+  return performAction('cancel', [job])
+}
+
 function deleteSelected() {
   const targets = selectedJobs.value
   if (busy.value || !targets.length) return
   const activeCount = targets.filter(job => job.cancelBeforeDelete).length
   const names = targets.slice(0, 5).map((job) => job.title).join('、')
-  const activeLabel = activeCount > 0 ? `\n其中 ${activeCount} 个运行中/等待中的任务会先终止，再删除记录。` : ''
+  const activeLabel = activeCount > 0 ? `\n其中 ${activeCount} 个运行中或等待中的任务将先请求取消。转码停止未确认时会保留记录。` : ''
   const ok = window.confirm(`将删除 ${targets.length} 个任务记录${names ? `：${names}` : ''}。不会删除媒体文件或字幕结果。${activeLabel}\n继续吗？`)
   if (ok) return performAction('delete', targets, true)
 }
@@ -1118,6 +1124,7 @@ function postprocessPhase(status) {
 }
 
 function postprocessStatusLabel(status, phase, statusKey, qbIssue = null) {
+  if (status === 'cancel_pending') return '等待取消确认'
   if (qbIssue) return qbIssue.label
   if (String(status || '') === 'dispatching') return '派发中'
   if (statusKey === 'running' && phase === 'transcode') return '转码中'

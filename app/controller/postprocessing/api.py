@@ -11,12 +11,13 @@ from ...shared.access import require_subtitle_token
 from ...shared.ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
 from ...shared.jobs import job_payload
 from ..dependencies import ComputeGateway, ControllerServices
+from ..postprocess_service import WorkerCapacityFull
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions.wash import WashRequests
 from ..subtitle_cache import subtitle_job_from_result
-from ..worker_results import accepts_transcode_result, postprocess_task_is_terminal
+from ..worker_results import guarded_activation, accepts_transcode_result, postprocess_task_is_terminal, request_task_stop, transcode_attempt
 from . import repairs
-from .queue import TaskQueue
+from .queue import TaskQueue, effective_postprocess_worker_limit
 
 
 def postprocess_subtitle_retry_job_id(task: dict[str, Any]) -> str:
@@ -75,15 +76,19 @@ class PostprocessAPI:
         if not source_job_id:
             raise HTTPException(status_code=409, detail="已完成任务缺少原字幕任务 ID，无法只重试翻译")
         remote = bool(self.compute.backend_url())
+        status = {}
         if remote:
             # Older workers ignore unknown retry fields and can overwrite the live subtitle.
             status = self.compute.status()
-            if not status.get("online"):
+            if not status.get("online") or status.get("compute_enabled") is False:
                 raise HTTPException(status_code=503, detail="算力端暂不可用，请恢复连接后重试")
             if not status.get("isolated_subtitle_repair"):
                 raise HTTPException(status_code=409, detail="算力端不支持隔离字幕补做，请先更新算力端")
         translate_backend = str(self.compute.subtitle_defaults()["translate_backend"])
-        attempt = repairs.begin_repair(post, task, source_job_id)
+        try:
+            attempt = repairs.begin_repair(post, task, source_job_id, effective_postprocess_worker_limit(post.get_settings(), status))
+        except WorkerCapacityFull as exc:
+            raise HTTPException(status_code=409, detail="算力端并发已满，字幕补做未提交，请稍后重试") from exc
         try:
             if remote:
                 result = self.compute.post(f"/api/subtitle/jobs/{source_job_id}/retry", {
@@ -184,15 +189,18 @@ class PostprocessAPI:
             return result
         if task.get("status") == "completed":
             raise HTTPException(status_code=400, detail="已完成任务不能取消")
-        updated = post.update_task(task_id, expected_status=task["status"], status="ignored", error_code="user_cancelled", error_message="用户手动取消")
-        if not updated:
-            raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
+        if task["status"] in {"transcoding", "sent_to_worker"} and not transcode_attempt(task):
+            raise HTTPException(status_code=409, detail="缺少转码任务 ID，无法确认终止，已保留记录")
+        updated = request_task_stop(post, self.compute, task)
+        if updated["status"] == "cancel_pending":
+            return {"status": "cancel_pending", "worker_cancel_confirmed": False, "task": updated,
+                    "message": updated["error_message"]}
         torrent_hash = str(task.get("torrent_hash") or "")
         if torrent_hash:
             post.update_qb_torrent(torrent_hash, status="ignored")
         self.wash_requests.sync_wash_status_for_postprocess_task(task, "cancelled", "用户手动取消后处理任务")
         post.add_event(task_id, "info", "task_cancelled", "用户手动取消后处理任务", {"previous_status": task.get("status", "")})
-        return {"status": "ignored", "task": updated}
+        return {"status": updated["status"], "task": updated, "worker_cancel_confirmed": True}
 
     def api_delete_postprocess_task(self, task_id: str) -> dict[str, object]:
         post = self.services.postprocess()
@@ -243,8 +251,8 @@ class PostprocessAPI:
             return {"status": "ignored", "reason": "status_changed"}
         if subtitle_failure:
             post.add_event(task_id, "error", "worker_done", "字幕算力端回报失败，继续保留并激活视频成品", payload)
-            return self.validate_and_activate_postprocess_task(
-                task_id, output_path=str(task.get("output_path") or payload.get("output_path") or payload.get("video_path") or ""),
+            return guarded_activation(
+                post, self.validate_and_activate_postprocess_task, task_id, output_path=str(task.get("output_path") or payload.get("output_path") or payload.get("video_path") or ""),
                 subtitle_error={"error_code": "subtitle_failed", "message": message, "worker_payload": payload},
                 worker_result=payload,
             )
@@ -255,8 +263,8 @@ class PostprocessAPI:
         worker_payload = (task.get("data") or {}).get("worker_payload") if isinstance(task.get("data"), dict) else {}
         if not isinstance(worker_payload, dict):
             worker_payload = {}
-        return self.validate_and_activate_postprocess_task(
-            task_id,
+        return guarded_activation(
+            self.services.postprocess(), self.validate_and_activate_postprocess_task, task_id,
             output_path=str(payload.get("console_output_path") or worker_payload.get("console_output_path") or payload.get("output_path") or payload.get("video_path") or ""),
             subtitle_path=str(payload.get("subtitle_path") or payload.get("srt_path") or ""),
             worker_result=payload,
@@ -266,8 +274,8 @@ class PostprocessAPI:
         payload = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
         if not isinstance(payload, dict):
             payload = {}
-        return self.validate_and_activate_postprocess_task(
-            task_id,
+        return guarded_activation(
+            self.services.postprocess(), self.validate_and_activate_postprocess_task, task_id,
             output_path=str(payload.get("output_path") or ""),
             subtitle_path=str(payload.get("subtitle_path") or ""),
             worker_result=payload,

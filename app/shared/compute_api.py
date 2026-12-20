@@ -17,7 +17,7 @@ from .compute_settings import (
 from .ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
 from .runtime import compute_node_only, settings
 from .subtitle_service import SubtitleService, load_compute_config
-from .transcode import transcode_job_snapshot, transcode_jobs_payload
+from .transcode import cancel_transcode_job, public_transcode_job, transcode_job_snapshot, transcode_jobs_payload
 
 
 def register_compute_routes(
@@ -61,7 +61,7 @@ def register_compute_routes(
     @app.get("/api/transcode/jobs", dependencies=[Depends(require_subtitle_token)])
     def api_list_transcode_jobs(limit: int = 100) -> dict[str, object]:
         jobs = transcode_jobs_payload(limit or None)
-        active = [job for job in jobs if job.get("status") in {"queued", "running"}]
+        active = [job for job in jobs if job.get("status") in {"queued", "running", "cancelling"}]
         return {"jobs": jobs, "total": len(transcode_jobs_payload()), "active": len(active)}
 
     @app.post("/api/transcode/settings", dependencies=[Depends(require_subtitle_token)])
@@ -86,8 +86,12 @@ def register_compute_routes(
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="转码任务格式不正确")
         job = create_transcode_job(payload)
-        return {"status": "queued", "job_id": job["id"], "job": job}
+        return {"status": job.get("status", "queued"), "job_id": job["id"], "job": public_transcode_job(job)}
 
     @app.get("/api/transcode/jobs/{job_id}", dependencies=[Depends(require_subtitle_token)])
     def api_get_transcode_job(job_id: str) -> dict[str, object]:
-        return {"job": transcode_job_snapshot(job_id)}
+        return {"job": public_transcode_job(transcode_job_snapshot(job_id))}
+
+    @app.post("/api/transcode/jobs/{job_id}/cancel", dependencies=[Depends(require_subtitle_token)])
+    def api_cancel_transcode_job(job_id: str, payload: dict[str, Any]) -> dict[str, object]:
+        return cancel_transcode_job(job_id, str(payload.get("task_id") or ""))

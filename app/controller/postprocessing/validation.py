@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from ...shared.transcode_output import check_video_streams
 from .media import file_stat_payload
 
 
@@ -54,67 +55,9 @@ class MediaValidation:
             probe = self.run_ffprobe(output)
         except Exception as exc:
             return {"ok": False, "reason": f"ffprobe 校验失败: {exc}", "path": str(output)}
-        video_streams = [item for item in probe.get("streams", []) if item.get("codec_type") == "video"]
-        if not video_streams:
-            return {"ok": False, "reason": "ffprobe 未找到视频流", "path": str(output), "probe": probe}
-        codec_name = str(video_streams[0].get("codec_name") or "").lower()
-        expected = {"h265": "hevc", "hevc": "hevc", "av1": "av1"}.get(str(target_codec or "").lower(), "")
-        if expected and codec_name != expected:
-            return {"ok": False, "reason": f"视频编码不匹配，期望 {expected}，实际 {codec_name}", "path": str(output), "codec_name": codec_name}
-        duration = 0.0
-        try:
-            duration = float(probe.get("format", {}).get("duration") or 0)
-        except (TypeError, ValueError):
-            duration = 0.0
-        if duration <= 0:
-            return {"ok": False, "reason": "视频时长无效", "path": str(output), "codec_name": codec_name}
-        width = int(video_streams[0].get("width") or 0)
-        height = int(video_streams[0].get("height") or 0)
-        if width < 64 or height < 64:
-            return {
-                "ok": False,
-                "reason": "视频分辨率异常",
-                "path": str(output),
-                "codec_name": codec_name,
-                "duration": duration,
-                "width": width,
-                "height": height,
-            }
-        payload = file_stat_payload(output)
-        if int(payload.get("file_size") or 0) < 4096:
-            return {
-                "ok": False,
-                "reason": "视频文件大小异常",
-                "path": str(output),
-                "codec_name": codec_name,
-                "duration": duration,
-                "file_size": payload.get("file_size"),
-            }
-        source_duration = self.probe_video_duration(source_path) if source_path else 0.0
-        if source_duration > 0:
-            tolerance = max(2.0, source_duration * 0.1)
-            delta = abs(duration - source_duration)
-            if delta > tolerance:
-                return {
-                    "ok": False,
-                    "reason": "输出时长与源文件差异过大",
-                    "path": str(output),
-                    "codec_name": codec_name,
-                    "duration": duration,
-                    "source_duration": source_duration,
-                    "duration_delta": delta,
-                    "duration_tolerance": tolerance,
-                }
-        payload.update({
-            "ok": True,
-            "path": str(output),
-            "codec_name": codec_name,
-            "duration": duration,
-            "source_duration": source_duration,
-            "width": width,
-            "height": height,
-        })
-        return payload
+        return check_video_streams(
+            output, probe, target_codec, lambda: self.probe_video_duration(source_path) if source_path else 0.0,
+        )
 
     def validate_subtitle_output(self, path: str, *, video_path: str = "") -> dict[str, Any]:
         subtitle = Path(path)

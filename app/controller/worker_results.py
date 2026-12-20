@@ -2,14 +2,82 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+import threading
+from collections import Counter
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator
 
+from fastapi import HTTPException
+
+from ..shared.transcode import cancel_transcode_job
+from .dependencies import ComputeGateway
 from .path_mapping import rewrite_backend_path_to_console
-from .postprocess_service import PostprocessService, TERMINAL_TASK_STATUSES
+from .postprocess_service import PostprocessService, TERMINAL_TASK_STATUSES, WORKER_ACTIVE_TASK_STATUSES
 from .postprocessing.repairs import repair_in_progress
 
 
 POSTPROCESS_TERMINAL_STATUSES = TERMINAL_TASK_STATUSES
+VALIDATION_STATES = {"worker_done", "transcode_validating", "transcode_done", "version_validating",
+                     "subtitle_validating", "jellyfin_refreshing"}
+_steps: Counter[str] = Counter()
+_steps_lock = threading.Lock()
+
+
+@contextmanager
+def track_local_step(task_id: str) -> Iterator[None]:
+    """Keep a long but live copy/validation out of interrupted-task recovery."""
+    with _steps_lock:
+        _steps[task_id] += 1
+    try:
+        yield
+    finally:
+        with _steps_lock:
+            _steps[task_id] -= 1
+            if not _steps[task_id]:
+                del _steps[task_id]
+
+
+def local_step_active(task_id: str) -> bool:
+    with _steps_lock:
+        return bool(_steps[task_id])
+
+
+def task_version_active(post: PostprocessService, task: dict[str, Any]) -> bool:
+    active = post.active_version(task["av_id"])
+    return bool(active and (active["id"] == task["data"].get("version_id")
+                            or (active.get("metadata") or {}).get("task_id") == task["id"]))
+
+
+def guarded_activation(post: PostprocessService, activate: Callable[..., Any], task_id: str, **kwargs: Any) -> dict[str, Any]:
+    """End only the failing attempt. An already activated version must not be replayed."""
+    with track_local_step(task_id):
+        before = post.get_task(task_id)
+        if not before:
+            raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if before["status"] in {"ignored", "cancel_pending"}:
+            return {"status": "ignored", "reason": "status_changed"}
+        try:
+            return activate(task_id, **kwargs)
+        except Exception as exc:
+            current = post.get_task(task_id)
+            if not current or current["status"] not in VALIDATION_STATES:
+                if current and current["status"] in TERMINAL_TASK_STATUSES:
+                    return {"status": current["status"], "message": current["error_message"]}
+                raise
+            if any(current["data"].get(key) != before["data"].get(key)
+                   for key in ("dispatch_attempt", "worker_job_id", "subtitle_job_id")):
+                return {"status": "ignored", "reason": "status_changed"}
+            activated = task_version_active(post, current)
+            state = "completed" if activated else "failed"
+            code = "recovery_check_required" if activated else "activation_interrupted"
+            detail = str(getattr(exc, "detail", exc)) or type(exc).__name__
+            message = ("版本已激活，后续处理异常，请核对媒体库：" if activated else "成品校验或入库异常：") + detail
+            updated = post.update_task(task_id, expected_status=current["status"], expected_updated_at=current["updated_at"],
+                                       status=state, error_code=code, error_message=message)
+            if not updated:
+                return {"status": "ignored", "reason": "status_changed"}
+            post.add_event(task_id, "warning" if activated else "error", code, message, {"stage": current["status"]})
+            return {"status": state, "message": message}
 
 
 def worker_online(status: dict[str, Any]) -> bool:
@@ -22,18 +90,6 @@ def worker_accepting(status: dict[str, Any]) -> bool:
 
 def postprocess_task_is_terminal(task: dict[str, Any] | None) -> bool:
     return str((task or {}).get("status") or "") in POSTPROCESS_TERMINAL_STATUSES
-
-
-WORKER_ACTIVE_TASK_STATUSES = {
-    "dispatching",
-    "sent_to_worker",
-    "transcoding",
-    "worker_done",
-    "transcode_validating",
-    "transcode_done",
-    "subtitle_processing",
-    "subtitle_validating",
-}
 
 
 def worker_transcode_job_ids(worker_status: dict[str, Any]) -> set[str]:
@@ -54,6 +110,50 @@ def transcode_attempt(task: dict[str, Any]) -> str:
     data = task.get("data") if isinstance(task.get("data"), dict) else {}
     worker_result = data.get("worker_result") if isinstance(data.get("worker_result"), dict) else {}
     return str(data.get("worker_job_id") or worker_result.get("job_id") or "")
+
+
+def request_task_stop(
+    post: PostprocessService, compute: ComputeGateway, task: dict[str, Any], *,
+    final_status: str = "ignored", code: str = "user_cancelled", message: str = "用户手动取消",
+) -> dict[str, Any]:
+    """Reserve the attempt before contacting the worker. Never hold a DB lock during I/O."""
+    task_id = task["id"]
+    attempt = transcode_attempt(task)
+    if task["status"] != "cancel_pending":
+        stop_encoder = attempt and task["status"] in {"dispatching", "sent_to_worker", "transcoding"}
+        target = {"status": final_status, "error_code": code, "error_message": message}
+        fields = target
+        if stop_encoder:
+            fields = {"status": "cancel_pending", "error_code": "worker_cancel_pending",
+                      "error_message": "等待算力端确认转码已停止，暂时保留任务记录",
+                      "data": {"cancel_request": target}}
+        updated = post.update_task(task_id, expected_status=task["status"], expected_updated_at=task["updated_at"], **fields)
+        if not updated:
+            raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
+        if not stop_encoder:
+            return updated
+        task = updated
+        post.add_event(task_id, "info", "worker_cancel_pending", "已请求终止转码", {"worker_job_id": attempt})
+    try:
+        if task["data"].get("worker_remote", bool(compute.backend_url())):
+            result = compute.post(f"/api/transcode/jobs/{attempt}/cancel", {"task_id": task_id}, timeout=10)
+        else:
+            result = cancel_transcode_job(attempt, task_id)
+        if (result.get("task_id") != task_id or result.get("job_id") != attempt
+                or result.get("status") not in {"cancelled", "failed", "worker_done"}):
+            raise ValueError("未收到本次转码任务的终止确认")
+    except Exception as exc:
+        post.add_event_if_due(task_id, "warning", "worker_cancel_unconfirmed", "算力端尚未确认终止，稍后重试",
+                              {"worker_job_id": attempt, "error": str(exc)}, min_interval_seconds=300, fingerprint=attempt)
+        return task
+    target = task["data"]["cancel_request"]
+    updated = post.update_task(task_id, expected_status="cancel_pending", expected_updated_at=task["updated_at"],
+                               status=target["status"], error_code=target["error_code"], error_message=target["error_message"],
+                               data={"worker_cancel_confirmed": True, "worker_sync": {}})
+    if not updated:
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
+    post.add_event(task_id, "info", "worker_cancel_confirmed", "已确认算力端转码停止", {"worker_job_id": attempt})
+    return updated
 
 
 def worker_job_matches_task(job: dict[str, Any], task: dict[str, Any]) -> bool:
@@ -147,8 +247,8 @@ def apply_local_result(
         if not post.update_task(task_id, expected_status=current_task["status"], expected_updated_at=current_task.get("updated_at"),
                                 status="worker_done", data={"worker_done": callback_payload}):
             return
-        validate_and_activate_postprocess_task(
-            task_id,
+        guarded_activation(
+            post, validate_and_activate_postprocess_task, task_id,
             output_path=str(callback_payload.get("output_path") or ""),
             worker_result=callback_payload,
         )

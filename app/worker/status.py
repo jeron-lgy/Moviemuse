@@ -111,7 +111,7 @@ def worker_console_payload(service: SubtitleService) -> dict[str, Any]:
     safe_limits = worker_safe_concurrency_limits(gpus)
     activities = build_activity_items(service.list_jobs(limit=200), transcode_jobs_payload())
     now = time.time()
-    active_states = {"queued", "running", "translating"}
+    active_states = {"queued", "running", "translating", "cancelling"}
     completed_states = {"completed", "done", "success"}
     failed_states = {"failed", "error", "cancelled"}
     return {
@@ -151,7 +151,7 @@ def worker_console_payload(service: SubtitleService) -> dict[str, Any]:
         },
         "activities": activities,
         "counts": {
-            "running": sum(1 for item in activities if item["status"] in {"running", "translating"}),
+            "running": sum(1 for item in activities if item["status"] in {"running", "translating", "cancelling"}),
             "waiting": sum(1 for item in activities if item["status"] == "queued"),
             "completed_today": sum(1 for item in activities if item["status"] in completed_states and float(item.get("finished_at") or 0) >= now - 86400),
             "failed_today": sum(1 for item in activities if item["status"] in failed_states and float(item.get("finished_at") or item.get("updated_at") or 0) >= now - 86400),
@@ -218,7 +218,7 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
     active_jobs = [job for job in jobs if job.get("status") in {"queued", "running", "translating"}]
     all_transcode_items = transcode_jobs_payload()
     transcode_items = all_transcode_items[:10]
-    active_transcode = [job for job in all_transcode_items if job.get("status") in {"queued", "running"}]
+    active_transcode = [job for job in all_transcode_items if job.get("status") in {"queued", "running", "cancelling"}]
     gpus = gpu_summary()
     safe_limits = worker_safe_concurrency_limits(gpus)
     return {

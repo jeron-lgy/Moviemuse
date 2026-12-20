@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable
+from uuid import uuid4
 
 from fastapi import HTTPException
 
 from ..dependencies import ComputeGateway, ControllerServices
-from ..worker_results import worker_accepting
+from ..postprocess_service import WorkerCapacityFull
+from ..worker_results import track_local_step, worker_accepting
 from .dispatch import record_worker_offline
 
 
@@ -43,12 +45,18 @@ class TaskQueue:
     recover_finished_worker_jobs: Callable[[dict[str, Any]], list[dict[str, Any]]]
     recover_missing_worker_jobs: Callable[[dict[str, Any]], list[dict[str, Any]]]
 
+    def _dispatch(self, task: dict[str, Any]) -> dict[str, Any]:
+        with track_local_step(task["id"]):
+            return self.dispatch_postprocess_task(task)
+
     def rollback_postprocess_dispatch(
-        self, task_id: str, exc: Exception, message_prefix: str = "算力端派发失败", *, local: bool = False,
+        self, claimed: dict[str, Any], exc: Exception, message_prefix: str = "算力端派发失败", *, local: bool = False,
     ) -> dict[str, object]:
         post = self.services.postprocess()
+        task_id = claimed["id"]
         current = post.get_task(task_id)
-        if not current or current["status"] not in {"dispatching", "sent_to_worker", "version_validating", "transcode_validating"}:
+        if (not current or current["status"] not in {"dispatching", "sent_to_worker", "version_validating"}
+                or current["data"].get("dispatch_attempt") != claimed["data"].get("dispatch_attempt")):
             return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
         detail = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
         message = f"{message_prefix}: {detail}" if detail else message_prefix
@@ -56,6 +64,7 @@ class TaskQueue:
         task = post.update_task(
             task_id,
             expected_status=current["status"],
+            expected_updated_at=current["updated_at"],
             status="ready_to_run",
             error_code=code,
             error_message=message,
@@ -80,8 +89,9 @@ class TaskQueue:
         if status not in RUNNABLE_POSTPROCESS_STATUSES:
             return {"status": "skipped", "reason": "not_runnable", "task": task}
         settings_payload = post.get_settings()
-        worker_status = self.compute.status() if postprocess_task_needs_worker(task, settings_payload) else {}
-        if worker_status and not worker_accepting(worker_status):
+        needs_worker = postprocess_task_needs_worker(task, settings_payload)
+        worker_status = self.compute.status() if needs_worker else {}
+        if needs_worker and not worker_accepting(worker_status):
             updated = record_worker_offline(
                 post,
                 task,
@@ -95,13 +105,17 @@ class TaskQueue:
         held = self.hold_postprocess_task_missing_input(task)
         if held:
             return held
-        claimed = self.claim_postprocess_task_for_dispatch(task)
+        limit = effective_postprocess_worker_limit(settings_payload, worker_status) if needs_worker else None
+        try:
+            claimed = self.claim_postprocess_task_for_dispatch(task, limit)
+        except WorkerCapacityFull:
+            return self.defer_task(task)
         if not claimed:
             return {"status": "skipped", "reason": "status_changed", "task": post.get_task(task_id)}
         try:
-            return self.dispatch_postprocess_task(claimed)
+            return self._dispatch(claimed)
         except Exception as exc:
-            return self.rollback_postprocess_dispatch(task_id, exc)
+            return self.rollback_postprocess_dispatch(claimed, exc)
 
     def reset_postprocess_task_for_retry(self, task: dict[str, Any]) -> str | None:
         post = self.services.postprocess()
@@ -125,7 +139,16 @@ class TaskQueue:
             return None
         return "ready_to_run"
 
-    def claim_postprocess_task_for_dispatch(self, task: dict[str, Any]) -> dict[str, Any] | None:
+    def defer_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        post = self.services.postprocess()
+        task_id = task["id"]
+        if task["status"] == "waiting_worker" and not post.claim_task_status(task_id, {"waiting_worker"}, "ready_to_run"):
+            return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
+        post.add_event_if_due(task_id, "info", "worker_concurrency_full", "算力端并发已满，任务保留在队列",
+                              min_interval_seconds=300)
+        return {"task_id": task_id, "status": "ready_to_run", "reason": "concurrency_full"}
+
+    def claim_postprocess_task_for_dispatch(self, task: dict[str, Any], worker_limit: int | None) -> dict[str, Any] | None:
         task_id = str(task.get("id") or "")
         if not task_id:
             return None
@@ -133,8 +156,9 @@ class TaskQueue:
             return None
         claimed = self.services.postprocess().update_task(
             task_id, expected_status=task["status"], expected_updated_at=task.get("updated_at"),
-            status=DISPATCHING_POSTPROCESS_STATUS, error_code="", error_message="",
-            data={"worker_job_id": "", "worker_result": {}, "worker_done": {}, "worker_payload": {},
+            worker_limit=worker_limit, status=DISPATCHING_POSTPROCESS_STATUS if worker_limit else "version_validating",
+            error_code="", error_message="",
+            data={"dispatch_attempt": uuid4().hex, "worker_job_id": "", "worker_result": {}, "worker_done": {}, "worker_payload": {},
                   "worker_sync": {}, "subtitle_job_id": "", "subtitle_status": {}},
         )
         if claimed:
@@ -211,15 +235,20 @@ class TaskQueue:
 
         def dispatch(task: dict[str, Any], *, local: bool) -> None:
             task_id = task["id"]
-            claimed = self.claim_postprocess_task_for_dispatch(task)
+            try:
+                claimed = self.claim_postprocess_task_for_dispatch(task, None if local else limit)
+            except WorkerCapacityFull:
+                item = self.defer_task(task)
+                (skipped if item["status"] == "skipped" else pending).append(item)
+                return
             if not claimed:
                 skipped.append({"task_id": task_id, "reason": "status_changed"})
                 return
             try:
-                result = {**self.dispatch_postprocess_task(claimed), "task_id": task_id}
+                result = {**self._dispatch(claimed), "task_id": task_id}
             except Exception as exc:
                 prefix = "批量运行本地后处理失败" if local else "批量运行派发失败"
-                result = self.rollback_postprocess_dispatch(task_id, exc, prefix, local=local)
+                result = self.rollback_postprocess_dispatch(claimed, exc, prefix, local=local)
             # Local validation and activation can fail without raising an exception.
             if result.get("reason") == "worker_ack_pending":
                 pending.append(result)
@@ -309,14 +338,14 @@ class TaskQueue:
         updated: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         for task in local_candidates:
-            claimed = self.claim_postprocess_task_for_dispatch(task)
+            claimed = self.claim_postprocess_task_for_dispatch(task, None)
             if not claimed:
                 skipped.append({"task_id": str(task.get("id") or ""), "reason": "status_changed"})
                 continue
             try:
-                updated.append(self.dispatch_postprocess_task(claimed))
+                updated.append(self._dispatch(claimed))
             except Exception as exc:
-                updated.append(self.rollback_postprocess_dispatch(task["id"], exc, "本地后处理失败", local=True))
+                updated.append(self.rollback_postprocess_dispatch(claimed, exc, "本地后处理失败", local=True))
         if not online:
             for task in worker_candidates:
                 record_worker_offline(
@@ -368,15 +397,23 @@ class TaskQueue:
 
         deferred = max(0, len(worker_candidates) - available_slots)
         for task in worker_candidates[:available_slots]:
-            claimed = self.claim_postprocess_task_for_dispatch(task)
+            try:
+                claimed = self.claim_postprocess_task_for_dispatch(task, max_concurrency)
+            except WorkerCapacityFull:
+                item = self.defer_task(task)
+                if item["status"] == "skipped":
+                    skipped.append(item)
+                else:
+                    deferred += 1
+                continue
             if not claimed:
                 skipped.append({"task_id": str(task.get("id") or ""), "reason": "status_changed"})
                 continue
             try:
-                result = self.dispatch_postprocess_task(claimed)
+                result = self._dispatch(claimed)
                 updated.append(result)
             except Exception as exc:
-                updated.append(self.rollback_postprocess_dispatch(str(task["id"]), exc))
+                updated.append(self.rollback_postprocess_dispatch(claimed, exc))
         for task in worker_candidates[available_slots:]:
             if task.get("status") == "waiting_worker":
                 if not post.claim_task_status(task["id"], {"waiting_worker"}, "ready_to_run"):

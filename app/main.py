@@ -346,6 +346,7 @@ subscription_selection = SubscriptionSelection(
 wash_requests = WashRequests(
     services=controller_services,
     subscription_library=subscription_library,
+    compute=compute_gateway,
 )
 
 torrent_client = TorrentClient(

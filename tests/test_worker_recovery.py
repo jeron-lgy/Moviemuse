@@ -13,6 +13,7 @@ from app.controller.postprocess_service import PostprocessService
 from app.controller.postprocessing.activation import MediaActivation
 from app.controller.postprocessing.api import PostprocessAPI
 from app.controller.postprocessing.dispatch import TaskDispatch
+from app.controller.postprocessing.media import MediaProducts
 from app.controller.postprocessing.queue import TaskQueue
 from app.controller.postprocessing.recovery import TaskRecovery
 from app.controller.worker_results import apply_local_result
@@ -35,7 +36,7 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.compute.get_safe.return_value = (None, "timeout")
         self.compute.callback_url.return_value = "http://controller.test/done"
         self.activate = Mock(return_value={"status": "completed"})
-        self.dispatch = TaskDispatch(self.services, self.compute, Mock(), self.activate)
+        self.dispatch = TaskDispatch(self.services, self.compute, MediaProducts(self.services), self.activate)
         self.activation = MediaActivation(self.services, Mock(), Mock(), Mock(), self.dispatch, Mock(), Mock())
         queue = TaskQueue(self.services, self.compute, Mock(), self.dispatch.dispatch_postprocess_task, Mock(), Mock())
         self.recovery = TaskRecovery(self.services, self.compute, Mock(), self.activation, Mock(), queue, self.activate, Mock())

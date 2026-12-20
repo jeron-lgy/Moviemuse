@@ -17,6 +17,7 @@ from ...shared.runtime import frontend_api_token
 from ..dependencies import ComputeGateway, ControllerServices
 from ..path_mapping import rewrite_proxy_path
 from ..postprocess_service import PostprocessService
+from ..worker_results import guarded_activation
 from .media import (
     MediaProducts,
     build_postprocess_original_output_path,
@@ -122,7 +123,8 @@ class TaskDispatch:
                 **settings_payload,
                 "target_codec": task.get("target_codec") or settings_payload.get("target_codec"),
             })
-            output_path = str(task.get("output_path") or self.media_products.avoid_output_conflict(build_postprocess_output_path(task, settings_payload), task_id))
+            planned = str(task.get("output_path") or build_postprocess_output_path(task, settings_payload))
+            output_path = self.media_products.avoid_output_conflict(planned, task_id)
             remote_worker = bool(self.compute.backend_url())
             callback_url = self.compute.callback_url(task_id) if remote_worker else ""
             payload = {
@@ -153,7 +155,8 @@ class TaskDispatch:
             saved_payload = {k: v for k, v in payload.items() if k != "callback_token"}
             pending = post.update_task(
                 task_id, expected_status=task["status"], expected_updated_at=task.get("updated_at"),
-                output_path=output_path, data={"worker_job_id": payload["job_id"], "worker_payload": saved_payload},
+                output_path=output_path, data={"worker_job_id": payload["job_id"], "worker_payload": saved_payload,
+                                               "worker_remote": remote_worker, "worker_cancel_confirmed": False},
             )
             if not pending:
                 return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
@@ -229,7 +232,7 @@ class TaskDispatch:
         post.add_event(task_id, "info", "version_validating", "自动转码和自动字幕均未开启，开始本地托管成品校验", {
             "input_path": input_path,
         })
-        return self.validate_and_activate_postprocess_task(task_id, output_path=input_path)
+        return guarded_activation(post, self.validate_and_activate_postprocess_task, task_id, output_path=input_path)
 
     def submit_postprocess_subtitle_task(self, task: dict[str, Any], video_path: str) -> dict[str, Any]:
         post = self.services.postprocess()

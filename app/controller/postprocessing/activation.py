@@ -10,6 +10,7 @@ from typing import Any, Callable
 from fastapi import HTTPException
 
 from ..dependencies import ControllerServices
+from ..worker_results import guarded_activation
 from ..path_mapping import rewrite_backend_path_to_console
 from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR
 from ..subscriptions.library import SubscriptionLibrary
@@ -50,7 +51,7 @@ class MediaActivation:
         task = post.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="后处理任务不存在")
-        if task.get("status") == "ignored":
+        if task.get("status") in {"ignored", "cancel_pending"}:
             return {"status": "ignored", "reason": "cancelled"}
         if repairs.repair_in_progress(task):
             return {"status": "ignored", "reason": "subtitle_repair_only"}
@@ -412,8 +413,8 @@ class MediaActivation:
                 failure = {"error_code": "subtitle_output_missing", "message": "字幕任务完成但没有输出字幕路径"}
             if failure:
                 failure.update(subtitle_job_id=job_id, job=job or {})
-            result = self.validate_and_activate_postprocess_task(
-                task_id, output_path=str(task.get("output_path") or (job or {}).get("video_path") or ""),
+            result = guarded_activation(
+                post, self.validate_and_activate_postprocess_task, task_id, output_path=str(task.get("output_path") or (job or {}).get("video_path") or ""),
                 subtitle_path=subtitle_path, subtitle_error=failure, worker_result={"subtitle_job": job or {}},
             )
             item = {"task_id": task_id, "status": result.get("status", "completed"), "subtitle_job_id": job_id}

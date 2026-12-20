@@ -76,6 +76,15 @@ class SubtitleRepairTests(unittest.TestCase):
         self.activation.validate_video_output.assert_not_called()
         self.activation.refresh_jellyfin_library.assert_not_called()
 
+    def test_repair_obeys_worker_limit_without_changing_completed_video(self):
+        self.post.update_settings({"max_concurrency": 1})
+        self.post.create_task(av_id="other", task_type="subscription", status="transcoding")
+        with self.assertRaises(HTTPException) as raised:
+            self.retry()
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(self.post.get_task(self.id)["status"], "completed")
+        self.compute.post.assert_not_called()
+
     def test_same_path_new_version_during_validation_is_not_marked(self):
         attempt = self.retry()
         self.assertEqual(attempt["data"]["subtitle_repair_target"]["version_id"], self.version["id"])
@@ -301,7 +310,7 @@ class SubtitleRepairTests(unittest.TestCase):
         store = services.subscriptions.return_value
         store.get_subscribed_av.return_value = [{"id": self.av_id, "wash": {"status": "requested", "task_id": "new"}}]
         library = SubscriptionLibrary(services, Mock())
-        wash = WashRequests(services, library)
+        wash = WashRequests(services, library, self.compute)
         self.retry()
         self.poll()
         self.assertEqual(wash.sync_completed_wash_postprocess_tasks()["synced"], [])

@@ -23,6 +23,13 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             "ffmpeg_bin": "ffmpeg",
         }
 
+    def test_missing_ffprobe_blocks_transcode_readiness(self) -> None:
+        with (patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"),
+              patch("app.worker.worker_readiness_service.find_ffprobe", return_value=None)):
+            result = WorkerReadinessService._ffmpeg_check("ffmpeg")
+        self.assertEqual(result["status"], "fail")
+        self.assertIn("ffprobe", str(result))
+
     def test_ready_scan_verifies_read_write_and_removes_probe(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

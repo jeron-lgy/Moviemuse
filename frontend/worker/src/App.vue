@@ -34,7 +34,7 @@ const nav = [
 const completed = new Set(['completed', 'done', 'success'])
 const failed = new Set(['failed', 'error', 'cancelled'])
 const waiting = new Set(['queued', 'waiting'])
-const running = new Set(['running', 'translating'])
+const running = new Set(['running', 'translating', 'cancelling'])
 
 function go(next) {
   page.value = next
@@ -327,6 +327,8 @@ function downloadStateText(state) {
   return ({ queued: '等待下载', downloading: '正在下载', pausing: '正在暂停', paused: '已暂停', cancelling: '正在取消', failed: '下载失败' })[state] || state
 }
 function statusText(value) {
+  if (value === 'cancelling') return '正在取消'
+  if (value === 'cancelled') return '已取消'
   if (running.has(value)) return '运行中'
   if (waiting.has(value)) return '等待中'
   if (completed.has(value)) return '已完成'

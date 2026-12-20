@@ -9,11 +9,11 @@ from typing import Any
 from fastapi import HTTPException
 
 from ..catalog import canonical_av_id
-from ..dependencies import ControllerServices
+from ..dependencies import ComputeGateway, ControllerServices
 from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR
 from ..postprocessing.media import path_under
 from ..postprocessing.repairs import is_repair_task, repair_in_progress
-from ..worker_results import postprocess_task_is_terminal
+from ..worker_results import postprocess_task_is_terminal, request_task_stop
 from .library import SubscriptionLibrary, task_owned_input_media_path
 
 
@@ -62,6 +62,11 @@ def wash_mode_from_task_type(task_type: str) -> str:
 class WashRequests:
     services: ControllerServices
     subscription_library: SubscriptionLibrary
+    compute: ComputeGateway
+
+    def stop_task(self, task: dict[str, Any], status: str, code: str, message: str) -> dict[str, Any]:
+        return request_task_stop(self.services.postprocess(), self.compute, task,
+                                 final_status=status, code=code, message=message)
 
     def expire_wash_requests_with_postprocess(self) -> int:
         service = self.services.subscriptions()
@@ -76,7 +81,9 @@ class WashRequests:
                 continue
             task = post.get_task(task_id)
             if task and not postprocess_task_is_terminal(task) and not repair_in_progress(task):
-                post.update_task(task_id, status="expired", error_code="wash_expired", error_message="洗版任务超过设置期限，已自动取消")
+                stopped = self.stop_task(task, "expired", "wash_expired", "洗版任务超过设置期限，已自动取消")
+                if stopped["status"] == "cancel_pending":
+                    continue
                 post.add_event(task_id, "info", "wash_expired", "洗版任务超过设置期限，已自动取消", {"av_id": item.get("id", "")})
         return changed
 
@@ -148,14 +155,13 @@ class WashRequests:
         existing = post.get_task(task_id) if task_id else None
         if repair_in_progress(existing):
             existing = None
+        if existing and existing["status"] == "cancel_pending":
+            raise HTTPException(status_code=409, detail="旧洗版任务尚未确认停止，请稍后重试")
         if existing and str(existing.get("task_type") or "") != wash_task_type(mode):
             if not postprocess_task_is_terminal(existing):
-                post.update_task(
-                    task_id,
-                    status="ignored",
-                    error_code="wash_mode_changed",
-                    error_message="洗版目标已变更，旧任务停止跟踪",
-                )
+                stopped = self.stop_task(existing, "ignored", "wash_mode_changed", "洗版目标已变更，旧任务停止跟踪")
+                if stopped["status"] == "cancel_pending":
+                    raise HTTPException(status_code=409, detail="旧洗版任务尚未确认停止，请稍后重试")
             existing = None
         if existing and existing.get("status") not in {"completed", "expired", "ignored"}:
             if existing.get("supersede_version_id") and existing.get("supersede_path"):

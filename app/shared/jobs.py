@@ -19,7 +19,7 @@ def prune_finished_job_registry(registry: dict[str, dict[str, Any]], *, limit: i
     terminal = [
         (job_id, job)
         for job_id, job in registry.items()
-        if str(job.get("status") or "") in {"completed", "failed", "cancelled"}
+        if str(job.get("status") or "") in {"completed", "failed", "cancelled", "worker_done"}
     ]
     terminal.sort(key=lambda item: float(item[1].get("finished_at") or item[1].get("created_at") or 0))
     for job_id, _ in terminal[:overflow]:

@@ -2,9 +2,12 @@
 
 import io
 import os
+import shutil
+import threading
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
@@ -83,12 +86,18 @@ class ComputeBoundaryTests(TestCase):
         }
         transcode.transcode_jobs["j1"] = job
         local = Mock()
+        def command(staged):
+            Path(staged["output_path"]).write_bytes(b"x" * 4096)
+            return ["ffmpeg", staged["output_path"]]
+
+        probe = {"format": {"duration": "10"}, "streams": [{"codec_type": "video", "width": 128, "height": 96}]}
         process = Mock(stderr=io.BytesIO(b""))
         process.wait.return_value = returncode
         process.poll.return_value = returncode
         with (
             patch.object(transcode, "probe_video_duration", return_value=10),
-            patch.object(transcode, "transcode_ffmpeg_command", return_value=["ffmpeg"]),
+            patch.object(transcode, "transcode_ffmpeg_command", side_effect=command),
+            patch.object(transcode, "run_ffprobe", return_value=probe),
             patch.object(transcode, "copy_transcode_output_timestamps", return_value={}),
             patch.object(transcode.subprocess, "Popen", return_value=process),
             patch.object(transcode.httpx, "Client") as transport,
@@ -104,6 +113,62 @@ class ComputeBoundaryTests(TestCase):
         self.assertEqual(post.call_args.args, (url,))
         self.assertEqual(post.call_args.kwargs["headers"], {"X-API-Key": "test-only"})
         self.assertEqual(post.call_args.kwargs["json"]["status"], "worker_done")
+
+    def test_cancel_before_launch_prevents_process_creation(self):
+        transcode.transcode_jobs["j"] = {"id": "j", "task_id": "t", "status": "queued"}
+        result = transcode.cancel_transcode_job("j", "t")
+        self.assertEqual(result["status"], "cancelled")
+        with patch.object(transcode.subprocess, "Popen") as spawn:
+            transcode.run_transcode_job_background("j", Mock())
+            spawn.assert_not_called()
+
+    @skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_authenticated_cancel_waits_for_real_ffmpeg_exit_without_removing_output(self):
+        worker = FastAPI()
+        enabled = Mock(side_effect=AssertionError("cancellation must work while paused"))
+        register_compute_routes(worker, get_subtitle_service=Mock(), save_local_compute_settings=Mock(),
+                                update_transcode_settings=Mock(), create_transcode_job=Mock(),
+                                require_worker_compute_enabled=enabled)
+        client = self.enterContext(TestClient(worker))
+        self.enterContext(patch.dict(os.environ, SUBTITLE_API_TOKEN="test-only"))
+        output = self.root / "existing.mkv"
+        transcode.transcode_jobs["j"] = {"id": "j", "task_id": "t", "status": "queued", "output_path": str(output)}
+        command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi",
+                   "-i", "color=size=32x32:rate=5", "-t", "30", "-c:v", "mpeg4"]
+        self.enterContext(patch.object(transcode, "probe_video_duration", return_value=30))
+        self.enterContext(patch.object(transcode, "transcode_ffmpeg_command",
+                                       side_effect=lambda job: [*command, job["output_path"]]))
+        callback = Mock()
+        thread = threading.Thread(target=transcode.run_transcode_job_background, args=("j", callback), daemon=True)
+        thread.start()
+        process = None
+        try:
+            deadline = time.monotonic() + 5
+            while not process and time.monotonic() < deadline:
+                with transcode.transcode_jobs_lock:
+                    process = transcode._transcode_processes.get("j")
+                time.sleep(0.01)
+            self.assertIsNotNone(process)
+            output.write_bytes(b"keep")
+            url = "/api/transcode/jobs/j/cancel"
+            self.assertEqual(client.post(url, json={"task_id": "t"}).status_code, 401)
+            headers = {"X-API-Key": "test-only"}
+            self.assertEqual(client.post(url, json={"task_id": "other"}, headers=headers).status_code, 409)
+            self.assertIsNone(process.poll())
+            for _ in range(2):
+                response = client.post(url, json={"task_id": "t"}, headers=headers)
+                self.assertEqual(response.json(), {"status": "cancelled", "job_id": "j", "task_id": "t"})
+                self.assertIsNotNone(process.poll())
+        finally:
+            if process and process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(output.read_bytes(), b"keep")
+        self.assertEqual(transcode.transcode_job_snapshot("j")["status"], "cancelled")
+        callback.assert_not_called()
+        enabled.assert_not_called()
 
     def test_local_completion_does_not_reactivate_terminal_task(self):
         local, post = self.run_job()

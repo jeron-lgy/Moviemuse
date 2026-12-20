@@ -34,6 +34,9 @@
           {{ pendingId === job.id ? '提交中' : job.retryLabel || '重试' }}
         </button>
         <button v-else-if="job.canRun" type="button" :disabled="busy" @click="$emit('run', job)">{{ pendingId === job.id ? '提交中' : '运行' }}</button>
+        <button v-else-if="job.canCancelTranscode" type="button" :disabled="busy" @click="$emit('cancel', job)">
+          {{ pendingId === job.id ? '取消中' : job.raw.status === 'cancel_pending' ? '重试取消' : '取消转码' }}
+        </button>
         <button v-else-if="job.repairingSubtitle" type="button" :disabled="busy" @click="$emit('cancel', job)">
           {{ pendingId === job.id ? '取消中' : '取消补做' }}
         </button>

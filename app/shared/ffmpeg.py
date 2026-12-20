@@ -315,7 +315,7 @@ def transcode_ffmpeg_command(job: dict[str, Any]) -> list[str]:
         if "{input}" not in custom_template or "{output}" not in custom_template:
             raise RuntimeError("自定义 FFmpeg 模板必须包含 {input} 和 {output}")
         try:
-            rendered = custom_template.format(
+            values = dict(
                 input=input_path,
                 output=output_path,
                 encoder=encoder,
@@ -325,9 +325,10 @@ def transcode_ffmpeg_command(job: dict[str, Any]) -> list[str]:
                 quality=crf,
                 crf=crf,
             )
+            # Tokenize before substitution so UNC prefixes, spaces and quotes in paths survive.
+            command = [arg.format(**values) for arg in shlex.split(custom_template)]
         except KeyError as exc:
             raise RuntimeError(f"自定义 FFmpeg 模板变量不存在: {exc}") from exc
-        command = shlex.split(rendered)
         if not command:
             raise RuntimeError("自定义 FFmpeg 模板为空")
         expected_executable = Path(ffmpeg).name.casefold()
@@ -358,14 +359,23 @@ def transcode_ffmpeg_command(job: dict[str, Any]) -> list[str]:
     ]
     extra = os.getenv("TRANSCODE_FFMPEG_EXTRA", "").strip()
     if extra:
-        command = command[:-1] + extra.split() + [output_path]
+        command = command[:-2] + extra.split() + [output_path, "-y"]
     return command
 
 
+def find_ffprobe(ffmpeg_bin: str) -> str | None:
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    executable = Path(shutil.which(ffmpeg_bin) or ffmpeg_bin)
+    sibling = executable.parent / ("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    return str(sibling) if sibling.is_file() else None
+
+
 def run_ffprobe(path: Path) -> dict[str, Any]:
-    ffprobe = shutil.which("ffprobe")
+    ffprobe = find_ffprobe(os.getenv("FFMPEG_BIN", "ffmpeg"))
     if not ffprobe:
-        raise RuntimeError("Unraid 控制端未找到 ffprobe，不能校验成品")
+        raise RuntimeError("未找到 ffprobe，不能校验成品")
     result = subprocess.run(
         [
             ffprobe,

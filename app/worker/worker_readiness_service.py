@@ -9,6 +9,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..shared.ffmpeg import find_ffprobe
+
 
 WINDOWS_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -123,6 +125,11 @@ class WorkerReadinessService:
         if not executable:
             return WorkerReadinessService._check(
                 "ffmpeg", "FFmpeg / NVENC", "fail", "未找到 FFmpeg", "请重新安装完整 Worker。", "reinstall"
+            )
+        if not find_ffprobe(ffmpeg_bin):
+            return WorkerReadinessService._check(
+                "ffmpeg", "FFmpeg / NVENC", "fail", "未找到 ffprobe，不能校验成品",
+                "请将 ffprobe 安装到 FFmpeg 同目录或加入 PATH。", "reinstall",
             )
         try:
             result = subprocess.run(

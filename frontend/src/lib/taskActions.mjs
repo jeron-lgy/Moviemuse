@@ -50,12 +50,16 @@ async function submitOne(action, job, { postJson, deleteJson }) {
   if (action === 'cancel' || job.cancelBeforeDelete) {
     const response = await postJson(`${path}/cancel`, {})
     const expected = job.repairingSubtitle ? 'completed' : job.sourceType === 'subtitle' ? 'cancelled' : 'ignored'
+    if (job.canCancelTranscode && response.worker_cancel_confirmed !== true) {
+      return result(job, 'failed', response.message || '尚未确认转码已停止，已保留记录。')
+    }
     if (response.status !== expected || response.worker_cancel_confirmed === false) {
       return result(job, 'failed', response.worker_cancel_confirmed === false
         ? '已停止接收补做结果，算力端尚未确认取消，已保留记录。'
         : response.message || '未确认取消，已保留记录。')
     }
-    if (action === 'cancel') return result(job, 'accepted', '字幕补做已取消，已入库的视频保持不变。')
+    if (action === 'cancel') return result(job, 'accepted', job.canCancelTranscode
+      ? '已确认转码停止，任务记录和已有文件已保留。' : '字幕补做已取消，已入库的视频保持不变。')
   }
   if (action !== 'delete') throw new Error('不支持的操作')
   const response = await deleteJson(path)
@@ -69,7 +73,7 @@ export async function submitTasks(action, jobs, api, { bulk = false } = {}) {
   const eligible = (job) => {
     if (action === 'retry') return job.canRetry
     if (action === 'run') return job.canRun
-    if (action === 'cancel') return job.repairingSubtitle
+    if (action === 'cancel') return job.repairingSubtitle || job.canCancelTranscode
     return action === 'delete'
   }
   const results = []
@@ -111,7 +115,7 @@ export function taskReport(action, results, selectedIds) {
   const summary = Object.keys(counts).filter(key => counts[key]).map(key => `${labels[key]} ${counts[key]}`).join('，')
   return {
     summary: results.length === 1 && results[0].outcome === 'accepted' && results[0].message
-      ? results[0].message : `${{ run: '运行', retry: '重试', delete: '删除', cancel: '取消补做' }[action]}共 ${results.length} 项，${summary}。`,
+      ? results[0].message : `${{ run: '运行', retry: '重试', delete: '删除', cancel: '取消' }[action]}共 ${results.length} 项，${summary}。`,
     failed: counts.failed > 0,
     details
   }

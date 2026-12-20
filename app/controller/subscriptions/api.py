@@ -170,7 +170,9 @@ class SubscriptionAPI:
             task_status = "expired" if status == "expired" else "ignored"
             error_code = "wash_expired" if status == "expired" else "user_cancelled"
             message = "洗版任务超过设置期限，已自动取消" if status == "expired" else "用户取消洗版跟踪"
-            self.services.postprocess().update_task(task["id"], status=task_status, error_code=error_code, error_message=message)
+            stopped = self.wash_requests.stop_task(task, task_status, error_code, message)
+            if stopped["status"] == "cancel_pending":
+                raise HTTPException(status_code=409, detail="算力端尚未确认停止洗版转码，已保留记录并等待重连")
             self.services.postprocess().add_event(task["id"], "info", "wash_status_cancelled", message, {"av_id": av_id, "status": status})
         wash_payload: dict[str, Any] = {
             "mode": mode,

@@ -45,6 +45,24 @@ DEFAULT_POSTPROCESS_SETTINGS: dict[str, Any] = {
 
 
 TERMINAL_TASK_STATUSES = {"completed", "failed", "ignored", "expired", "conflict"}
+WORKER_ACTIVE_TASK_STATUSES = {
+    "dispatching", "sent_to_worker", "transcoding", "cancel_pending", "worker_done",
+    "transcode_validating", "transcode_done", "subtitle_processing", "subtitle_validating",
+}
+
+
+class WorkerCapacityFull(Exception):
+    """No slot was available at the instant of the write."""
+
+
+def _check_worker_capacity(conn: sqlite3.Connection, limit: int) -> None:
+    placeholders = ",".join("?" for _ in WORKER_ACTIVE_TASK_STATUSES)
+    active = conn.execute(
+        f"SELECT COUNT(*) FROM postprocess_tasks WHERE status IN ({placeholders})",
+        tuple(WORKER_ACTIVE_TASK_STATUSES),
+    ).fetchone()[0]
+    if active >= limit:
+        raise WorkerCapacityFull
 
 
 POSTPROCESS_TABLE_COLUMNS: dict[str, dict[str, str]] = {
@@ -455,7 +473,7 @@ class PostprocessService:
 
     def update_task(
         self, task_id: str, *, expected_status: str | None = None,
-        expected_updated_at: float | None = None, **fields: Any,
+        expected_updated_at: float | None = None, worker_limit: int | None = None, **fields: Any,
     ) -> dict[str, Any] | None:
         allowed = {
             "status", "source_version_id", "supersede_version_id", "supersede_path", "torrent_hash",
@@ -500,6 +518,10 @@ class PostprocessService:
             where += " AND updated_at = ?"
             params.append(expected_updated_at)
         with self._connect() as conn:
+            if worker_limit is not None:
+                # The count and claim must serialize even across different DB connections.
+                conn.execute("BEGIN IMMEDIATE")
+                _check_worker_capacity(conn, worker_limit)
             cursor = conn.execute(f"UPDATE postprocess_tasks SET {', '.join(assignments)} WHERE {where}", params)
             if cursor.rowcount != 1:
                 return None
@@ -507,7 +529,7 @@ class PostprocessService:
 
     @contextmanager
     def subtitle_repair_state(
-        self, task_id: str,
+        self, task_id: str, *, worker_limit: int | None = None,
     ) -> Iterator[tuple[dict[str, Any] | None, dict[str, Any] | None]]:
         """Serialize repair transitions with cancellation and media version changes.
 
@@ -521,6 +543,8 @@ class PostprocessService:
                 yield None, None
                 return
             task = row_to_task(row)
+            if worker_limit is not None:
+                _check_worker_capacity(conn, worker_limit)
             active = conn.execute(
                 "SELECT * FROM media_versions WHERE av_id = ? AND status = 'active' ORDER BY activated_at DESC LIMIT 1",
                 (task["av_id"],),

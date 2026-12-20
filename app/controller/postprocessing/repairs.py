@@ -60,8 +60,8 @@ def target_matches(task: dict[str, Any], version: dict[str, Any] | None) -> bool
     return path == Path(version["path"]) and (not target or path == Path(target.get("path") or ""))
 
 
-def begin_repair(post: PostprocessService, task: dict[str, Any], source_id: str) -> dict[str, Any]:
-    with post.subtitle_repair_state(task["id"]) as (current, version):
+def begin_repair(post: PostprocessService, task: dict[str, Any], source_id: str, worker_limit: int) -> dict[str, Any]:
+    with post.subtitle_repair_state(task["id"], worker_limit=worker_limit) as (current, version):
         if not current or current["status"] != "completed" or current["updated_at"] != task["updated_at"]:
             raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
         if not target_matches(current, version):

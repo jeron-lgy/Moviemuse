@@ -2,6 +2,7 @@
 
 import gc
 import json
+import logging
 import math
 import os
 import queue
@@ -531,7 +532,23 @@ def translation_source_segments(
     return prepared, extracted_count
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    # Keep the previous complete file visible until the replacement is flushed.
+    temporary = path.with_name(f".moviemuse-{uuid.uuid4().hex}.part")
+    with temporary.open("x", encoding="utf-8") as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def _require_subtitle_content(segments: list[SubtitleSegment], translated: bool) -> None:
+    if not any((segment.translated_text if translated else segment.text).strip() for segment in segments):
+        raise ValueError("没有有效字幕内容，保留已有字幕")
+
+
 def write_srt(path: Path, segments: list[SubtitleSegment], translated: bool = False, bilingual: bool = False) -> None:
+    _require_subtitle_content(segments, translated or bilingual)
     lines: list[str] = []
     for index, segment in enumerate(segments, start=1):
         text = segment.translated_text if translated else segment.text
@@ -545,10 +562,11 @@ def write_srt(path: Path, segments: list[SubtitleSegment], translated: bool = Fa
                 "",
             ]
         )
-    path.write_text("\n".join(lines), encoding="utf-8")
+    _atomic_write_text(path, "\n".join(lines))
 
 
 def write_vtt(path: Path, segments: list[SubtitleSegment], translated: bool = False) -> None:
+    _require_subtitle_content(segments, translated)
     lines = ["WEBVTT", ""]
     for segment in segments:
         text = segment.translated_text if translated else segment.text
@@ -559,7 +577,7 @@ def write_vtt(path: Path, segments: list[SubtitleSegment], translated: bool = Fa
                 "",
             ]
         )
-    path.write_text("\n".join(lines), encoding="utf-8")
+    _atomic_write_text(path, "\n".join(lines))
 
 
 class SubtitleService:
@@ -1849,16 +1867,34 @@ class SubtitleService:
             return
         try:
             raw_jobs = json.loads(self.jobs_path.read_text(encoding="utf-8"))
-            for raw_job in raw_jobs:
+            if not isinstance(raw_jobs, list):
+                raise ValueError("字幕任务列表格式错误")
+        except ValueError:
+            damaged = self.jobs_path.with_name(f"subtitle_jobs.{uuid.uuid4().hex}.corrupt")
+            self.jobs_path.rename(damaged)
+            logging.getLogger(__name__).warning("字幕任务列表损坏，已保留原文件 %s", damaged)
+            return
+        interrupted = False
+        for raw_job in raw_jobs:
+            try:
                 job = SubtitleJob(**raw_job)
-                if job.status in {"queued", "running", "translating"}:
-                    job.status = "failed"
-                    job.message = "服务重启后任务已中断，请重新提交"
-                self.jobs[job.id] = job
-        except Exception:
-            self.jobs = {}
+                if not isinstance(job.id, str) or not job.id or not isinstance(job.status, str):
+                    raise ValueError("无效的字幕任务")
+                job.created_at = float(job.created_at)
+                job.updated_at = float(job.updated_at)
+            except (TypeError, ValueError):
+                logging.getLogger(__name__).warning("跳过损坏的字幕任务记录")
+                continue
+            if job.status in {"queued", "running", "translating"}:
+                job.status = "failed"
+                job.error = job.message = "服务重启后任务已中断，请重新提交"
+                job.finished_at = job.updated_at = time.time()
+                interrupted = True
+            self.jobs[job.id] = job
+        if interrupted:
+            self._save_jobs_locked()
 
     def _save_jobs_locked(self) -> None:
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         payload = [asdict(job) for job in sorted(self.jobs.values(), key=lambda item: item.created_at)]
-        self.jobs_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(self.jobs_path, json.dumps(payload, ensure_ascii=False, indent=2))

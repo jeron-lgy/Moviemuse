@@ -1,0 +1,281 @@
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from fastapi import HTTPException
+
+from app.shared import subtitle_service as subtitles
+from app.shared import transcode as worker
+from app.shared.transcode_output import file_identity, publish_output, stage_command
+from app.shared.transcode_store import TranscodeStore
+
+
+class TranscodeRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.data = self.root / "data"
+        self.source = self.root / "input video.mkv"
+        self.output = self.root / "output video.mkv"
+        self.enterContext(patch.dict(os.environ, APP_DATA_DIR=str(self.data), MEDIA_DIRS=str(self.root),
+                                     COMPUTE_ALLOWED_MEDIA_DIRS=str(self.root), TRANSCODE_FFMPEG_EXTRA=""))
+        for name, value in (("transcode_jobs", {}), ("_store", None), ("_last_checkpoint", {})):
+            self.enterContext(patch.object(worker, name, value))
+        self.payload = {"job_id": "job", "task_id": "task", "input_path": str(self.source),
+                        "output_path": str(self.output), "target_codec": "av1"}
+        self.callback = Mock()
+
+    def create(self, **fields):
+        return worker.create_transcode_job({**self.payload, **fields}, on_local_result=self.callback, start=False)
+
+    def restart(self):
+        worker._store = None
+        worker.initialize_transcode_jobs()
+        return worker.transcode_job_snapshot("job")
+
+    def test_process_exit_restores_inflight_without_relaunch_or_credentials(self):
+        script = """
+import json, os, sys
+from app.shared import transcode as worker
+payload = json.loads(sys.argv[1])
+for key in ("job", "waiting", "stopping", "stopped"):
+    job = worker.create_transcode_job(dict(payload, job_id=key, output_path=payload["output_path"]+key),
+                                      on_local_result=None, start=False)
+    if key == "job":
+        worker.set_transcode_job(key, status="running", progress=0.42, command=["private-command"])
+    if key == "stopping":
+        worker.set_transcode_job(key, status="cancelling")
+    if key == "stopped":
+        worker.cancel_transcode_job(key, "task")
+os._exit(23)
+"""
+        payload = dict(self.payload, callback_token="private-token", callback_url="https://private-host",
+                       ffmpeg_custom_template="private-template")
+        result = subprocess.run([sys.executable, "-c", script, json.dumps(payload)], timeout=20)
+        self.assertEqual(result.returncode, 23)
+        with patch.object(worker, "start_transcode_job") as start:
+            job = self.restart()
+            self.assertEqual(job["progress"], 0.42)
+            self.assertEqual(job["error_code"], "worker_interrupted")
+            self.assertEqual(worker.transcode_job_snapshot("stopped")["status"], "cancelled")
+            for key in ("job", "waiting", "stopping"):
+                self.assertEqual(worker.transcode_job_snapshot(key)["status"], "failed")
+            repeated = worker.create_transcode_job(dict(payload, output_path=str(self.output) + "job"),
+                                                   on_local_result=self.callback)
+            self.assertEqual(repeated, job)
+            self.assertEqual(self.restart(), job)
+            start.assert_not_called()
+        self.assertNotIn(b"private-", worker._store.path.read_bytes())
+        with self.assertRaises(HTTPException) as conflict:
+            self.create(task_id="different")
+        self.assertEqual(conflict.exception.status_code, 409)
+
+    def test_registration_storage_failure_does_not_accept_or_start(self):
+        with (patch.object(TranscodeStore, "save", side_effect=OSError("disk full")),
+              patch.object(worker, "start_transcode_job") as start, self.assertRaises(HTTPException) as error):
+            worker.create_transcode_job(self.payload, on_local_result=self.callback)
+        self.assertEqual(error.exception.status_code, 503)
+        start.assert_not_called()
+        self.assertEqual(worker.transcode_jobs, {})
+
+    def test_progress_is_throttled_and_cancelled_receipt_survives_bad_neighbor(self):
+        self.create(callback_token="private")
+        self.assertNotIn("callback_token", worker.transcode_jobs_payload()[0])
+        with patch.object(worker._store, "save", wraps=worker._store.save) as save:
+            worker.set_transcode_job("job", status="running")
+            for index in range(50):
+                worker.set_transcode_job("job", frame=index)
+            self.assertEqual(save.call_count, 1)
+            worker.cancel_transcode_job("job", "task")
+        db = sqlite3.connect(worker._store.path)
+        try:
+            db.execute("INSERT INTO jobs VALUES ('broken', '{')")
+            db.commit()
+        finally:
+            db.close()
+        with self.assertLogs("app.shared.transcode_store", level="WARNING"):
+            self.assertEqual(self.restart()["status"], "cancelled")
+
+    def test_publication_crash_window_requires_exact_file_identity(self):
+        for key in ("job", "missing", "unrelated"):
+            output = self.root / (key + ".mkv")
+            self.create(job_id=key, output_path=str(output))
+            stage = self.root / (key + ".part")
+            stage.write_bytes(b"verified")
+            identity = file_identity(stage)
+            worker.set_transcode_job(key, status="running", publication=identity, temporary_path=str(stage))
+            if key == "job":
+                publish_output(stage, output, identity)
+            elif key == "unrelated":
+                output.write_bytes(b"existing")
+                os.utime(output, ns=(identity["mtime_ns"], identity["mtime_ns"]))
+        self.assertEqual(self.restart()["status"], "worker_done")
+        self.assertEqual(self.restart()["progress_percent"], 100)
+        for key in ("missing", "unrelated"):
+            self.assertEqual(worker.transcode_job_snapshot(key)["status"], "failed")
+            self.assertTrue((self.root / (key + ".part")).exists())
+        self.assertEqual((self.root / "unrelated.mkv").read_bytes(), b"existing")
+
+    def run_fake(self, *, duration=10, returncode=0, during_probe=None):
+        self.create()
+        process = Mock(stderr=io.BytesIO(b""))
+        process.poll.return_value = process.wait.return_value = returncode
+
+        def launch(command, **kwargs):
+            self.assertNotIn(str(self.output), command)
+            self.assertIn("-n", command)
+            self.assertNotIn("-y", command)
+            temporary = Path(command[-1])
+            self.assertEqual(temporary.suffix, ".part")
+            self.assertEqual(temporary.parent, self.output.parent)
+            temporary.write_bytes(b"x" * 5000)
+            return process
+
+        def probe(path):
+            if during_probe:
+                during_probe()
+            return {"format": {"duration": duration}, "streams": [
+                {"codec_type": "video", "codec_name": "av1", "width": 192, "height": 108}]}
+
+        with (patch.object(worker, "probe_video_duration", return_value=10),
+              patch.object(worker, "run_ffprobe", side_effect=probe),
+              patch.object(worker.subprocess, "Popen", side_effect=launch)):
+            worker.run_transcode_job_background("job", self.callback)
+        return worker.transcode_job_snapshot("job")
+
+    def test_truncated_video_despite_success_exit_is_not_published(self):
+        job = self.run_fake(duration=2)
+        self.assertEqual(job["error_code"], "invalid_output")
+        self.assertEqual(self.callback.call_args.args[1]["status"], "failed")
+        self.assertFalse(self.output.exists())
+        self.assertTrue(Path(job["temporary_path"]).exists())
+        self.assertEqual(self.restart()["status"], "failed")
+
+    def test_nonzero_exit_only_leaves_private_partial(self):
+        job = self.run_fake(returncode=1)
+        self.assertEqual(job["returncode"], 1)
+        self.assertTrue(Path(job["temporary_path"]).exists())
+        self.assertFalse(self.output.exists())
+
+    def test_target_conflict_before_launch(self):
+        self.create()
+        with self.assertRaises(HTTPException) as error:
+            self.create(job_id="other")
+        self.assertEqual(error.exception.status_code, 409)
+        self.output.write_bytes(b"keep")
+        with patch.object(worker.subprocess, "Popen") as spawn:
+            worker.run_transcode_job_background("job", self.callback)
+            spawn.assert_not_called()
+        self.assertEqual(self.output.read_bytes(), b"keep")
+        self.assertEqual(self.restart()["error_code"], "output_conflict")
+
+    def test_checkpoint_failure_prevents_publication(self):
+        save = TranscodeStore.save
+
+        def fail_manifest(store, job, removed=None):
+            if job["status"] == "running" and job.get("publication"):
+                raise OSError("disk full")
+            return save(store, job, removed)
+
+        with patch.object(TranscodeStore, "save", fail_manifest):
+            job = self.run_fake()
+        self.assertEqual(job["status"], "failed")
+        self.assertFalse(self.output.exists())
+        self.assertTrue(Path(job["temporary_path"]).exists())
+        self.assertEqual(self.restart()["status"], "failed")
+
+    def test_late_conflict_preserves_both_files(self):
+        job = self.run_fake(during_probe=lambda: self.output.write_bytes(b"other writer"))
+        self.assertEqual(job["error_code"], "output_conflict")
+        self.assertEqual(self.output.read_bytes(), b"other writer")
+        self.assertTrue(Path(job["temporary_path"]).exists())
+
+    def test_cancel_during_validation_never_publishes_or_calls_back(self):
+        job = self.run_fake(during_probe=lambda: worker.cancel_transcode_job("job", "task"))
+        self.assertEqual(job["status"], "cancelled")
+        self.callback.assert_not_called()
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.restart()["status"], "cancelled")
+
+    def test_template_keeps_unc_share_and_spaces_as_single_arguments(self):
+        source = r"\\server\video folder\input.mkv"
+        temporary = r"\\server\video folder\.moviemuse-id.part"
+        args = worker.transcode_ffmpeg_command({
+            "input_path": source, "output_path": temporary, "ffmpeg_custom_enabled": True,
+            "ffmpeg_custom_template": 'ffmpeg -i "{input}" "{output}"',
+        })
+        self.assertEqual(args, ["ffmpeg", "-i", source, temporary])
+
+    def test_extra_arguments_do_not_duplicate_target(self):
+        with patch.dict(os.environ, TRANSCODE_FFMPEG_EXTRA="-threads 2"):
+            args = worker.transcode_ffmpeg_command({**self.payload, "output_path": "temp.part"})
+        command = stage_command(args, Path("temp.part"), Path("movie.mp4"))
+        self.assertEqual(command[-5:], ["-threads", "2", "-f", "mp4", "temp.part"])
+        self.assertEqual(command.count("temp.part"), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg and ffprobe")
+    def test_real_ffmpeg_custom_template_then_lost_callback(self):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x108:rate=12",
+                        "-t", "2", "-c:v", "mpeg4", str(self.source)], check=True, timeout=20)
+        self.create(target_codec="h265", ffmpeg_mode="custom", ffmpeg_custom_template=(
+            'ffmpeg -nostdin -loglevel error -i "{input}" -c:v libx265 -preset ultrafast '
+            '-x265-params pools=1 -an "{output}" -y'))
+        self.callback.side_effect = RuntimeError("controller offline")
+        worker.run_transcode_job_background("job", self.callback)
+        job = worker.transcode_job_snapshot("job")
+        self.assertEqual(job["status"], "worker_done", job.get("stderr_tail") or job.get("error"))
+        self.assertTrue(self.output.is_file())
+        self.assertFalse(Path(job["temporary_path"]).exists())
+        self.assertEqual(job["callback_error"], "controller offline")
+        self.assertEqual(job["timestamp_copy"]["target_path"], str(self.output))
+        self.assertEqual(self.callback.call_args.args[1]["output_path"], str(self.output))
+        self.assertEqual(self.restart()["status"], "worker_done")
+
+
+class SubtitleRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.service = subtitles.SubtitleService.__new__(subtitles.SubtitleService)
+        self.service.settings = Mock(data_dir=self.root)
+        self.service.jobs_path = self.root / "subtitle_jobs.json"
+        self.service.jobs = {}
+
+    def test_one_malformed_record_does_not_discard_rest_and_interrupt_is_persisted(self):
+        job = subtitles.SubtitleJob("j", "video", "output", None, "zh", "small", True, status="translating")
+        rows = [None, asdict(job), dict(asdict(job), id="done", status="completed")]
+        self.service.jobs_path.write_text(json.dumps(rows), encoding="utf-8")
+        with self.assertLogs("app.shared.subtitle_service", level="WARNING"):
+            self.service._load_jobs()
+        saved = {item["id"]: item for item in json.loads(self.service.jobs_path.read_text(encoding="utf-8"))}
+        self.assertEqual(saved["j"]["status"], "failed")
+        self.assertTrue(saved["j"]["finished_at"])
+        self.assertEqual(saved["done"]["status"], "completed")
+
+    def test_empty_transcription_or_translation_preserves_subtitles(self):
+        for writer in (subtitles.write_srt, subtitles.write_vtt):
+            path = self.root / "subtitle"
+            path.write_bytes(b"previous")
+            with self.assertRaises(ValueError):
+                writer(path, [])
+            with self.assertRaises(ValueError):
+                writer(path, [subtitles.SubtitleSegment(0, 1, "source")], translated=True)
+            self.assertEqual(path.read_bytes(), b"previous")
+
+    def test_failed_atomic_replace_keeps_previous_job_list_and_subtitles(self):
+        segments = [subtitles.SubtitleSegment(0, 1, "new")]
+        for name, write in [("subtitle_jobs.json", self.service._save_jobs_locked),
+                            ("movie.srt", lambda: subtitles.write_srt(path, segments)),
+                            ("movie.vtt", lambda: subtitles.write_vtt(path, segments))]:
+            path = self.root / name
+            path.write_bytes(b"previous")
+            with patch.object(os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+                write()
+            self.assertEqual(path.read_bytes(), b"previous")

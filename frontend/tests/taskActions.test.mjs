@@ -2,6 +2,27 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { submitTasks, taskReport } from '../src/lib/taskActions.mjs'
 
+test('转码取消未确认时不删除，确认以后才能删除', async () => {
+  const job = task('worker', { canCancelTranscode: true, cancelBeforeDelete: true })
+  const calls = []
+  const api = {
+    postJson: async () => ({ status: 'cancel_pending', worker_cancel_confirmed: false }),
+    deleteJson: async path => { calls.push(path); return { status: 'ok', deleted: job } }
+  }
+  const [pending] = await submitTasks('delete', [job], api)
+  assert.equal(pending.outcome, 'failed')
+  assert.match(pending.message, /转码/)
+  api.postJson = async () => ({ status: 'ignored' })
+  assert.equal((await submitTasks('delete', [job], api))[0].outcome, 'failed')
+  assert.deepEqual(calls, [])
+  api.postJson = async () => ({ status: 'ignored', worker_cancel_confirmed: true })
+  const [confirmed] = await submitTasks('cancel', [job], api)
+  assert.equal(confirmed.outcome, 'accepted')
+  assert.match(confirmed.message, /已确认转码停止/)
+  assert.equal((await submitTasks('delete', [job], api))[0].outcome, 'accepted')
+  assert.deepEqual(calls, ['/api/postprocess/tasks/worker'])
+})
+
 test('派发回执丢失或算力暂停时显示等待原因，不误报成功', async () => {
   const jobs = [task('job', { canRetry: true })]
   for (const [status, reason, expected] of [
