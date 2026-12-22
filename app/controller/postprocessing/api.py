@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 from ...shared.access import require_subtitle_token
+from ...shared.compute_protocol import negotiate, valid_version
 from ...shared.ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
 from ...shared.jobs import job_payload
 from ..dependencies import ComputeGateway, ControllerServices
@@ -15,9 +17,10 @@ from ..postprocess_service import WorkerCapacityFull
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions.wash import WashRequests
 from ..subtitle_cache import subtitle_job_from_result
+from ..worker_binding import binding, matches_node, matches_receipt
 from ..worker_results import (
     accepts_transcode_result, cancel_review_attempt, finish_task_stop, guarded_activation,
-    postprocess_task_is_terminal, request_task_stop, same_execution_mode, transcode_attempt, worker_online, worker_snapshot,
+    postprocess_task_is_terminal, request_task_stop, same_execution_mode, transcode_attempt, worker_failure_code, worker_online, worker_snapshot,
 )
 from . import repairs, storage
 from .queue import TaskQueue, effective_postprocess_worker_limit
@@ -89,19 +92,24 @@ class PostprocessAPI:
         if remote:
             # Older workers ignore unknown retry fields and can overwrite the live subtitle.
             status = self.compute.status()
+            negotiate(status, "isolated_subtitle_repair")
             if not status.get("online") or status.get("compute_enabled") is False:
                 raise HTTPException(status_code=503, detail="算力端暂不可用，请恢复连接后重试")
-            if not status.get("isolated_subtitle_repair"):
+            if not status.get("protocol_version") and not status.get("isolated_subtitle_repair"):
                 raise HTTPException(status_code=409, detail="算力端不支持隔离字幕补做，请先更新算力端")
+        if not matches_node(task, self.compute, status, subtitle=True):
+            raise HTTPException(status_code=409, detail="字幕补做需要连接原接收端")
         translate_backend = str(self.compute.subtitle_defaults()["translate_backend"])
         try:
-            attempt = repairs.begin_repair(post, task, source_job_id, effective_postprocess_worker_limit(post.get_settings(), status))
+            attempt = repairs.begin_repair(post, task, source_job_id, effective_postprocess_worker_limit(post.get_settings(), status),
+                                           owner=binding(self.compute.backend_url(), status, subtitle=True))
         except WorkerCapacityFull as exc:
             raise HTTPException(status_code=409, detail="算力端并发已满，字幕补做未提交，请稍后重试") from exc
         try:
             if remote:
                 result = self.compute.post(f"/api/subtitle/jobs/{source_job_id}/retry", {
                     "translate_backend": translate_backend, "subtitle_repair_only": True,
+                    **({"worker_id": status["worker_id"]} if status.get("worker_id") else {}),
                 })
             else:
                 try:
@@ -221,6 +229,8 @@ class PostprocessAPI:
                 or not same_execution_mode(task, self.compute)):
             raise HTTPException(status_code=409, detail="请核对此次转码，刷新后确认")
         status = self.compute.status()
+        if not matches_node(task, self.compute, status):
+            raise HTTPException(status_code=409, detail="请连接派发任务的原接收端")
         if not worker_online(status):
             raise HTTPException(status_code=409, detail="算力端离线，无法核对当前执行清单")
         jobs, complete = worker_snapshot(self.compute, status)
@@ -249,6 +259,8 @@ class PostprocessAPI:
         payload = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
         if not isinstance(payload, dict):
             payload = {}
+        if not valid_version(payload):
+            return {"status": "ignored", "reason": "incompatible_protocol"}
         status = str(payload.get("status") or "worker_done").lower()
         post = self.services.postprocess()
         task = post.get_task(task_id)
@@ -268,6 +280,8 @@ class PostprocessAPI:
             return {"status": "ignored", "reason": "not_terminal"}
         subtitle_id = (task.get("data") or {}).get("subtitle_job_id")
         subtitle_failure = task["status"] == "subtitle_processing" and failed and subtitle_id and payload.get("job_id") == subtitle_id
+        if subtitle_failure and not matches_receipt(task, payload, subtitle=True):
+            return {"status": "ignored", "reason": "stale_worker_result"}
         if not subtitle_failure and not accepts_transcode_result(task, payload):
             return {"status": "ignored", "reason": "stale_worker_result"}
         message = str(payload.get("error") or payload.get("message") or "算力端任务失败")
@@ -275,14 +289,15 @@ class PostprocessAPI:
         claimed = post.update_task(
             task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
             status="failed" if terminal_failure else "worker_done",
-            error_code="worker_failed" if terminal_failure else "",
-            error_message=message if terminal_failure else "", data={"worker_done": payload},
+            error_code=worker_failure_code(payload) if terminal_failure else "",
+            error_message=message if terminal_failure else "", data={} if subtitle_failure else {"worker_done": payload},
         )
         if not claimed:
             return {"status": "ignored", "reason": "status_changed"}
         if subtitle_failure:
             post.add_event(task_id, "error", "worker_done", "字幕算力端回报失败，继续保留并激活视频成品", payload)
-            return guarded_activation(
+            return await run_in_threadpool(
+                guarded_activation,
                 post, self.validate_and_activate_postprocess_task, task_id, output_path=str(task.get("output_path") or payload.get("output_path") or payload.get("video_path") or ""),
                 subtitle_error={"error_code": "subtitle_failed", "message": message, "worker_payload": payload},
                 worker_result=payload,
@@ -294,7 +309,8 @@ class PostprocessAPI:
         worker_payload = (task.get("data") or {}).get("worker_payload") if isinstance(task.get("data"), dict) else {}
         if not isinstance(worker_payload, dict):
             worker_payload = {}
-        return guarded_activation(
+        return await run_in_threadpool(
+            guarded_activation,
             self.services.postprocess(), self.validate_and_activate_postprocess_task, task_id,
             output_path=str(payload.get("console_output_path") or worker_payload.get("console_output_path") or payload.get("output_path") or payload.get("video_path") or ""),
             subtitle_path=str(payload.get("subtitle_path") or payload.get("srt_path") or ""),
@@ -305,7 +321,11 @@ class PostprocessAPI:
         payload = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
         if not isinstance(payload, dict):
             payload = {}
-        return guarded_activation(
+        task = self.services.postprocess().get_task(task_id)
+        if task and (transcode_attempt(task) or task["data"].get("worker_done")):
+            raise HTTPException(status_code=409, detail="已派发的转码仅可通过本次执行回执验收，请在文件管理中只读核对")
+        return await run_in_threadpool(
+            guarded_activation,
             self.services.postprocess(), self.validate_and_activate_postprocess_task, task_id,
             output_path=str(payload.get("output_path") or ""),
             subtitle_path=str(payload.get("subtitle_path") or ""),

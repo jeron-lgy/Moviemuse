@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -31,6 +32,34 @@ def settings() -> tuple[list[Path], Path, Path]:
     trash_dir = Path(os.getenv("TRASH_DIR", default_trash))
     data_dir = Path(os.getenv("APP_DATA_DIR", default_data))
     return media_dirs, trash_dir, data_dir
+
+
+def worker_id() -> str:
+    """One identity per installation, independent of pairings, host names and the job DB."""
+    directory = settings()[2]
+    path = directory / "worker-id"
+    if not path.exists():
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary = directory / f".worker-id-{uuid.uuid4().hex}"
+        try:
+            with temporary.open("x", encoding="ascii") as stream:
+                stream.write(uuid.uuid4().hex)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                # Publish a complete value without replacing a concurrent creator's ID.
+                if os.name == "nt":
+                    os.rename(temporary, path)
+                else:
+                    os.link(temporary, path)
+            except FileExistsError:
+                pass
+        finally:
+            temporary.unlink(missing_ok=True)
+    value = path.read_text(encoding="ascii").strip()
+    if len(value) != 32 or uuid.UUID(value).hex != value:
+        raise ValueError("设备 ID 文件无效，请恢复原有 worker-id")
+    return value
 
 
 LOCAL_TIMEZONE = os.getenv("MOVIEMUSE_TIMEZONE", "Asia/Shanghai")

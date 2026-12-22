@@ -362,7 +362,10 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <div class="top-divider" />
       <div class="online" :class="{ offline: !connected && !loading, connecting: loading }"><i /> {{ loading ? '正在连接' : connected ? '在线' : '连接异常' }}</div>
       <div class="top-divider" />
-      <div class="hostname">主机名： {{ status?.hostname || '正在连接...' }}</div>
+      <div class="hostname">
+        <div>{{ status?.hostname || '正在连接...' }}</div>
+        <div v-if="status?.worker_id" :title="status.worker_id">设备 ID {{ status.worker_id.slice(0, 8) }}</div>
+      </div>
       <button class="runtime-toggle" :class="{ stopped: !computeEnabled }" :disabled="runtimeBusy || !connected" :title="computeEnabled ? '关闭后不再接收新任务，当前任务会继续完成' : '启动后恢复接收新任务'" @click="toggleRuntime">
         <component :is="computeEnabled ? PowerOff : Power" :size="16" />
         {{ runtimeBusy ? '处理中' : computeEnabled ? '关闭算力' : '启动算力' }}

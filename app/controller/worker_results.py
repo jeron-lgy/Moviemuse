@@ -11,11 +11,14 @@ from typing import Any, Callable, Iterator
 
 from fastapi import HTTPException
 
+from ..shared.compute_protocol import VERSION, incompatibility, valid_version
 from ..shared.transcode import cancel_transcode_job, transcode_inventory
 from .dependencies import ComputeGateway
+from .worker_binding import matches_node, matches_receipt
 from .path_mapping import rewrite_backend_path_to_console
 from .postprocess_service import PostprocessService, TERMINAL_TASK_STATUSES
 from .postprocessing.repairs import repair_in_progress
+from .postprocessing.identity import require_review, verify_output
 
 
 WorkerSnapshot = tuple[list[dict[str, Any]], bool]
@@ -60,6 +63,15 @@ def guarded_activation(post: PostprocessService, activate: Callable[..., Any], t
         if before["status"] in {"ignored", "cancel_pending"}:
             return {"status": "ignored", "reason": "status_changed"}
         try:
+            try:
+                proof = verify_output(before, kwargs.get("output_path", ""))
+            except (ValueError, OSError) as exc:
+                return require_review(post, before, exc)
+            if proof:
+                current = post.get_task(task_id)
+                if not current or current["status"] != before["status"] or current["updated_at"] != before["updated_at"]:
+                    return {"status": "ignored", "reason": "status_changed"}
+                kwargs["proof"] = proof
             return activate(task_id, **kwargs)
         except Exception as exc:
             current = post.get_task(task_id)
@@ -83,8 +95,18 @@ def guarded_activation(post: PostprocessService, activate: Callable[..., Any], t
             return {"status": state, "message": message}
 
 
+def worker_failure_code(payload: dict[str, Any]) -> str:
+    code = payload.get("error_code")
+    if isinstance(code, str) and code in {
+        "worker_interrupted", "worker_output_unconfirmed", "disk_space_low", "disk_unavailable", "input_unavailable",
+    }:
+        return code
+    return "worker_failed"
+
+
 def worker_online(status: dict[str, Any]) -> bool:
-    return bool(status.get("online", status.get("status") == "ok")) and not status.get("pairing_required")
+    return (bool(status.get("online", status.get("status") == "ok"))
+            and not status.get("pairing_required") and not incompatibility(status))
 
 
 def worker_accepting(status: dict[str, Any]) -> bool:
@@ -127,7 +149,7 @@ def _inventory(info: dict[str, Any], field: str) -> WorkerSnapshot:
               if job.get("status") in {"queued", "running", "transcoding", "cancelling"}}
     storage = info.get("storage") or {}
     readable = isinstance(storage, dict) and storage.get("status") != "unavailable" and not storage.get("write_failed")
-    complete = (readable and type(total) is int and total == len(items) == len(ids) and "" not in ids
+    complete = (readable and all(valid_version(job) for job in jobs) and type(total) is int and total == len(items) == len(ids) and "" not in ids
                 and set(live) <= active and info.get("active", len(active)) == len(active))
     # A known process takes precedence over a missing or stale terminal receipt.
     if not set(live) <= active:
@@ -137,20 +159,30 @@ def _inventory(info: dict[str, Any], field: str) -> WorkerSnapshot:
 
 
 def worker_snapshot(compute: ComputeGateway, status: dict[str, Any]) -> WorkerSnapshot:
+    if incompatibility(status):
+        return [], False
+    device = status.get("worker_id")
+
+    def tagged(jobs):
+        return [dict(job, worker_id=job.get("worker_id", device)) for job in jobs] if device else jobs
+
     info = status.get("transcode_jobs")
     partial, complete = _inventory(info, "items") if isinstance(info, dict) else ([], False)
     if complete:
-        return partial, True
+        return tagged(partial), True
     if not compute.backend_url():
-        return _inventory(transcode_inventory(), "jobs")
+        jobs, complete = _inventory(transcode_inventory(), "jobs")
+        return tagged(jobs), complete
     payload, error = compute.get_safe("/api/transcode/jobs?limit=0")
     if not error and isinstance(payload, dict):
+        if payload.get("worker_id") != device or not valid_version(payload, VERSION if status.get("protocol_version") else None):
+            return tagged(partial), False
         jobs, complete = _inventory(payload, "jobs")
         # Absence in a second response cannot erase positive evidence from this poll.
         returned = {job.get("id") or job.get("job_id") for job in jobs}
         if complete and all((job.get("id") or job.get("job_id")) in returned for job in partial):
-            return jobs, True
-    return partial, False
+            return tagged(jobs), True
+    return tagged(partial), False
 
 
 def same_execution_mode(task: dict[str, Any], compute: ComputeGateway) -> bool:
@@ -194,12 +226,13 @@ def _cancel_grace() -> int:
 
 
 def observe_unconfirmed_stop(post: PostprocessService, task: dict[str, Any], *,
-                             snapshot: WorkerSnapshot | None = None, missing_endpoint: bool = False) -> dict[str, Any]:
+                             snapshot: WorkerSnapshot | None = None, missing_endpoint: bool = False,
+                             wrong_device: bool = False) -> dict[str, Any]:
     """Release only the scheduling slot after repeated absence. Keep deletion/retry locked."""
     attempt = transcode_attempt(task)
     jobs, complete = snapshot if snapshot is not None else ([], False)
     matching = [job for job in jobs if (job.get("id") or job.get("job_id")) == attempt]
-    if complete and len(matching) == 1 and matching[0].get("task_id") == task["id"]:
+    if complete and len(matching) == 1 and matching[0].get("task_id") == task["id"] and matches_receipt(task, matching[0]):
         if matching[0].get("status") in {"worker_done", "failed", "cancelled"}:
             return finish_task_stop(post, task, "receipt")
     previous = task["data"].get("worker_sync") or {}
@@ -212,6 +245,10 @@ def observe_unconfirmed_stop(post: PostprocessService, task: dict[str, Any], *,
         reviewing = False
     elif reviewing:
         return task
+    elif wrong_device:
+        state = "cancel_wrong_device"
+        device = str(task["data"].get("worker_id") or "")[:8]
+        message = f"请连接原接收端 {device} 后继续取消，当前设备不会收到取消请求"
     elif complete and missing_endpoint and attempt:
         state = "cancel_missing"
         message = "算力端未找到本次转码，等待再次核对"
@@ -241,7 +278,7 @@ def observe_unconfirmed_stop(post: PostprocessService, task: dict[str, Any], *,
 def request_task_stop(
     post: PostprocessService, compute: ComputeGateway, task: dict[str, Any], *,
     final_status: str = "ignored", code: str = "user_cancelled", message: str = "用户手动取消",
-    snapshot: WorkerSnapshot | None = None,
+    snapshot: WorkerSnapshot | None = None, node_status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reserve the attempt before contacting the worker. Never hold a DB lock during I/O."""
     task_id = task["id"]
@@ -261,9 +298,23 @@ def request_task_stop(
             return updated
         task = updated
         post.add_event(task_id, "info", "worker_cancel_pending", "已请求终止转码", {"worker_job_id": attempt})
+    device = task["data"].get("worker_id")
+    if device and node_status is None:
+        node_status = compute.status()
+    if node_status and incompatibility(node_status, "transcode_cancel"):
+        return observe_unconfirmed_stop(post, task)
+    if not matches_node(task, compute, node_status or {}):
+        return observe_unconfirmed_stop(post, task, wrong_device=True)
     try:
-        if task["data"].get("worker_remote", bool(compute.backend_url())):
-            result = compute.post(f"/api/transcode/jobs/{attempt}/cancel", {"task_id": task_id}, timeout=10)
+        if compute.backend_url():
+            payload = {"task_id": task_id}
+            if task["data"].get("worker_protocol"):
+                payload["protocol_version"] = task["data"]["worker_protocol"]
+            if device:
+                payload["worker_id"] = device
+            result = compute.post(f"/api/transcode/jobs/{attempt}/cancel", payload, timeout=10)
+            if not matches_receipt(task, result):
+                raise ValueError("接收端设备不匹配")
         else:
             result = cancel_transcode_job(attempt, task_id)
         if (result.get("task_id") != task_id or result.get("job_id") != attempt
@@ -278,7 +329,7 @@ def request_task_stop(
             if not missing and not (task["data"].get("worker_sync") or {}).get("state"):
                 return observe_unconfirmed_stop(post, task)
             status = compute.status()
-            snapshot = worker_snapshot(compute, status) if worker_online(status) else ([], False)
+            snapshot = worker_snapshot(compute, status) if worker_online(status) and matches_node(task, compute, status) else ([], False)
         if not same_execution_mode(task, compute):
             snapshot = ([], False)
         return observe_unconfirmed_stop(post, task, snapshot=snapshot, missing_endpoint=missing)
@@ -287,7 +338,7 @@ def request_task_stop(
 
 def worker_job_matches_task(job: dict[str, Any], task: dict[str, Any]) -> bool:
     task_id = str(task.get("id") or "")
-    if job.get("task_id") and str(job["task_id"]) != task_id:
+    if not matches_receipt(task, job) or (job.get("task_id") and str(job["task_id"]) != task_id):
         return False
     attempt = transcode_attempt(task)
     if attempt:
@@ -296,7 +347,7 @@ def worker_job_matches_task(job: dict[str, Any], task: dict[str, Any]) -> bool:
 
 
 def accepts_transcode_result(task: dict[str, Any], payload: dict[str, Any]) -> bool:
-    if task.get("status") not in {"dispatching", "sent_to_worker", "transcoding"}:
+    if not matches_receipt(task, payload) or task.get("status") not in {"dispatching", "sent_to_worker", "transcoding"}:
         return False
     if transcode_attempt(task):
         return worker_job_matches_task(payload, task)
@@ -356,6 +407,9 @@ def worker_done_payload(job: dict[str, Any], task: dict[str, Any], output_path: 
         "progress": worker_numeric_value(job.get("progress"), 1),
         "progress_percent": worker_numeric_value(job.get("progress_percent"), 100),
         "message": str(job.get("message") or "转码完成"),
+        "worker_id": job.get("worker_id", ""),
+        "output_sha256": job.get("output_sha256", ""),
+        **({"protocol_version": job["protocol_version"]} if "protocol_version" in job else {}),
         "recovered_by": "postprocess_worker_done_watchdog",
     }
 
@@ -387,7 +441,7 @@ def apply_local_result(
             expected_status=current_task["status"],
             expected_updated_at=current_task.get("updated_at"),
             status="failed",
-            error_code="worker_failed",
+            error_code=worker_failure_code(callback_payload),
             error_message=str(callback_payload.get("error") or "本地转码失败"),
             data={"worker_done": callback_payload},
         )

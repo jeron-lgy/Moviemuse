@@ -12,7 +12,7 @@ from typing import Any
 
 from ...shared.jobs import SUBTITLE_FILE_KINDS
 from ...shared.runtime import settings
-from ...shared.transcode_storage import check_space
+from ...shared.transcode_storage import SpaceReservation, check_space
 from ..catalog import canonical_av_id
 from ..dependencies import ControllerServices
 from ..media_paths import (
@@ -369,7 +369,10 @@ class MediaProducts:
         suffix = "".join(target.suffixes) or target.suffix
         stem = target.name[: -len(suffix)] if suffix and target.name.endswith(suffix) else target.stem
         token = str(task_id or uuid.uuid4().hex)[:8]
-        return str(target.with_name(f"{stem}.{token}{suffix}"))
+        candidate = target.with_name(f"{stem}.{token}{suffix}")
+        if self.output_path_conflicts(str(candidate), task_id):
+            candidate = target.with_name(f"{stem}.{uuid.uuid4().hex}{suffix}")
+        return str(candidate)
 
     def output_path_conflicts(self, path: str, task_id: str = "") -> bool:
         if not path:
@@ -381,6 +384,10 @@ class MediaProducts:
             post = self.services.postprocess()
         except Exception:
             return False
+        # A missing file may just be temporarily invisible on a share. Do not
+        # publish a different attempt into an independent review record.
+        if post.product_path_reserved(path):
+            return True
         for task in post.list_tasks(limit=500):
             if task_id and str(task.get("id") or "") == task_id:
                 continue
@@ -414,8 +421,9 @@ class MediaProducts:
             target = Path(build_postprocess_original_output_path(task, settings_payload, str(source)))
         target = Path(self.avoid_output_conflict(str(target), str(task.get("id") or "")))
         target.parent.mkdir(parents=True, exist_ok=True)
-        check_space(target, settings()[2], required_bytes=source.stat().st_size)
-        shutil.copy2(source, target)
+        with SpaceReservation(source.stat().st_size) as reservation:
+            check_space(target, settings()[2], reservation=reservation)
+            shutil.copy2(source, target)
         return str(target)
 
     def record_postprocess_metadata_sidecars(self, task_id: str, task: dict[str, Any], product_path: str) -> dict[str, Any]:

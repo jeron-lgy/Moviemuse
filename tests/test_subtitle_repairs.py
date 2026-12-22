@@ -51,6 +51,7 @@ class SubtitleRepairTests(unittest.TestCase):
         self.api = PostprocessAPI(services, self.compute, Mock(), Mock(), Mock(), Mock(), Mock(), Mock())
         self.validate = Mock(return_value={"ok": True})
         self.activation = MediaActivation(services, Mock(), Mock(), Mock(), Mock(), self.validate, Mock())
+        self.activation.task_dispatch.compute = self.compute
         self.fetch = self.activation.task_dispatch.subtitle_job_status
         self.completed = {"id": "retry", "status": "completed", "translated_srt": str(self.output)}
         self.fetch.return_value = self.completed

@@ -1,6 +1,8 @@
 """Controller restart, worker reconciliation and callback races without a running worker."""
 
 import asyncio
+import hashlib
+from dataclasses import replace
 import os
 import unittest
 from pathlib import Path
@@ -18,6 +20,7 @@ from app.controller.postprocessing.queue import TaskQueue
 from app.controller.postprocessing.recovery import TaskRecovery
 from app.controller.worker_results import apply_local_result
 from app.shared import transcode
+from app.shared.compute_protocol import advertisement, incompatibility, negotiate
 
 
 class WorkerRecoveryTests(unittest.TestCase):
@@ -55,6 +58,346 @@ class WorkerRecoveryTests(unittest.TestCase):
     def callback(self, task_id, **payload):
         request = Mock(headers={"content-type": "application/json"}, json=AsyncMock(return_value=payload))
         return asyncio.run(self.api.api_postprocess_worker_done(task_id, request))
+
+    def dispatch_bound(self):
+        (self.root / "in.mp4").write_bytes(b"original media")
+        self.post.update_settings({"auto_transcode_enabled": True, "auto_subtitle_enabled": False})
+        self.compute.status.return_value = {**self.snapshot(), "worker_id": "A"}
+        task_id = self.task("dispatching")
+
+        def accept(path, payload, timeout):
+            self.assertEqual(payload["worker_id"], "A")
+            self.assertEqual(self.post.get_task(task_id)["data"]["worker_id"], "A")
+            return {"status": "queued", "job_id": payload["job_id"], "worker_id": "A"}
+
+        self.compute.post.side_effect = accept
+        self.dispatch.dispatch_postprocess_task(self.post.get_task(task_id))
+        self.compute.post.reset_mock(side_effect=True)
+        return task_id, self.post.get_task(task_id)["data"]["worker_job_id"]
+
+    def test_negotiation_allows_version_overlap_and_rejects_partial_metadata(self):
+        self.assertEqual(negotiate({"worker_id": "legacy"}), {})
+        node = {**advertisement(), "worker_id": "A", "protocol_version": 3}
+        self.assertEqual(negotiate(node), {"protocol_version": 1})
+        for invalid in ({"protocol_min_version": 2}, {"protocol_version": True}, {"worker_id": ""},
+                        {"capabilities": {}}, {"capabilities": ["worker_id"]}, {"protocol_min_version": "1"}):
+            with self.assertRaises(HTTPException):
+                negotiate({**node, **invalid})
+        node["capabilities"].remove("storage_review")
+        self.assertFalse(incompatibility(node))
+        self.assertTrue(incompatibility(node, "storage_review"))
+        self.compute.status.return_value = node
+        report = self.api.api_storage_report()
+        self.assertIn("storage_review", report["warning"])
+        self.compute.get.assert_not_called()
+
+    def test_protocol_mismatch_holds_queue_and_does_not_confirm_absence(self):
+        self.post.update_settings({"auto_transcode_enabled": True})
+        new = self.task("ready_to_run")
+        active = self.task(worker_job_id="in-flight", worker_id="A", worker_protocol=1,
+                           worker_sync={"state": "missing", "since": 1})
+        status = {**self.snapshot(), **advertisement(), "worker_id": "A", "protocol_version": 2, "protocol_min_version": 2}
+        self.compute.status.return_value = status
+        result = self.recovery.task_queue.api_run_postprocess_task(new)
+        self.assertEqual(result["reason"], "worker_incompatible")
+        self.assertEqual(self.post.get_task(new)["status"], "waiting_worker")
+        self.recovery.sync_worker(status)
+        self.assertEqual(self.post.get_task(active)["status"], "sent_to_worker")
+        self.assertEqual(self.post.get_task(active)["data"]["worker_sync"]["state"], "incompatible")
+        self.recovery.sync_worker({**self.snapshot(), "worker_id": "A"})
+        self.assertEqual(self.post.get_task(active)["status"], "sent_to_worker")
+        self.api.api_cancel_postprocess_task(active)
+        self.compute.post.assert_not_called()
+
+    def test_negotiated_job_pins_version_until_valid_receipt(self):
+        (self.root / "in.mp4").write_bytes(b"movie")
+        self.post.update_settings({"auto_transcode_enabled": True})
+        self.compute.status.return_value = {**self.snapshot(), **advertisement(), "worker_id": "A"}
+        task_id = self.task("dispatching")
+        def accept(path, payload, timeout):
+            self.assertEqual(payload["protocol_version"], 1)
+            self.assertEqual(self.post.get_task(task_id)["data"]["worker_protocol"], 1)
+            return {"status": "queued", "job_id": payload["job_id"], "worker_id": "A", "protocol_version": 2}
+        self.compute.post.side_effect = accept
+        result = self.dispatch.dispatch_postprocess_task(self.post.get_task(task_id))
+        self.assertEqual(result["reason"], "worker_ack_pending")
+        job_id = self.post.get_task(task_id)["data"]["worker_job_id"]
+        for extra in ({}, {"protocol_version": 2}, {"protocol_version": True}):
+            result = self.callback(task_id, worker_id="A", job_id=job_id, status="failed", **extra)
+            self.assertEqual(result["status"], "ignored")
+        self.assertEqual(self.post.get_task(task_id)["status"], "sent_to_worker")
+        self.output.write_bytes(b"verified")
+        self.assertEqual(self.callback(task_id, job_id=job_id, worker_id="A", protocol_version=1, status="worker_done",
+                                       output_path=str(self.output), output_sha256=hashlib.sha256(b"verified").hexdigest())["status"],
+                         "completed")
+        self.activate.assert_called_once()
+        self.compute.post.assert_called_once()
+
+    def test_early_disk_rejection_never_returns_to_automatic_queue(self):
+        (self.root / "in.mp4").write_bytes(b"source")
+        self.post.update_settings({"auto_transcode_enabled": True})
+        self.compute.status.return_value = {**self.snapshot(), **advertisement(), "worker_id": "A"}
+        task_id = self.task("ready_to_run")
+        self.compute.post.side_effect = lambda path, payload, timeout: {
+            "status": "failed", "job_id": payload["job_id"], "worker_id": "A", "protocol_version": 1,
+            "job": {"error": "空间不足", "error_code": "disk_space_low"}}
+        result = self.recovery.task_queue.api_run_postprocess_task(task_id)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(self.post.get_task(task_id)["error_code"], "disk_space_low")
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 0)
+        self.assertEqual(self.recovery.task_queue.api_run_postprocess_task(task_id)["status"], "skipped")
+        self.compute.post.assert_called_once()
+
+    def test_wrong_protocol_full_inventory_is_not_authoritative(self):
+        node = {**advertisement(), "online": True, "worker_id": "A", "transcode_jobs": {"items": [], "total": 2}}
+        task_id = self.task(worker_job_id="job", worker_id="A", worker_protocol=1,
+                            worker_sync={"state": "missing", "since": 1})
+        self.compute.get_safe.return_value = ({"protocol_version": 2, "worker_id": "A", "jobs": [], "total": 0}, None)
+        self.recovery.sync_worker(node)
+        self.assertEqual(self.post.get_task(task_id)["data"]["worker_sync"]["state"], "unconfirmed")
+
+    def test_device_switch_does_not_requeue_and_original_callback_is_accepted(self):
+        task_id, job_id = self.dispatch_bound()
+        self.compute.backend_url.return_value = "http://other.test"
+        for now in (1000, 1120):
+            with patch("time.time", return_value=now):
+                self.recovery.sync_worker({**self.snapshot(), "worker_id": "B"})
+        task = self.post.get_task(task_id)
+        self.assertEqual(task["status"], "sent_to_worker")
+        self.assertEqual(task["data"]["worker_sync"]["state"], "worker_changed")
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 1)
+        self.output.write_bytes(b"movie")
+        result = dict(job_id=job_id, status="worker_done", output_path=str(self.output),
+                      output_sha256=hashlib.sha256(b"movie").hexdigest())
+        for device in ("", "B"):
+            self.assertEqual(self.callback(task_id, **result, worker_id=device)["status"], "ignored")
+        self.activate.assert_not_called()
+        self.assertEqual(self.callback(task_id, **result, worker_id="A")["status"], "completed")
+        self.activate.assert_called_once()
+        self.compute.post.assert_not_called()
+
+    def test_wrong_device_cannot_cancel_or_confirm_even_with_empty_inventory(self):
+        task_id, job_id = self.dispatch_bound()
+        other = {**self.snapshot(), "worker_id": "B"}
+        self.compute.status.return_value = other
+        self.api.api_cancel_postprocess_task(task_id)
+        self.recovery.sync_worker(other)
+        self.compute.post.assert_not_called()
+        self.assertEqual(self.post.get_task(task_id)["status"], "cancel_pending")
+        self.post.update_task(task_id, data={"worker_sync": {"state": "cancel_review", "attempt": job_id}})
+        with self.assertRaises(HTTPException):
+            self.api.api_confirm_transcode_stopped(task_id, {"job_id": job_id, "confirmed": True})
+        self.compute.post.return_value = dict(status="cancelled", job_id=job_id, task_id=task_id, worker_id="A")
+        self.recovery.sync_worker({**self.snapshot(), "worker_id": "A"})
+        self.assertEqual(self.compute.post.call_args.args[1]["worker_id"], "A")
+        self.assertEqual(self.post.get_task(task_id)["status"], "ignored")
+
+    def test_fallback_inventory_must_belong_to_same_device(self):
+        task_id, job_id = self.dispatch_bound()
+        self.compute.get_safe.return_value = ({"worker_id": "B", "jobs": [], "total": 0}, None)
+        status = {"worker_id": "A", "online": True, "transcode_jobs": {"items": [], "total": 1}}
+        self.post.update_task(task_id, data={"worker_sync": {"state": "missing", "since": 1}})
+        self.recovery.sync_worker(status)
+        self.assertEqual(self.post.get_task(task_id)["data"]["worker_sync"]["state"], "unconfirmed")
+        # New URL, same device. Both a status and its detailed inventory identify A.
+        self.compute.backend_url.return_value = "http://new-address.test"
+        self.compute.get_safe.return_value = ({"worker_id": "A", "total": 1,
+                                               "jobs": [{"id": job_id, "task_id": task_id, "status": "running"}]}, None)
+        self.recovery.sync_worker(status)
+        self.assertEqual(self.post.get_task(task_id)["status"], "transcoding")
+
+    def test_legacy_dispatch_pins_endpoint_without_persisting_credentials(self):
+        self.post.update_settings({"auto_transcode_enabled": True})
+        task_id = self.task("dispatching")
+        self.compute.backend_url.return_value = "http://very-secret@original.test"
+        self.compute.post.side_effect = lambda path, payload, timeout: {"job_id": payload["job_id"], "status": "queued"}
+        self.dispatch.dispatch_postprocess_task(self.post.get_task(task_id))
+        self.assertNotIn("very-secret", str(self.post.get_task(task_id)))
+        self.compute.backend_url.return_value = "http://other.test"
+        self.post.update_task(task_id, data={"worker_sync": {"state": "missing", "since": 1}})
+        self.recovery.sync_worker(self.snapshot())
+        self.assertEqual(self.post.get_task(task_id)["status"], "sent_to_worker")
+
+    def test_worker_changed_does_not_turn_subtitle_into_missing(self):
+        task_id = self.task("subtitle_processing", subtitle_job_id="s", subtitle_worker_id="A")
+        self.recovery.poll_subtitles({**self.snapshot(), "worker_id": "B"})
+        self.compute.get.assert_not_called()
+        self.assertEqual(self.post.get_task(task_id)["status"], "subtitle_processing")
+        self.compute.get.return_value = {"worker_id": "A", "id": "s", "status": "running"}
+        self.recovery.poll_subtitles({**self.snapshot(), "worker_id": "A"})
+        self.assertEqual(self.post.get_task(task_id)["data"]["subtitle_status"]["id"], "s")
+
+    def test_same_size_same_timestamp_wrong_content_rejected_on_worker_recovery(self):
+        task_id, job_id = self.dispatch_bound()
+        original = b"A" * 9000
+        self.output.write_bytes(original)
+        before = self.output.stat()
+        self.output.write_bytes(b"B" * len(original))
+        os.utime(self.output, ns=(before.st_atime_ns, before.st_mtime_ns))
+        job = dict(id=job_id, task_id=task_id, status="worker_done", output_path=str(self.output),
+                   output_sha256=hashlib.sha256(original).hexdigest())
+        self.recovery.sync_worker({**self.snapshot(job), "worker_id": "A"})
+        self.activate.assert_not_called()
+        self.assertEqual(self.post.get_task(task_id)["error_code"], "worker_output_unconfirmed")
+        self.assertEqual(self.recovery.active_postprocess_worker_count(), 0)
+        self.assertEqual((self.root / "in.mp4").read_bytes(), b"original media")
+        self.assertIsNone(self.post.active_version("TEST-001"))
+        self.compute.get.return_value = {}
+        item, = self.api.api_storage_report()["products"]
+        result = self.api.api_storage_action(dict(scope="controller", task_id=task_id, job_id=job_id, action="verify",
+                                                  artifact_id=item["artifact_id"], stamp=item["output"]["stamp"]))
+        self.assertIn("不一致", result["reason"])
+
+    def test_missing_digest_and_different_path_are_not_accepted_even_on_restart(self):
+        task_id, job_id = self.dispatch_bound()
+        self.output.write_bytes(b"movie")
+        result = self.callback(task_id, worker_id="A", job_id=job_id, status="worker_done", output_path=str(self.output))
+        self.assertEqual(result["status"], "failed")
+        other = self.root / "different.mp4"
+        other.write_bytes(b"movie")
+        self.post.update_task(task_id, status="worker_done", data={"worker_done": {
+            "job_id": job_id, "worker_id": "A", "status": "worker_done", "console_output_path": str(other),
+            "output_sha256": hashlib.sha256(b"movie").hexdigest()}})
+        self.recovery.recover_on_startup()
+        self.activate.assert_not_called()
+        self.assertEqual(self.post.get_task(task_id)["status"], "failed")
+        request = Mock(headers={"content-type": "application/json"}, json=AsyncMock(return_value={"output_path": str(other)}))
+        with self.assertRaises(HTTPException):
+            asyncio.run(self.api.api_validate_postprocess_task(task_id, request))
+
+    def test_change_during_validation_stops_activation_and_cleanup(self):
+        task_id, job_id = self.dispatch_bound()
+        self.output.write_bytes(b"movie")
+        def validate(path, **kwargs):
+            self.output.write_bytes(b"replaced")
+            return {"ok": True, "path": path}
+        activation = replace(self.activation, validate_video_output=validate)
+        self.api = replace(self.api, validate_and_activate_postprocess_task=activation.validate_and_activate_postprocess_task)
+        with patch("app.controller.postprocessing.activation.move_postprocess_source_to_trash") as move:
+            result = self.callback(task_id, worker_id="A", job_id=job_id, status="worker_done",
+                                   output_path=str(self.output), output_sha256=hashlib.sha256(b"movie").hexdigest())
+        move.assert_not_called()
+        self.assertEqual(result["reason"], "worker_output_unconfirmed")
+        self.assertIsNone(self.post.active_version("TEST-001"))
+
+    def activate_with_digest(self, task_id, job_id):
+        self.output.write_bytes(b"movie")
+        self.activation.media_products.record_postprocess_metadata_sidecars.return_value = {}
+        self.activation.validate_video_output.return_value = {"ok": True, "path": str(self.output)}
+        self.activation.refresh_jellyfin_library.return_value = {"status": "skipped"}
+        self.api = replace(self.api, validate_and_activate_postprocess_task=self.activation.validate_and_activate_postprocess_task)
+        return self.callback(task_id, worker_id="A", job_id=job_id, status="worker_done",
+                             output_path=str(self.output), output_sha256=hashlib.sha256(b"movie").hexdigest())
+
+    def test_verified_output_activates_and_allows_normal_cleanup(self):
+        task_id, job_id = self.dispatch_bound()
+        with patch("app.controller.postprocessing.activation.move_postprocess_source_to_trash", return_value=None) as move:
+            result = self.activate_with_digest(task_id, job_id)
+        self.assertEqual(result["status"], "completed")
+        move.assert_called_once()
+        version = self.post.active_version("TEST-001")
+        self.assertEqual(version["metadata"]["output_sha256"], hashlib.sha256(b"movie").hexdigest())
+        self.assertEqual(self.post.review_products(), [])
+
+    def test_replacement_after_activation_blocks_both_cleanup_steps(self):
+        task_id, job_id = self.dispatch_bound()
+        old = self.post.add_version(av_id="TEST-001", path=str(self.root / "previous.mkv"), status="active",
+                                    source_type="subscription")
+        self.post.update_task(task_id, supersede_version_id=old["id"])
+        activate = self.post.activate_version
+
+        def replace_after_activation(*args, **kwargs):
+            result = activate(*args, **kwargs)
+            self.output.write_bytes(b"unexpected product")
+            return result
+
+        with (patch.object(self.post, "activate_version", side_effect=replace_after_activation),
+              patch("app.controller.postprocessing.activation.validate_managed_version_trashable"),
+              patch("app.controller.postprocessing.activation.move_managed_version_to_trash") as move_old,
+              patch("app.controller.postprocessing.activation.move_postprocess_source_to_trash") as move_source):
+            result = self.activate_with_digest(task_id, job_id)
+        move_old.assert_not_called()
+        move_source.assert_not_called()
+        self.assertEqual(result["reason"], "worker_output_unconfirmed")
+        self.assertEqual(self.post.get_task(task_id)["status"], "completed")
+        self.assertEqual(len(self.post.review_products()), 1)
+
+    def test_replaced_input_is_not_trashed_even_if_output_matches(self):
+        task_id, job_id = self.dispatch_bound()
+        (self.root / "in.mp4").write_bytes(b"new original")
+        with patch("app.controller.postprocessing.activation.move_postprocess_source_to_trash") as move:
+            result = self.activate_with_digest(task_id, job_id)
+        move.assert_not_called()
+        self.assertEqual(result["reason"], "worker_output_unconfirmed")
+        self.assertIsNone(self.post.active_version("TEST-001"))
+
+    def test_missing_review_path_is_reserved_across_task_deletion(self):
+        task_id = self.task(worker_job_id="old")
+        self.post.update_task(task_id, status="failed", error_code="worker_done_output_missing")
+        self.api.api_delete_postprocess_task(task_id)
+        self.assertFalse(self.output.exists())
+        target = self.dispatch.media_products.avoid_output_conflict(str(self.output), "next")
+        self.assertNotEqual(Path(target), self.output)
+
+    def test_stale_storage_dialog_cannot_clean_on_another_device(self):
+        self.compute.status.return_value = {**self.snapshot(), "worker_id": "B"}
+        for device in ("", "A"):
+            with self.assertRaises(HTTPException) as error:
+                self.api.api_storage_action(dict(scope="worker", action="clean", remote=True,
+                                                  worker_id=device, confirmed=True))
+            self.assertEqual(error.exception.status_code, 409)
+        self.compute.post.assert_not_called()
+
+    def test_product_is_verified_again_after_subtitles(self):
+        task_id, job_id = self.dispatch_bound()
+        self.post.update_task(task_id, needs_subtitle=True)
+        self.post.update_settings({"auto_subtitle_enabled": True})
+        self.compute.submit_subtitle.return_value = {"id": "s", "worker_id": "A"}
+        self.assertEqual(self.activate_with_digest(task_id, job_id)["status"], "subtitle_processing")
+        self.output.write_bytes(b"new movie")
+        self.compute.get.return_value = {"id": "s", "worker_id": "A", "status": "failed"}
+        self.recovery.poll_subtitles({**self.snapshot(), "worker_id": "A"})
+        self.assertEqual(self.post.get_task(task_id)["error_code"], "worker_output_unconfirmed")
+        self.assertIsNone(self.post.active_version("TEST-001"))
+        self.assertEqual(self.post.review_products()[0]["output_sha256"], hashlib.sha256(b"movie").hexdigest())
+
+    def test_review_import_from_preupgrade_tasks_is_idempotent(self):
+        task_id = self.task(worker_job_id="legacy")
+        self.output.write_bytes(b"movie")
+        self.post.update_task(task_id, status="failed", error_code="worker_done_output_missing")
+        with self.post._connect() as db:
+            db.execute("DROP TABLE unconfirmed_products")
+        post = PostprocessService(self.root)
+        product, = post.review_products()
+        self.assertEqual(product["job_id"], "legacy")
+        self.assertEqual(PostprocessService(self.root).review_products(), [product])
+
+    def test_product_review_survives_retry_delete_restart_and_distinguishes_attempts(self):
+        task_id = self.task(worker_job_id="one", worker_id="A")
+        self.output.write_bytes(b"media")
+        for job_id in ("one", "two"):
+            self.post.update_task(task_id, status="failed", error_code="worker_output_unconfirmed",
+                                  data={"worker_job_id": job_id})
+            self.recovery.task_queue.reset_postprocess_task_for_retry(self.post.get_task(task_id))
+        self.assertEqual(len(self.post.review_products()), 2)
+        self.post.update_task(task_id, status="ignored")
+        self.api.api_delete_postprocess_task(task_id)
+        self.services.postprocess.return_value = PostprocessService(self.root)
+        self.compute.get.return_value = {}
+        first, second = self.api.api_storage_report()["products"]
+        payload = dict(task_id=task_id, job_id=first["id"], action="keep", scope="controller", confirmed=True,
+                       artifact_id=first["artifact_id"], stamp=first["output"]["stamp"])
+        with self.assertRaises(HTTPException):
+            self.api.api_storage_action({**payload, "artifact_id": second["artifact_id"]})
+        self.assertEqual(self.api.api_storage_action(payload)["status"], "kept")
+        self.services.postprocess.return_value = PostprocessService(self.root)
+        self.assertEqual(self.api.api_storage_report()["products"], [second])
+        with self.assertRaises(HTTPException):
+            self.api.api_storage_action(payload)
+        self.output.write_bytes(b"new version")
+        self.assertEqual(len(self.api.api_storage_report()["products"]), 2)
+        self.assertIsNone(self.post.get_task(task_id))
+        self.assertIsNone(self.post.active_version("TEST-001"))
 
     def test_truncated_summary_requires_complete_list_and_matches_exact_attempt(self):
         task_id = self.task(worker_job_id="new")

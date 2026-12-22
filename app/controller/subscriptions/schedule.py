@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from ...shared.runtime import local_now, local_time_text
 from ..dashboard import task_label
+from ..database_backups import backup_if_due
 from ..dependencies import ControllerServices
 from ..postprocessing.recovery import TaskRecovery
 from .polling import SubscriptionPolling
@@ -200,6 +201,8 @@ class SubscriptionSchedule:
         while not self.subscription_poll_stop.is_set():
             try:
                 service = self.services.subscriptions()
+                # Both services initialize tables in the same database, even when polling is paused.
+                backup_if_due(self.services.postprocess().db_file)
                 sub_settings = service.get_settings()
                 if sub_settings.get("poll_enabled", True):
                     now = local_now()

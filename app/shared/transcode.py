@@ -19,6 +19,7 @@ from typing import Any, Callable
 import httpx
 from fastapi import HTTPException
 
+from .compute_protocol import VERSION, require_version
 from .ffmpeg import (
     append_tail,
     copy_transcode_output_timestamps,
@@ -33,11 +34,14 @@ from .ffmpeg import (
 from .jobs import prune_finished_job_registry
 from .metrics import worker_safe_concurrency_limits
 from .path_policy import require_path_within
-from .runtime import WINDOWS_CREATE_NO_WINDOW, settings
+from .runtime import WINDOWS_CREATE_NO_WINDOW, settings, worker_id
 from .subtitle_service import load_subtitle_settings, map_remote_path
-from .transcode_output import check_video_streams, file_identity, publish_output, stage_command, staging_path
+from .transcode_output import check_video_streams, file_identity, output_digest, publish_output, stage_command, staging_path
 from .transcode_store import TERMINAL, TranscodeStore
-from .transcode_storage import StorageError, check_recorded_output, check_space, inspect_artifact, inspect_file, volume_status
+from .transcode_storage import (
+    SpaceReservation, StorageError, check_recorded_output, check_space, estimate_output_bytes,
+    inspect_artifact, inspect_file, volume_status,
+)
 
 
 LocalResultHandler = Callable[[str, dict[str, Any]], None]
@@ -290,6 +294,7 @@ def set_transcode_job(job_id: str, **fields: Any) -> dict[str, Any]:
 
 def create_transcode_job(payload: dict[str, Any], *, on_local_result: LocalResultHandler, start: bool = True) -> dict[str, Any]:
     global _storage_unavailable
+    require_version(payload)
     payload = normalize_transcode_settings_payload(payload)
     input_path = str(payload.get("input_path") or payload.get("video_path") or "").strip()
     output_path = str(payload.get("output_path") or "").strip()
@@ -318,12 +323,17 @@ def create_transcode_job(payload: dict[str, Any], *, on_local_result: LocalResul
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if Path(input_path) == Path(output_path):
         raise HTTPException(status_code=400, detail="转码输入与输出路径不能相同")
+    device = worker_id()
+    if payload.get("worker_id") and payload["worker_id"] != device:
+        raise HTTPException(status_code=409, detail="接收端设备已变更")
     job_id = str(payload.get("job_id") or uuid.uuid4().hex)
     ffmpeg_mode = str(payload.get("ffmpeg_mode") or "").strip().lower()
     if ffmpeg_mode not in {"standard", "custom"}:
         ffmpeg_mode = "custom" if bool(payload.get("ffmpeg_custom_enabled")) else "standard"
     job = {
         "id": job_id,
+        "worker_id": device,
+        "protocol_version": VERSION,
         "task_id": str(payload.get("task_id") or ""),
         "av_id": str(payload.get("av_id") or ""),
         "status": "queued",
@@ -434,6 +444,7 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
     callback_payload: dict[str, Any] = {}
     process = None
     error_code = "transcode_failed"
+    reservation = None
     try:
         with transcode_jobs_lock:
             current = transcode_jobs[job_id]
@@ -447,12 +458,13 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
         if os.path.lexists(output_path):
             raise FileExistsError("目标文件已存在，未覆盖，请核对文件后重试")
         data_dir = settings()[2]
-        check_space(output_path, data_dir)
+        reservation = SpaceReservation(estimate_output_bytes(Path(job["input_path"])))
+        check_space(output_path, data_dir, reservation=reservation)
         duration = probe_video_duration(str(job.get("input_path") or ""))
         command = stage_command(
             transcode_ffmpeg_command({**job, "output_path": str(temporary)}), temporary, output_path,
         )
-        set_transcode_job(job_id, command=command, duration=duration, message="ffmpeg 已启动")
+        set_transcode_job(job_id, command=command, duration=duration, estimated_bytes=reservation.estimate, message="ffmpeg 已启动")
         timeout = int(os.getenv("TRANSCODE_TIMEOUT_SECONDS", "43200"))
         # Serialize the last cancellation check with spawning and registering the child.
         with transcode_jobs_lock:
@@ -469,7 +481,7 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
         next_check = time.monotonic() + 5
         while True:
             if time.monotonic() >= next_check:
-                check_space(output_path, data_dir)
+                check_space(output_path, data_dir, reservation=reservation, staged=temporary)
                 next_check = time.monotonic() + 5
             if deadline and time.time() > deadline and process.poll() is None:
                 _stop_process(process)
@@ -540,14 +552,20 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
             identity = file_identity(temporary)
             if any(identity[key] != before[key] for key in ("device", "inode", "size")):
                 raise ValueError("校验后临时文件发生变化")
-            check_space(output_path, data_dir)
+
+            def cancelled() -> bool:
+                with transcode_jobs_lock:
+                    return transcode_jobs[job_id]["status"] != "running"
+
+            digest = output_digest(temporary, cancelled)
+            check_space(output_path, data_dir, reservation=reservation, finished=True)
             error_code = "publish_failed"
             with transcode_jobs_lock:
                 if transcode_jobs[job_id]["status"] != "running":
                     return
                 # Commit proof before the no-replace operation. A restart between the two
                 # commits can then distinguish our verified file from an unrelated one.
-                set_transcode_job(job_id, publication=identity)
+                set_transcode_job(job_id, publication=identity, output_sha256=digest)
                 publish_output(temporary, output_path, identity)
                 timestamp_copy["target_path"] = str(output_path)
                 job = set_transcode_job(
@@ -566,6 +584,7 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
                 "progress": job.get("progress", 1),
                 "progress_percent": job.get("progress_percent", 100),
                 "timestamp_copy": timestamp_copy,
+                "output_sha256": digest,
             }
     except Exception as exc:
         if process is not None and process.poll() is None:
@@ -586,6 +605,8 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
             job = {"callback_url": ""}
         callback_payload = {"status": "failed", "job_id": job_id, "error": str(exc)}
     finally:
+        if reservation:
+            reservation.release()
         with transcode_jobs_lock:
             if process is not None and _transcode_processes.get(job_id) is process and process.poll() is not None:
                 _transcode_processes.pop(job_id, None)
@@ -594,12 +615,13 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
                 _drain_locked(_encoder_limit())
     if job.get("status") in {"cancelling", "cancelled"}:
         return
+    callback_payload.update(protocol_version=VERSION, worker_id=job.get("worker_id", ""), task_id=job.get("task_id", ""))
     if callback_payload["status"] == "failed":
         callback_payload.update(temporary_path=job.get("temporary_path", ""), error_code=job.get("error_code", ""))
     callback_url = str((job or {}).get("callback_url") or "")
     if callback_url:
         try:
-            with httpx.Client(timeout=60, follow_redirects=True) as client:
+            with httpx.Client(timeout=httpx.Timeout(60, read=1800), follow_redirects=True) as client:
                 response = client.post(callback_url, headers=postprocess_callback_headers(job), json=callback_payload)
                 response.raise_for_status()
         except Exception as exc:

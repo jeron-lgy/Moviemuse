@@ -20,7 +20,8 @@ from ..shared.metrics import (
     memory_summary,
     worker_safe_concurrency_limits,
 )
-from ..shared.runtime import PROCESS_STARTED_AT, settings
+from ..shared.compute_protocol import advertisement
+from ..shared.runtime import PROCESS_STARTED_AT, settings, worker_id
 from ..shared.subtitle_service import SubtitleJob, SubtitleService, load_compute_config
 from ..shared.transcode import transcode_inventory, transcode_jobs_payload
 from .pairing import worker_pairing_payload
@@ -118,6 +119,8 @@ def worker_console_payload(service: SubtitleService) -> dict[str, Any]:
         "status": "ok",
         "online": True,
         **worker_runtime_control.snapshot(),
+        **advertisement(),
+        "worker_id": worker_id(),
         "hostname": platform.node() or "Windows Worker",
         "updated_at": now,
         "controller_synced_at": float(config.get("controller_synced_at") or 0),
@@ -224,8 +227,10 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
         "status": "ok",
         "online": True,
         **worker_runtime_control.snapshot(),
+        **advertisement(),
         "mode": "local",
         "isolated_subtitle_repair": True,
+        "worker_id": worker_id(),
         "settings": redact_secret_settings({
             **compute_settings,
             "default_model": service.settings.default_model,

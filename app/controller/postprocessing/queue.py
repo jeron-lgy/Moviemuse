@@ -8,10 +8,17 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from ...shared.compute_protocol import incompatibility
 from ..dependencies import ComputeGateway, ControllerServices
 from ..postprocess_service import WorkerCapacityFull
 from ..worker_results import track_local_step, worker_accepting
 from .dispatch import record_worker_offline
+
+
+def worker_wait_reason(status: dict[str, Any]) -> str:
+    if incompatibility(status):
+        return "worker_incompatible"
+    return "worker_paused" if status.get("compute_enabled") is False else "worker_offline"
 
 
 def effective_postprocess_worker_limit(settings_payload: dict[str, Any], worker_status: dict[str, Any]) -> int:
@@ -100,7 +107,7 @@ class TaskQueue:
             )
             if not updated:
                 return {"status": "skipped", "reason": "status_changed"}
-            reason = "worker_paused" if worker_status.get("compute_enabled") is False else "worker_offline"
+            reason = worker_wait_reason(worker_status)
             return {"status": "waiting_worker", "reason": reason, "task": updated}
         held = self.hold_postprocess_task_missing_input(task)
         if held:
@@ -159,7 +166,8 @@ class TaskQueue:
             worker_limit=worker_limit, status=DISPATCHING_POSTPROCESS_STATUS if worker_limit else "version_validating",
             error_code="", error_message="",
             data={"dispatch_attempt": uuid4().hex, "worker_job_id": "", "worker_result": {}, "worker_done": {}, "worker_payload": {},
-                  "worker_sync": {}, "subtitle_job_id": "", "subtitle_status": {}},
+                  "worker_sync": {}, "subtitle_job_id": "", "subtitle_status": {}, "worker_id": "", "worker_endpoint": "", "worker_protocol": None,
+                  "source_identity": {}, "subtitle_worker_id": "", "subtitle_worker_endpoint": ""},
         )
         if claimed:
             self.services.postprocess().add_event(task_id, "info", "task_dispatch_claimed", "后处理任务已进入派发保护状态")
@@ -271,7 +279,7 @@ class TaskQueue:
                 if not record_worker_offline(post, task, worker_status, "算力端离线，批量运行已保留在等待队列"):
                     skipped.append({"task_id": task["id"], "reason": "status_changed"})
                     continue
-                reason = "worker_paused" if worker_status.get("compute_enabled") is False else "worker_offline"
+                reason = worker_wait_reason(worker_status)
                 pending.append({"task_id": task["id"], "status": "waiting_worker", "reason": reason})
             extra["waiting"] = len(pending)
             status = "waiting_worker" if pending else "dispatched"

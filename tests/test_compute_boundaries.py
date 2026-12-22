@@ -29,6 +29,7 @@ class ComputeBoundaryTests(TestCase):
                                      COMPUTE_NODE_ONLY="1", SUBTITLE_API_TOKEN=""))
         self.enterContext(patch.object(pairing, "worker_pairing_state", {}))
         self.enterContext(patch.object(transcode, "transcode_jobs", {}))
+        (self.root / "in.mp4").write_bytes(b"source")
 
     def test_pairing_and_compute_access_without_loading_whisper(self):
         service = Mock()
@@ -37,7 +38,7 @@ class ComputeBoundaryTests(TestCase):
         register_compute_routes(
             worker, get_subtitle_service=service, save_local_compute_settings=Mock(),
             update_transcode_settings=Mock(), create_transcode_job=Mock(),
-            require_worker_compute_enabled=Mock(),
+            require_worker_compute_enabled=lambda: None,
         )
         client = self.enterContext(TestClient(worker, client=("127.0.0.1", 50000)))
         with patch.dict(os.environ, COMPUTE_NODE_ONLY="0"):
@@ -75,7 +76,17 @@ class ComputeBoundaryTests(TestCase):
         self.assertFalse(result.json()["worker"]["pairing_required"])
         self.assertEqual(client.get("/api/transcode/jobs").status_code, 401)
         response = client.get("/api/transcode/jobs", headers={"X-API-Key": token})
-        self.assertEqual(response.json(), {"jobs": [], "total": 0, "active": 0})
+        inventory = response.json()
+        self.assertEqual(inventory.pop("protocol_version"), 1)
+        self.assertEqual(inventory.pop("worker_id"), (self.root / "worker-id").read_text())
+        self.assertEqual(inventory, {"jobs": [], "total": 0, "active": 0})
+        for path in ("/api/transcode/jobs", "/api/transcode/jobs/j/cancel", "/api/transcode/storage"):
+            for payload in ({"worker_id": "not-this-device"}, {"protocol_version": 2}, {"protocol_version": True}):
+                rejected = client.post(path, json=payload, headers={"X-API-Key": token})
+                self.assertEqual(rejected.status_code, 409, path)
+        for header in ({"X-MovieMuse-Protocol": "99"}, {"X-MovieMuse-Worker": "wrong"}):
+            rejected = client.get("/api/transcode/jobs", headers={"X-API-Key": token, **header})
+            self.assertEqual(rejected.status_code, 409)
         service.assert_not_called()
 
     def run_job(self, callback_url="", returncode=0):
@@ -132,7 +143,8 @@ class ComputeBoundaryTests(TestCase):
         client = self.enterContext(TestClient(worker))
         self.enterContext(patch.dict(os.environ, SUBTITLE_API_TOKEN="test-only"))
         output = self.root / "existing.mkv"
-        transcode.transcode_jobs["j"] = {"id": "j", "task_id": "t", "status": "queued", "output_path": str(output)}
+        transcode.transcode_jobs["j"] = {"id": "j", "task_id": "t", "status": "queued", "output_path": str(output),
+                                         "input_path": str(self.root / "in.mp4")}
         command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi",
                    "-i", "color=size=32x32:rate=5", "-t", "30", "-c:v", "mpeg4"]
         self.enterContext(patch.object(transcode, "probe_video_duration", return_value=30))
@@ -157,7 +169,8 @@ class ComputeBoundaryTests(TestCase):
             self.assertIsNone(process.poll())
             for _ in range(2):
                 response = client.post(url, json={"task_id": "t"}, headers=headers)
-                self.assertEqual(response.json(), {"status": "cancelled", "job_id": "j", "task_id": "t"})
+                self.assertEqual(response.json(), {"status": "cancelled", "job_id": "j", "task_id": "t", "protocol_version": 1,
+                                               "worker_id": (self.root / "worker-id").read_text()})
                 self.assertIsNotNone(process.poll())
         finally:
             if process and process.poll() is None:
@@ -181,7 +194,7 @@ class ComputeBoundaryTests(TestCase):
         worker_results.apply_local_result(store, task_id, payload, validate)
         validate.assert_not_called()
         store.update_task.assert_not_called()
-        store.get_task.return_value = {"status": "transcoding"}
+        store.get_task.return_value = {"id": "t1", "status": "transcoding", "data": {}}
         worker_results.apply_local_result(store, task_id, payload, validate)
         validate.assert_called_once_with(task_id, output_path=str(self.root / "out.mp4"), worker_result=payload)
 
@@ -189,7 +202,7 @@ class ComputeBoundaryTests(TestCase):
         local, post = self.run_job(returncode=1)
         post.assert_not_called()
         store, validate = Mock(), Mock()
-        store.get_task.return_value = {"status": "transcoding"}
+        store.get_task.return_value = {"id": "t1", "status": "transcoding", "data": {}}
         worker_results.apply_local_result(store, *local.call_args.args, validate)
         validate.assert_not_called()
         self.assertEqual(store.update_task.call_args.kwargs["error_code"], "worker_failed")

@@ -14,6 +14,7 @@ from . import remote
 from ...shared.access import require_subtitle_token, subtitle_upload_max_bytes
 from ...shared.jobs import SUBTITLE_FILE_KINDS, job_payload
 from ...shared.subtitle_runtime import SubtitleRuntime
+from ...shared.runtime import worker_id
 from ..path_mapping import rewrite_subtitle_payload
 from ..subtitle_cache import remove_subtitle_job_cache, subtitle_job_from_result, upsert_subtitle_job_cache
 from .submission import SubtitleSubmission
@@ -85,7 +86,7 @@ class SubtitleJobs:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return job_payload(job)
+        return {**job_payload(job), "worker_id": worker_id()}
 
     def api_create_subtitle_jobs_bulk(self, payload: dict[str, Any]) -> dict[str, object]:
         raw_jobs = payload.get("jobs") if isinstance(payload, dict) else None
@@ -142,6 +143,8 @@ class SubtitleJobs:
             result = remote.remote_post_json(f"/api/subtitle/jobs/{job_id}/retry", retry_payload)
             upsert_subtitle_job_cache(subtitle_job_from_result(result))
             return result
+        if payload.get("worker_id") and payload["worker_id"] != worker_id():
+            raise HTTPException(status_code=409, detail="字幕任务属于另一台接收端")
         try:
             job = self.subtitle_runtime.get_subtitle_service().retry_job(
                 job_id, translate_backend=translate_backend, subtitle_repair_only=repair_only,
@@ -152,11 +155,13 @@ class SubtitleJobs:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "ok", "job": job_payload(job)}
 
-    def api_cancel_subtitle_job(self, job_id: str) -> dict[str, object]:
+    def api_cancel_subtitle_job(self, job_id: str, payload: dict[str, Any] | None = None) -> dict[str, object]:
         if remote.backend_url():
             result = remote.remote_post_json(f"/api/subtitle/jobs/{job_id}/cancel", {})
             upsert_subtitle_job_cache(subtitle_job_from_result(result))
             return result
+        if payload and payload.get("worker_id") and payload["worker_id"] != worker_id():
+            raise HTTPException(status_code=409, detail="字幕任务属于另一台接收端")
         try:
             job = self.subtitle_runtime.get_subtitle_service().cancel_job(job_id)
         except FileNotFoundError as exc:
@@ -229,14 +234,16 @@ class SubtitleJobs:
             raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         return job_payload(job)
 
-    def api_get_subtitle_job(self, job_id: str) -> dict[str, object]:
+    def api_get_subtitle_job(self, job_id: str, expected_worker_id: str = "") -> dict[str, object]:
         if remote.backend_url():
             return remote.remote_get(f"/api/subtitle/jobs/{job_id}")
+        if expected_worker_id and expected_worker_id != worker_id():
+            raise HTTPException(status_code=409, detail="字幕任务属于另一台接收端")
         service = self.subtitle_runtime.get_subtitle_service()
         job = service.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="任务不存在")
-        return job_payload(job)
+        return {**job_payload(job), "worker_id": worker_id()}
 
     def api_download_subtitle_file(self, job_id: str, kind: str):
         if kind not in SUBTITLE_FILE_KINDS:

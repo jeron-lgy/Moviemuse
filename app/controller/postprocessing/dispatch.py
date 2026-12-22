@@ -7,17 +7,22 @@ import json
 import os
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 from fastapi import HTTPException
 
+from ...shared.compute_protocol import incompatibility, negotiate, valid_version
 from ...shared.ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
 from ...shared.jobs import job_payload
-from ...shared.runtime import frontend_api_token
+from ...shared.runtime import frontend_api_token, worker_id
+from ...shared.transcode_output import file_identity
 from ..dependencies import ComputeGateway, ControllerServices
 from ..path_mapping import rewrite_proxy_path
 from ..postprocess_service import PostprocessService
-from ..worker_results import guarded_activation
+from ..worker_binding import binding
+from ..worker_results import guarded_activation, worker_failure_code, worker_online
 from .media import (
     MediaProducts,
     build_postprocess_original_output_path,
@@ -60,6 +65,7 @@ def record_worker_offline(
     message: str,
 ) -> dict[str, Any] | None:
     task_id = str(task.get("id") or "")
+    message = incompatibility(worker_status) or message
     transitioned = (
         str(task.get("status") or "") != "waiting_worker"
         or bool(task.get("error_code"))
@@ -107,7 +113,7 @@ class TaskDispatch:
     def worker_is_offline(self) -> bool:
         try:
             status = self.compute.status()
-            return not bool(status.get("online") or status.get("status") == "ok")
+            return not worker_online(status)
         except Exception:
             return True
 
@@ -125,9 +131,22 @@ class TaskDispatch:
             })
             planned = str(task.get("output_path") or build_postprocess_output_path(task, settings_payload))
             output_path = self.media_products.avoid_output_conflict(planned, task_id)
-            remote_worker = bool(self.compute.backend_url())
+            endpoint = self.compute.backend_url()
+            remote_worker = bool(endpoint)
+            status = self.compute.status() if remote_worker else {"worker_id": worker_id()}
+            protocol = negotiate(status, "transcode_cancel") if isinstance(status, dict) else {}
+            if remote_worker and isinstance(status, dict) and not worker_online(status):
+                raise RuntimeError("算力端离线，无法核对设备身份")
+            owner = binding(endpoint, status)
+            try:
+                source_identity = file_identity(Path(input_path))
+            except (FileNotFoundError, ValueError):
+                source_identity = {}
+            if owner["worker_id"] and remote_worker and not source_identity:
+                raise RuntimeError("派发前无法确认源文件身份")
             callback_url = self.compute.callback_url(task_id) if remote_worker else ""
             payload = {
+                **protocol,
                 "task_id": task_id,
                 "job_id": uuid.uuid4().hex,
                 "av_id": task.get("av_id", ""),
@@ -148,6 +167,8 @@ class TaskDispatch:
                 "callback_url": callback_url,
                 "callback_token": frontend_api_token() if remote_worker else "",
             }
+            if owner["worker_id"]:
+                payload["worker_id"] = owner["worker_id"]
             if remote_worker:
                 output_preparation = prepare_remote_output_path(output_path)
                 payload["output_preparation"] = output_preparation
@@ -156,13 +177,20 @@ class TaskDispatch:
             pending = post.update_task(
                 task_id, expected_status=task["status"], expected_updated_at=task.get("updated_at"),
                 output_path=output_path, data={"worker_job_id": payload["job_id"], "worker_payload": saved_payload,
-                                               "worker_remote": remote_worker, "worker_cancel_confirmed": False},
+                                               **owner, "worker_protocol": protocol.get("protocol_version"),
+                                               "source_identity": source_identity, "worker_cancel_confirmed": False},
             )
             if not pending:
                 return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
             if remote_worker:
                 try:
+                    if self.compute.backend_url() != endpoint:
+                        raise HTTPException(status_code=409, detail="接收端已切换，未派发")
                     result = self.compute.post("/api/transcode/jobs", payload, timeout=60)
+                    if owner["worker_id"] and (result.get("worker_id") != owner["worker_id"]
+                                               or result.get("job_id") != payload["job_id"]
+                                               or not valid_version(result, protocol.get("protocol_version"))):
+                        raise HTTPException(status_code=502, detail="无法确认原接收端回执")
                 except HTTPException as exc:
                     if exc.status_code not in {502, 504}:
                         raise
@@ -176,6 +204,17 @@ class TaskDispatch:
             else:
                 result = self.compute.create_transcode(payload, start=False)
             worker_job_id = str(result.get("job_id") or result.get("id") or "")
+            # The worker can reject a disk reservation before the POST returns.
+            # A matching failure is terminal even if the callback was lost.
+            if remote_worker and result.get("status") == "failed" and worker_job_id == payload["job_id"]:
+                failure = result.get("job") if isinstance(result.get("job"), dict) else result
+                message = str(failure.get("error") or failure.get("message") or "转码执行失败")
+                code = worker_failure_code(failure)
+                if not post.update_task(task_id, expected_status=task["status"], expected_updated_at=pending["updated_at"],
+                                        status="failed", error_code=code, error_message=message):
+                    return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
+                post.add_event(task_id, "error", code, message, {"worker_job_id": worker_job_id})
+                return {"task_id": task_id, "status": "failed", "error": message, "reason": code}
             if not worker_job_id or result.get("status") in {"error", "failed"}:
                 raise RuntimeError(result.get("error") or result.get("message") or "算力端未确认转码任务")
             updated = post.update_task(
@@ -204,6 +243,7 @@ class TaskDispatch:
 
         if bool(settings_payload.get("auto_subtitle_enabled")) and bool(task.get("needs_subtitle")):
             output_path = str(task.get("output_path") or self.media_products.avoid_output_conflict(build_postprocess_original_output_path(task, settings_payload, input_path), task_id))
+            subtitle_url = self.compute.backend_url()
             result = self.compute.submit_subtitle(input_path)
             subtitle_job_id = str(result.get("id") or result.get("job_id") or "")
             if not subtitle_job_id or result.get("status") in {"error", "failed"}:
@@ -216,7 +256,8 @@ class TaskDispatch:
                 output_path=output_path,
                 error_code="",
                 error_message="",
-                data={"subtitle_job_id": subtitle_job_id, "subtitle_result": result, "planned_output_path": output_path},
+                data={**binding(subtitle_url, result, subtitle=True), "subtitle_job_id": subtitle_job_id,
+                      "subtitle_result": result, "planned_output_path": output_path},
             )
             if not updated:
                 return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
@@ -239,6 +280,7 @@ class TaskDispatch:
         task_id = str(task.get("id") or "")
         if not video_path:
             raise RuntimeError("缺少字幕处理视频路径")
+        subtitle_url = self.compute.backend_url()
         result = self.compute.submit_subtitle(video_path)
         subtitle_job_id = str(result.get("id") or result.get("job_id") or "")
         if not subtitle_job_id:
@@ -250,7 +292,8 @@ class TaskDispatch:
             output_path=video_path,
             error_code="",
             error_message="",
-            data={"subtitle_job_id": subtitle_job_id, "subtitle_result": result, "worker_sync": {}},
+            data={**binding(subtitle_url, result, subtitle=True), "subtitle_job_id": subtitle_job_id,
+                  "subtitle_result": result, "worker_sync": {}},
         )
         if not updated:
             return {"task_id": task_id, "status": "skipped", "reason": "status_changed"}
@@ -260,11 +303,14 @@ class TaskDispatch:
         })
         return {"task_id": task_id, "status": "subtitle_processing", "subtitle_job_id": subtitle_job_id}
 
-    def subtitle_job_status(self, job_id: str) -> dict[str, Any] | None:
+    def subtitle_job_status(self, job_id: str, device: str = "") -> dict[str, Any] | None:
         if not job_id:
             return None
         if self.compute.backend_url():
-            payload = self.compute.get(f"/api/subtitle/jobs/{job_id}")
+            query = "?" + urlencode({"expected_worker_id": device}) if device else ""
+            payload = self.compute.get(f"/api/subtitle/jobs/{job_id}{query}")
+            if device and payload.get("worker_id") != device:
+                raise ValueError("字幕任务接收端设备不匹配")
             if isinstance(payload.get("job"), dict):
                 return payload["job"]
             return payload

@@ -6,18 +6,65 @@ import os
 import re
 import shutil
 import stat
+import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .ffmpeg import probe_video_duration, run_ffprobe
 from .path_policy import path_is_within
-from .transcode_output import check_video_streams
+from .transcode_output import check_video_streams, output_digest
 
 
 class StorageError(OSError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+_space_lock = threading.RLock()
+_reservations: dict[str, dict[int, int]] = {}
+
+
+def _volume_key(directory: Path) -> str:
+    # Account for separate mounts beneath a single drive/root. Windows UNC
+    # shares can report a zero serial, in which case use their share root.
+    device = directory.stat().st_dev
+    return str(device) if device else directory.resolve().anchor.casefold()
+
+
+def estimate_output_bytes(source: Path) -> int:
+    try:
+        percent = max(1, int(os.getenv("TRANSCODE_ESTIMATE_PERCENT", "100")))
+    except ValueError:
+        percent = 100
+    try:
+        size = source.stat().st_size
+    except OSError as exc:
+        raise StorageError("input_unavailable", "无法读取输入文件大小，未启动转码") from exc
+    return (size * percent + 99) // 100
+
+
+@dataclass
+class SpaceReservation:
+    """Reserve future writes only. Already written bytes reduce actual disk free space."""
+    estimate: int
+    volume: str = ""
+
+    def release(self) -> None:
+        with _space_lock:
+            active = _reservations.get(self.volume)
+            if active is not None:
+                active.pop(id(self), None)
+                if not active:
+                    del _reservations[self.volume]
+            self.volume = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.release()
 
 
 def volume_status(directory: Path, *, data: bool = False) -> dict[str, Any]:
@@ -28,18 +75,56 @@ def volume_status(directory: Path, *, data: bool = False) -> dict[str, Any]:
         reserve = default * 1024 ** 2
     result = {"path": str(directory), "reserve_bytes": reserve, "free_bytes": None}
     try:
-        available = shutil.disk_usage(directory).free
+        key = _volume_key(directory)
+        with _space_lock:
+            available = shutil.disk_usage(directory).free
+            reserved = sum(_reservations.get(key, {}).values())
     except OSError:
         return {**result, "status": "unavailable"}
-    return {**result, "free_bytes": available, "status": "low" if available < reserve else "ok"}
+    return {**result, "free_bytes": available, "reserved_bytes": reserved,
+            "available_bytes": max(0, available - reserved - reserve),
+            "status": "low" if available < reserve + reserved else "ok"}
 
 
-def check_space(output: Path, data_dir: Path, *, required_bytes: int = 0) -> None:
+def check_space(output: Path, data_dir: Path, *, required_bytes: int = 0,
+                reservation: SpaceReservation | None = None, staged: Path | None = None,
+                finished: bool = False, database_only: bool = False) -> None:
+    with _space_lock:
+        try:
+            key = _volume_key(output.parent)
+            if reservation and reservation.volume and key != reservation.volume:
+                raise StorageError("disk_unavailable", "转码过程中输出卷发生变化")
+            written = 0
+            if staged and not finished:
+                try:
+                    written = staged.stat().st_size
+                except FileNotFoundError:
+                    pass  # The encoder may not have opened its output yet.
+        except StorageError:
+            raise
+        except OSError as exc:
+            raise StorageError("disk_unavailable", "无法核对输出目录或临时文件") from exc
+        if reservation:
+            required_bytes = 0 if finished else max(0, reservation.estimate - written)
+        previous = _reservations.get(key, {}).get(id(reservation), 0)
+        _check_volumes(output, data_dir, key, required_bytes - previous, database_only)
+        if reservation:
+            reservation.volume = key
+            _reservations.setdefault(key, {})[id(reservation)] = required_bytes
+
+
+def _check_volumes(output: Path, data_dir: Path, key: str, additional: int, database_only: bool) -> None:
     for directory, label, data in ((output.parent, "输出目录", False), (data_dir, "任务数据库", True)):
+        if database_only and not data:
+            continue
         volume = volume_status(directory, data=data)
         if volume["status"] == "unavailable":
             raise StorageError("disk_unavailable", f"无法读取{label}剩余空间，请检查挂载和权限")
-        required = volume["reserve_bytes"] + (0 if data else required_bytes)
+        try:
+            same_volume = not data or _volume_key(directory) == key
+        except OSError as exc:
+            raise StorageError("disk_unavailable", "无法核对任务数据卷") from exc
+        required = volume["reserve_bytes"] + volume["reserved_bytes"] + (additional if same_volume else 0)
         if volume["free_bytes"] < required:
             free = volume["free_bytes"] // 1024 ** 2
             reserve = (required + 1024 ** 2 - 1) // 1024 ** 2
@@ -118,6 +203,12 @@ def check_recorded_output(record: dict[str, Any], roots: list[Path]) -> dict[str
         return {"ok": False, "reason": "成品已变化，请重新核对"}
     if before["state"] != "present" or before["size"] < 4096:
         return {"ok": False, "reason": "成品不可读取或文件过小"}
+    if record.get("output_sha256"):
+        try:
+            if output_digest(output) != record["output_sha256"]:
+                return {"ok": False, "reason": "成品内容与接收端发布记录不一致"}
+        except (OSError, ValueError):
+            return {"ok": False, "reason": "无法复核成品身份，请检查文件"}
     try:
         result = check_video_streams(
             output, run_ffprobe(output), record.get("target_codec", ""),

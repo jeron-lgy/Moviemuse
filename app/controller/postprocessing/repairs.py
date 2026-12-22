@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from ..dependencies import ComputeGateway
 from ..path_mapping import rewrite_backend_path_to_console
 from ..postprocess_service import PostprocessService
+from ..worker_binding import matches_node
 
 
 POLL_ERROR_LIMIT = 3
@@ -60,7 +61,8 @@ def target_matches(task: dict[str, Any], version: dict[str, Any] | None) -> bool
     return path == Path(version["path"]) and (not target or path == Path(target.get("path") or ""))
 
 
-def begin_repair(post: PostprocessService, task: dict[str, Any], source_id: str, worker_limit: int) -> dict[str, Any]:
+def begin_repair(post: PostprocessService, task: dict[str, Any], source_id: str, worker_limit: int, *,
+                 owner: dict[str, Any] | None = None) -> dict[str, Any]:
     with post.subtitle_repair_state(task["id"], worker_limit=worker_limit) as (current, version):
         if not current or current["status"] != "completed" or current["updated_at"] != task["updated_at"]:
             raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
@@ -68,6 +70,7 @@ def begin_repair(post: PostprocessService, task: dict[str, Any], source_id: str,
             raise HTTPException(status_code=409, detail="原视频版本已变化或无法确认，未派发字幕补做")
         current.update(status="subtitle_processing", error_code="", error_message="")
         current["data"].update(
+            **(owner or {}),
             subtitle_repair_only=True,
             subtitle_repair_target={"version_id": version["id"], "path": version["path"]},
             subtitle_repair_attempt=uuid.uuid4().hex,
@@ -94,8 +97,12 @@ def bind_job(post: PostprocessService, task: dict[str, Any], job: dict[str, Any]
 def cancel_worker_job(post: PostprocessService, compute: ComputeGateway, task_id: str, job_id: str) -> bool:
     """Local cancellation is durable even if the worker has disappeared."""
     try:
+        task = post.get_task(task_id)
+        device = task["data"].get("subtitle_worker_id") if task else None
+        if task and not matches_node(task, compute, compute.status() if device else {}, subtitle=True):
+            raise ValueError("字幕任务属于另一台接收端")
         if compute.backend_url():
-            compute.post(f"/api/subtitle/jobs/{job_id}/cancel", {}, timeout=5)
+            compute.post(f"/api/subtitle/jobs/{job_id}/cancel", {"worker_id": device} if device else {}, timeout=5)
         else:
             compute.subtitles().cancel_job(job_id)
         return True

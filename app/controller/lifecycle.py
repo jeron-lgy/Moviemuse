@@ -13,7 +13,8 @@ from typing import Callable
 from fastapi import FastAPI
 
 from ..shared.compute_settings import ComputeConfig
-from ..shared.runtime import compute_node_only
+from ..shared.runtime import compute_node_only, settings
+from .database_backups import check_before_start
 from ..shared.transcode import start_transcode_storage
 from ..shared.subtitle_runtime import SubtitleRuntime
 from .dependencies import ControllerServices
@@ -33,6 +34,8 @@ class ApplicationLifecycle:
     subscription_poll_thread: threading.Thread | None = None
 
     def start_subscription_polling(self) -> None:
+        if not compute_node_only() and self.subscription_poll_thread is None:
+            check_before_start(settings()[2])
         self.network.apply_system_proxy_settings()
         self.compute_config.migrate_compute_config_ownership()
         start_transcode_storage()

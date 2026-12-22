@@ -2,10 +2,10 @@ export function storageRows(report) {
   const rows = []
   for (const item of report.artifacts || []) {
     if (item.temporary?.state !== 'missing') {
-      rows.push({ ...item, scope: 'worker', kind: 'temporary', file: item.temporary, path: item.temporary_path })
+      rows.push({ ...item, worker_id: report.worker_id, scope: 'worker', kind: 'temporary', file: item.temporary, path: item.temporary_path })
     }
     if (item.output?.state !== 'missing' && item.status !== 'worker_done') {
-      rows.push({ ...item, scope: 'worker', kind: 'output', file: item.output, path: item.output_path })
+      rows.push({ ...item, worker_id: report.worker_id, scope: 'worker', kind: 'output', file: item.output, path: item.output_path })
     }
   }
   for (const item of report.products || []) {
@@ -25,6 +25,7 @@ export function storageRequest(row, action, remote, confirm) {
   } else if (action !== 'verify' || row.kind !== 'output') return null
   return {
     scope: row.scope, remote, action, job_id: row.id, task_id: row.task_id,
+    ...(row.worker_id ? { worker_id: row.worker_id } : {}),
     artifact_id: row.artifact_id, stamp: row.file.stamp, confirmed: action !== 'verify'
   }
 }

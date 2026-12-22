@@ -13,6 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from . import sqlite_snapshots as snapshots
 from .transcode_output import published_output_matches
 from .transcode_storage import artifact_record
 
@@ -21,7 +22,7 @@ TERMINAL = {"worker_done", "failed", "cancelled"}
 _FIELDS = frozenset("""
     id task_id av_id input_path output_path temporary_path target_codec target_encoder
     status progress progress_percent duration processed_seconds frame created_at updated_at
-    started_at finished_at returncode error_code publication
+    started_at finished_at returncode error_code publication worker_id output_sha256 estimated_bytes protocol_version
 """.split())
 _LOG = logging.getLogger(__name__)
 
@@ -31,8 +32,10 @@ def _receipt(job: dict[str, Any]) -> dict[str, Any]:
     # Exception text can contain the entire command, request URL or credentials.
     if job["status"] == "failed":
         data["error"] = data["message"] = {
+            "worker_output_unconfirmed": "发布后的成品已变更或不可见，请核对文件",
             "worker_interrupted": "接收端重启，任务已中断，请核对临时文件后重试",
             "output_conflict": "目标文件已存在，未覆盖，请核对文件后重试",
+            "input_unavailable": "无法读取输入文件大小，未启动转码",
             "disk_space_low": "磁盘剩余空间不足，请清理空间后重试",
             "disk_unavailable": "无法读取磁盘剩余空间，请检查挂载和权限",
             "invalid_output": "转码输出校验失败，未发布成品",
@@ -42,20 +45,7 @@ def _receipt(job: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def _damaged(path: Path) -> bool:
-    if path.stat().st_size == 0:
-        return True
-    try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=1)) as db:
-            if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                return True
-            # A different database/schema is not evidence of corruption.
-            db.execute("SELECT id, receipt FROM jobs LIMIT 0")
-    except sqlite3.DatabaseError as exc:
-        if getattr(exc, "sqlite_errorcode", 0) & 255 in {11, 26}:  # SQLITE_CORRUPT / SQLITE_NOTADB
-            return True
-        raise
-    return False
+_SCHEMA = ("SELECT id, receipt FROM jobs LIMIT 0",)
 
 
 class TranscodeStore:
@@ -66,64 +56,59 @@ class TranscodeStore:
         self._started: set[str] = set()
         self._legacy = False
         self.health = {"status": "ok", "history_complete": True, "backup_ok": True, "bad_rows": 0}
-        if (self.path.exists() and _damaged(self.path)) or (not self.path.exists() and self.backup.exists()):
+        if ((self.path.exists() and snapshots.damaged(self.path, _SCHEMA))
+                or (not self.path.exists() and any(p.exists() for p in snapshots.generations(self.path)))):
             self._recover()
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, receipt TEXT NOT NULL)")
             self._legacy = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone() is None
             db.execute("CREATE TABLE IF NOT EXISTS artifacts (path TEXT PRIMARY KEY, record TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS recovery (created REAL, source TEXT, quarantine TEXT)")
-            event = db.execute("SELECT created,source,quarantine FROM recovery ORDER BY created DESC LIMIT 1").fetchone()
+            if not any(row[1] == "snapshot" for row in db.execute("PRAGMA table_info(recovery)")):
+                db.execute("ALTER TABLE recovery ADD COLUMN snapshot TEXT")
+            event = db.execute("SELECT created,source,quarantine,snapshot FROM recovery ORDER BY rowid DESC LIMIT 1").fetchone()
+            self.health["backup_count"] = sum(p.exists() for p in snapshots.generations(self.path))
             if event:
-                self.health.update(status=event[1], recovered_at=event[0], quarantine=event[2], history_complete=False)
+                self.health.update(status=event[1], recovered_at=event[0], quarantine=event[2], restored_from=event[3] or "", history_complete=False)
 
     def _recover(self) -> None:
         # Never replace a busy, read-only or temporarily unreachable database.
-        usable = self.backup.exists() and not _damaged(self.backup)
+        usable = snapshots.latest_valid(self.path, _SCHEMA)
         quarantine = self.path.with_name(f"transcode_jobs.{uuid.uuid4().hex}.corrupt")
         pending = self.path.with_name(f".restore-{uuid.uuid4().hex}.sqlite3")
-        if usable:
-            shutil.copyfile(self.backup, pending)
         source = "restored" if usable else "rebuilt"
-        if not usable and self.backup.exists():
-            self.backup.rename(quarantine.with_suffix(".backup.corrupt"))
-        with closing(sqlite3.connect(pending)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, receipt TEXT NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS recovery (created REAL, source TEXT, quarantine TEXT)")
-            db.execute("INSERT INTO recovery VALUES (?,?,?)", (time.time(), source, quarantine.name))
-        if _damaged(pending):
-            raise sqlite3.DatabaseError("恢复快照校验失败")
-        for suffix in ("-wal", "-shm", "-journal", ""):
-            old = Path(str(self.path) + suffix)
-            if old.exists():
-                old.rename(Path(str(quarantine) + suffix))
-        os.replace(pending, self.path)
+        try:
+            if usable:
+                shutil.copyfile(usable, pending)
+            with closing(sqlite3.connect(pending)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, receipt TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS recovery (created REAL, source TEXT, quarantine TEXT)")
+                if not any(row[1] == "snapshot" for row in db.execute("PRAGMA table_info(recovery)")):
+                    db.execute("ALTER TABLE recovery ADD COLUMN snapshot TEXT")
+                db.execute("INSERT INTO recovery VALUES (?,?,?,?)",
+                           (time.time(), source, quarantine.name, usable.name if usable else ""))
+            if snapshots.damaged(pending, _SCHEMA):
+                raise sqlite3.DatabaseError("恢复快照校验失败")
+            for index, candidate in enumerate(snapshots.generations(self.path), 1):
+                if candidate == usable:
+                    break
+                if candidate.exists():
+                    candidate.rename(quarantine.with_suffix(f".backup.{index}.corrupt"))
+            snapshots.install_recovery(self.path, pending, quarantine)
+        finally:
+            pending.unlink(missing_ok=True)
         _LOG.warning("转码数据库已隔离，恢复方式 %s，保留文件 %s", source, quarantine.name)
 
     def connect(self):
         return sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=1)
 
     def _snapshot(self, db: sqlite3.Connection) -> None:
-        pending = self.backup.with_name(f".backup-{uuid.uuid4().hex}.tmp")
-        def stop_if_busy(status, remaining, total):
-            if status in (5, 6):  # SQLITE_BUSY / SQLITE_LOCKED
-                raise sqlite3.OperationalError("转码任务库暂时锁定")
-
         try:
-            with closing(sqlite3.connect(pending)) as dest:
-                db.backup(dest, progress=stop_if_busy)
-            if _damaged(pending):
-                raise sqlite3.DatabaseError("转码数据库快照校验失败")
-            os.replace(pending, self.backup)
-            self.health["backup_ok"] = True
+            snapshots.snapshot(db, self.path, _SCHEMA)
+            self.health.update(backup_ok=True, backup_count=sum(p.exists() for p in snapshots.generations(self.path)))
         except (sqlite3.Error, OSError):
             self.health["backup_ok"] = False
             _LOG.exception("转码数据库备份失败，保留上次快照")
-        finally:
-            try:
-                pending.unlink(missing_ok=True)
-            except OSError:
-                _LOG.warning("未能清理未完成的数据库快照")
 
     def artifacts(self) -> list[dict[str, Any]]:
         with closing(self.connect()) as db:
@@ -192,11 +177,16 @@ class TranscodeStore:
                 now = time.time()
                 if job["status"] == "running" and published_output_matches(job):
                     job.update(status="worker_done", progress=1, progress_percent=100, returncode=0)
+                elif job.get("publication") and os.path.lexists(job["output_path"]):
+                    job.update(status="failed", error_code="worker_output_unconfirmed")
                 else:
                     job.update(status="failed", error_code="worker_interrupted")
                 job.update(updated_at=now, finished_at=now)
                 job = _receipt(job)
                 self.save(job)
+            elif job["status"] == "worker_done" and job.get("publication") and not published_output_matches(job):
+                # Keep the durable receipt intact if the share is only temporarily offline.
+                job = _receipt({**job, "status": "failed", "error_code": "worker_output_unconfirmed"})
             elif self._legacy and job["status"] != "worker_done":
                 artifact = artifact_record(job)
                 if artifact:

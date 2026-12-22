@@ -9,6 +9,17 @@ const record = {
   output: { state: 'present', stamp: 'output-stamp' }
 }
 
+test('清理绑定所查看的接收端，成品核对区分不同派发记录', () => {
+  const [temporary, , first, next] = storageRows({
+    worker_id: 'A', artifacts: [record],
+    products: [{ ...record, artifact_id: 'one', worker_id: 'B' }, { ...record, artifact_id: 'two' }]
+  })
+  assert.equal(storageRequest(temporary, 'clean', true, () => true).worker_id, 'A')
+  assert.equal(storageRequest(first, 'verify', true).worker_id, 'B')
+  assert.equal(storageRequest(first, 'keep', false, () => true).artifact_id, 'one')
+  assert.equal(storageRequest(next, 'verify', false).artifact_id, 'two')
+})
+
 test('仅已确认的临时文件允许清理，请求不传入任意路径', () => {
   const [temp, output] = storageRows({ artifacts: [record] })
   assert.equal(storageRequest(temp, 'clean', true, () => false), null)

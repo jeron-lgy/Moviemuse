@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException
 
+from ...shared.compute_protocol import negotiate
 from ...shared.compute_settings import console_public_url, invalid_public_url
 from ...shared.runtime import frontend_api_token, settings
 from ...shared.subtitle_service import load_compute_config
@@ -129,9 +130,23 @@ def remote_get_safe(path: str) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def remote_post_json(path: str, payload: dict[str, Any], timeout: float = 30) -> dict[str, Any]:
+    endpoint = backend_url()
+    headers = backend_headers()
+    if path.startswith("/api/subtitle/jobs") or (path == "/api/transcode/jobs" and "protocol_version" not in payload):
+        status = remote_get_with_timeout("/api/subtitle/node/status", timeout=8)
+        protocol = negotiate(status)
+        if endpoint != backend_url():
+            raise HTTPException(status_code=409, detail="接收端已切换，请重新提交")
+        if payload.get("worker_id") and payload["worker_id"] != status.get("worker_id"):
+            raise HTTPException(status_code=409, detail="原接收端身份发生变化，未提交任务")
+        if protocol:
+            headers.update({"X-MovieMuse-Protocol": str(protocol["protocol_version"]),
+                            "X-MovieMuse-Worker": status["worker_id"]})
+            if path == "/api/transcode/jobs":
+                payload = {**payload, **protocol, "worker_id": status["worker_id"]}
     try:
         with remote_http_client(timeout=timeout) as client:
-            response = client.post(f"{backend_url()}{path}", headers=backend_headers(), json=payload)
+            response = client.post(f"{endpoint}{path}", headers=headers, json=payload)
             response.raise_for_status()
             return response.json()
     except httpx.HTTPStatusError as exc:

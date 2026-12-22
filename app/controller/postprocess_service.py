@@ -132,6 +132,34 @@ POSTPROCESS_TABLE_COLUMNS: dict[str, dict[str, str]] = {
 }
 
 
+REVIEW_CODES = {"worker_output_unconfirmed", "worker_done_output_missing", "transcode_validation_failed"}
+INTERRUPTED_CODES = {"controller_interrupted", "activation_interrupted", "recovery_check_required"}
+
+
+def _record_product(conn: sqlite3.Connection, task: dict[str, Any]) -> None:
+    """Snapshot only review metadata. Never stat network files inside this transaction."""
+    if not task["output_path"] or Path(task["output_path"]) == Path(task["input_path"]):
+        return
+    data = task["data"]
+    result = data.get("worker_result") or {}
+    receipt = data.get("worker_done") or {}
+    if task["error_code"] not in REVIEW_CODES and not (receipt and task["error_code"] in INTERRUPTED_CODES):
+        return
+    attempt = data.get("worker_job_id") or result.get("job_id") or receipt.get("job_id") or ""
+    digest = receipt.get("output_sha256") or result.get("output_sha256") or ""
+    review = data.get("output_review") or {}
+    kept = review.get("job_id") == attempt and review.get("path") == task["output_path"]
+    conn.execute("""
+        INSERT OR IGNORE INTO unconfirmed_products
+        (artifact_id, task_id, job_id, av_id, worker_id, input_path, output_path, target_codec,
+         error_code, finished_at, output_sha256, kept_stamp, kept_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (uuid.uuid4().hex, task["id"], attempt, task["av_id"], data.get("worker_id", ""),
+          task["input_path"], task["output_path"], task["target_codec"], task["error_code"], task["finished_at"],
+          digest if isinstance(digest, str) else "",
+          review.get("stamp", "") if kept else "", review.get("time", 0) if kept else 0))
+
+
 class PostprocessService:
     def __init__(self, data_dir: Path):
         self.db_file = data_dir / "subscriptions.sqlite3"
@@ -247,6 +275,19 @@ class PostprocessService:
                 """
             )
             self._migrate_schema(conn)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS unconfirmed_products (
+                    artifact_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, job_id TEXT NOT NULL,
+                    av_id TEXT NOT NULL, worker_id TEXT NOT NULL, input_path TEXT NOT NULL,
+                    output_path TEXT NOT NULL, target_codec TEXT NOT NULL, error_code TEXT NOT NULL,
+                    finished_at REAL NOT NULL, output_sha256 TEXT NOT NULL, kept_stamp TEXT NOT NULL,
+                    kept_at REAL NOT NULL, UNIQUE(task_id, job_id, output_path)
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_review_path ON unconfirmed_products(output_path)")
+            # Import pre-upgrade failures before a retry or deletion can hide them.
+            for row in conn.execute("SELECT * FROM postprocess_tasks WHERE status='failed' AND output_path != ''"):
+                _record_product(conn, row_to_task(row))
             conn.execute("CREATE INDEX IF NOT EXISTS idx_media_versions_av_status ON media_versions(av_id, status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_postprocess_tasks_status ON postprocess_tasks(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_postprocess_tasks_av ON postprocess_tasks(av_id)")
@@ -261,6 +302,25 @@ class PostprocessService:
             for column, definition in columns.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def product_path_reserved(self, path: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM unconfirmed_products WHERE output_path=? LIMIT 1", (path,)).fetchone() is not None
+
+    def review_products(self, task_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            query = "SELECT * FROM unconfirmed_products"
+            if task_id is not None:
+                return [dict(row) for row in conn.execute(query + " WHERE task_id=?", (task_id,))]
+            return [dict(row) for row in conn.execute(query + " ORDER BY finished_at DESC")]
+
+    def keep_product(self, record: dict[str, Any], stamp: str) -> bool:
+        with self._connect() as conn:
+            result = conn.execute(
+                "UPDATE unconfirmed_products SET kept_stamp=?, kept_at=? WHERE artifact_id=? AND kept_stamp=? AND kept_at=?",
+                (stamp, time.time(), record["artifact_id"], record["kept_stamp"], record["kept_at"]),
+            )
+            return result.rowcount == 1
 
     def get_settings(self) -> dict[str, Any]:
         settings = json.loads(json.dumps(DEFAULT_POSTPROCESS_SETTINGS, ensure_ascii=False))
@@ -529,6 +589,10 @@ class PostprocessService:
             cursor = conn.execute(f"UPDATE postprocess_tasks SET {', '.join(assignments)} WHERE {where}", params)
             if cursor.rowcount != 1:
                 return None
+            if updates.get("error_code", current["error_code"]) in REVIEW_CODES | INTERRUPTED_CODES:
+                row = conn.execute("SELECT * FROM postprocess_tasks WHERE id=?", (task_id,)).fetchone()
+                if row["status"] in {"failed", "completed"}:
+                    _record_product(conn, row_to_task(row))
         return self.get_task(task_id)
 
     @contextmanager

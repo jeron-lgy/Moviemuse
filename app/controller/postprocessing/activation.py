@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import HTTPException
 
 from ..dependencies import ControllerServices
+from ..worker_binding import matches_node
 from ..worker_results import guarded_activation
 from ..path_mapping import rewrite_backend_path_to_console
 from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR
 from ..subscriptions.library import SubscriptionLibrary
 from . import repairs
 from .dispatch import TaskDispatch
+from .identity import VerifiedOutput, require_review, verify_output
 from .media import (
     MediaProducts,
     ensure_managed_subtitle_product,
@@ -46,6 +49,7 @@ class MediaActivation:
         subtitle_path: str = "",
         subtitle_error: dict[str, Any] | None = None,
         worker_result: dict[str, Any] | None = None,
+        proof: VerifiedOutput | None = None,
     ) -> dict[str, Any]:
         post = self.services.postprocess()
         task = post.get_task(task_id)
@@ -58,29 +62,62 @@ class MediaActivation:
         settings_payload = post.get_settings()
         chosen_output = rewrite_backend_path_to_console(output_path or str(task.get("output_path") or "")) or ""
         subtitle_path = rewrite_backend_path_to_console(subtitle_path) or ""
-        if worker_result:
+        try:
+            proof = proof or verify_output(task, chosen_output)
+            if proof:
+                proof.check(task, chosen_output)
+        except (ValueError, OSError) as exc:
+            return require_review(post, task, exc)
+
+        def check_product(path: str, *, activated: bool = False) -> dict[str, Any] | None:
+            if not proof:
+                return None
+            current = post.get_task(task_id)
+            if (not current or current["status"] != "transcode_validating"
+                    or current["data"].get("worker_job_id") != task["data"].get("worker_job_id")):
+                return {"status": "ignored", "reason": "status_changed"}
+            try:
+                proof.check(current, path)
+            except (ValueError, OSError) as exc:
+                return require_review(post, current, exc, activated=activated)
+            return None
+
+        transcode = bool(proof or settings_payload.get("auto_transcode_enabled"))
+        if worker_result and not transcode:
             post.update_task(task_id, data={"worker_result": worker_result})
         subtitle_failure = dict(subtitle_error or {})
         if subtitle_failure:
             post.add_event(task_id, "error", "subtitle_failed", "字幕阶段失败，继续保留并激活视频成品", subtitle_failure)
         task_data = task.get("data") if isinstance(task.get("data"), dict) else {}
         metadata_sidecars = task_data.get("metadata_sidecars") if isinstance(task_data.get("metadata_sidecars"), dict) else {}
-        if bool(settings_payload.get("auto_transcode_enabled")):
-            post.update_task(task_id, status="transcode_validating", output_path=chosen_output)
+        if transcode:
+            if not post.update_task(task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
+                                    status="transcode_validating", output_path=chosen_output,
+                                    data={"worker_result": worker_result} if worker_result else {}):
+                return {"status": "ignored", "reason": "status_changed"}
             validation = self.validate_video_output(
                 chosen_output,
                 target_codec=str(task.get("target_codec") or settings_payload.get("target_codec") or ""),
                 source_path=str(task.get("input_path") or ""),
             )
             post.add_event(task_id, "info" if validation.get("ok") else "error", "transcode_validating", "转码成品校验完成", validation)
+            if problem := check_product(chosen_output):
+                return problem
             if not validation.get("ok"):
                 post.update_task(task_id, status="failed", error_code="transcode_validation_failed", error_message=str(validation.get("reason") or "转码校验失败"))
                 return {"status": "failed", "validation": validation}
             product_path = str(validation.get("path") or chosen_output)
+            if proof and Path(product_path) != proof.path:
+                return require_review(post, post.get_task(task_id), ValueError("校验路径与派发记录不一致"))
             if not subtitle_path:
                 metadata_sidecars = self.media_products.record_postprocess_metadata_sidecars(task_id, task, product_path)
             if bool(settings_payload.get("auto_subtitle_enabled")) and bool(task.get("needs_subtitle")) and not subtitle_path and not subtitle_failure:
-                post.update_task(task_id, status="transcode_done", output_path=product_path, data={"transcode_validation": validation, "metadata_sidecars": metadata_sidecars})
+                if problem := check_product(product_path):
+                    return problem
+                if not post.update_task(task_id, expected_status="transcode_validating", status="transcode_done",
+                                        output_path=product_path, data={"transcode_validation": validation,
+                                                                        "metadata_sidecars": metadata_sidecars}):
+                    return {"status": "ignored", "reason": "status_changed"}
                 post.add_event(task_id, "info", "transcode_done", "转码校验通过，继续派发字幕任务", {"output_path": product_path})
                 return self.task_dispatch.submit_postprocess_subtitle_task({**task, "output_path": product_path}, product_path)
             has_chinese_subtitle = False
@@ -144,9 +181,11 @@ class MediaActivation:
         source_type = str(task.get("task_type") or "subscription")
         version_codec = (
             str(task.get("target_codec") or settings_payload.get("target_codec") or "")
-            if bool(settings_payload.get("auto_transcode_enabled"))
+            if transcode
             else str(validation.get("codec_name") or "")
         )
+        if problem := check_product(product_path):
+            return problem
         version = post.add_version(
             av_id=str(task.get("av_id") or ""),
             path=product_path,
@@ -160,6 +199,7 @@ class MediaActivation:
             metadata={
                 "task_id": task_id,
                 "validation": validation,
+                "output_sha256": (task_data.get("worker_done") or {}).get("output_sha256", ""),
                 "subtitle_validation": subtitle_validation or {},
                 "subtitle_failure": subtitle_failure,
                 "metadata_sidecars": metadata_sidecars,
@@ -205,6 +245,9 @@ class MediaActivation:
                 })
                 post.add_event(task_id, "error", "old_version_trashing", "旧 active version 回收预检失败", {"error": str(exc), "version": old_version})
                 return {"status": "failed", "message": str(exc), "version": version}
+        if problem := check_product(product_path):
+            post.update_version(version["id"], status="failed")
+            return problem
         activation = post.activate_version(
             version["id"],
             supersede_version_id=supersede_version_id,
@@ -215,6 +258,8 @@ class MediaActivation:
             post.add_event(task_id, "error", "version_activating", "版本激活失败", activation)
             return activation
         if supersede_version_id and old_version:
+            if problem := check_product(product_path, activated=True):
+                return problem
             try:
                 trash_payload = move_managed_version_to_trash(old_version, settings_payload)
                 post.update_version(
@@ -248,6 +293,8 @@ class MediaActivation:
             }
             post.add_event(task_id, "info", "source_trashing_skipped", "外部 qB 接管任务已跳过源文件清理", source_trash_payload)
         else:
+            if problem := check_product(product_path, activated=True):
+                return problem
             try:
                 source_trash_payload = move_postprocess_source_to_trash(task, product_path, settings_payload)
                 if source_trash_payload:
@@ -365,19 +412,30 @@ class MediaActivation:
             "source_trash_failure": source_trash_failure,
         }
 
-    def poll_subtitle_postprocess_once(self) -> dict[str, Any]:
+    def poll_subtitle_postprocess_once(self, worker_status: dict[str, Any] | None = None) -> dict[str, Any]:
         post = self.services.postprocess()
         tasks = post.list_tasks(statuses=["subtitle_processing"], limit=200)
         results: list[dict[str, Any]] = []
         for task in tasks:
             task_id = str(task.get("id") or "")
             job_id = str((task.get("data") or {}).get("subtitle_job_id") or "")
+            device = task["data"].get("subtitle_worker_id")
+            lookup = self.task_dispatch.subtitle_job_status
+            if "subtitle_worker_remote" in task["data"] or device:
+                compute = self.task_dispatch.compute
+                if worker_status is None:
+                    worker_status = compute.status()
+                if not matches_node(task, compute, worker_status, subtitle=True):
+                    results.append({"task_id": task_id, "status": "worker_changed"})
+                    continue
+                if device:
+                    lookup = partial(lookup, device=device)
             if repairs.repair_in_progress(task):
-                result = repairs.poll_repair(post, task, self.task_dispatch.subtitle_job_status, self.validate_subtitle_output)
+                result = repairs.poll_repair(post, task, lookup, self.validate_subtitle_output)
                 results.append({"task_id": task_id, "status": result["status"], "subtitle_job_id": job_id, "translation_only": True})
                 continue
             try:
-                job = self.task_dispatch.subtitle_job_status(job_id) if job_id else None
+                job = lookup(job_id) if job_id else None
                 if job and str(job.get("id") or job.get("job_id") or "") != job_id:
                     raise ValueError("算力端返回的字幕任务 ID 不匹配")
             except Exception as exc:

@@ -27,7 +27,8 @@ test('派发回执丢失或算力暂停时显示等待原因，不误报成功',
   const jobs = [task('job', { canRetry: true })]
   for (const [status, reason, expected] of [
     ['sent_to_worker', 'worker_ack_pending', /等待核对/],
-    ['waiting_worker', 'worker_paused', /暂停/]
+    ['waiting_worker', 'worker_paused', /暂停/],
+    ['waiting_worker', 'worker_incompatible', /协议或能力不兼容/]
   ]) {
     const results = await submitTasks('retry', jobs, { postJson: async () => ({ dispatch: { status, reason } }) })
     assert.equal(results[0].outcome, 'waiting')

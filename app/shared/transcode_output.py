@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -42,6 +43,20 @@ def file_identity(path: Path) -> dict[str, int]:
     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
         raise ValueError("转码输出不是非空普通文件")
     return {"device": info.st_dev, "inode": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+
+
+def output_digest(path: Path, cancelled: Callable[[], bool] | None = None) -> str:
+    """Content proof portable between Windows shares and controller mounts."""
+    before = file_identity(path)
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(4 * 1024 * 1024):
+            if cancelled and cancelled():
+                raise ValueError("已取消成品校验")
+            digest.update(chunk)
+    if before != file_identity(path):
+        raise ValueError("计算内容摘要时成品发生变化")
+    return digest.hexdigest()
 
 
 def published_output_matches(job: dict[str, Any]) -> bool:

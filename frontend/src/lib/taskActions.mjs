@@ -5,6 +5,7 @@ const reasons = {
   missing_input_waiting_qb: '等待 qB 下载或回写路径',
   missing_input_no_torrent: '等待输入文件',
   concurrency_full: '并发已满，保留在队列中',
+  worker_incompatible: '两端协议或能力不兼容，请核对控制端和接收端版本',
   worker_offline: '算力端离线，等待重新连接',
   worker_paused: '算力端已暂停接收新任务',
   worker_ack_pending: '派发回执中断，等待核对算力端任务，请勿重复提交',

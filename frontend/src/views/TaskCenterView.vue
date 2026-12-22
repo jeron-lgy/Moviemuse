@@ -42,6 +42,7 @@
       </details>
       <span v-else>{{ report.summary }}</span>
     </NoticeBanner>
+    <NoticeBanner v-if="backendStatus.protocol_error" tone="error">{{ backendStatus.protocol_error }}。在途任务已保留。</NoticeBanner>
     <NoticeBanner v-if="refreshError" tone="error">{{ refreshError }}</NoticeBanner>
 
     <BaseCard class="task-panel" padding="none">
@@ -428,6 +429,7 @@ const llmBackendSelected = computed(() => ['deepseek', 'ollama'].includes(settin
 const backendPairingRequired = computed(() => !!backendStatus.value.pairing_required)
 const backendOnline = computed(() => !!backendStatus.value.online && !backendPairingRequired.value)
 const backendStateLabel = computed(() => {
+  if (backendStatus.value.protocol_error) return '协议不兼容'
   if (backendPairingRequired.value) return '待配对'
   if (!backendOnline.value) return '离线'
   return backendStatus.value.compute_enabled === false ? '在线 · 已暂停接单' : '在线'
@@ -435,6 +437,9 @@ const backendStateLabel = computed(() => {
 const workerConnectionTitle = computed(() => {
   if (!computeEnabled.value) return '算力端未启用'
   if (backendPairingRequired.value) return '算力端等待配对'
+  if (backendStatus.value.protocol_error) return '两端协议不兼容'
+  if (backendOnline.value && backendStatus.value.protocol_mode === 'legacy') return '算力端已连接 · 旧版兼容模式'
+  if (backendOnline.value && backendStatus.value.negotiated_version) return '算力端已连接 · 协议 v' + backendStatus.value.negotiated_version
   return backendOnline.value ? '算力端已连接' : '等待连接算力端'
 })
 const computeCallbackWarning = computed(() => {
@@ -1016,7 +1021,7 @@ function findTranscodeJob(task) {
   const data = task?.data || {}
   const workerJobId = data.worker_job_id || data.worker_result?.job_id || data.worker_result?.id
   const live = transcodeJobLookup.value.get(String(workerJobId || task.id))
-  if (live && (!live.task_id || live.task_id === task.id)) return live
+  if (live && (!data.worker_id || live.worker_id === data.worker_id) && (!live.task_id || live.task_id === task.id)) return live
   return data.worker_sync?.progress || null
 }
 

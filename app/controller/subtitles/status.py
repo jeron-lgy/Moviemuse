@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException
 
 from . import remote
 from ...shared.access import require_subtitle_token
+from ...shared.compute_protocol import VERSION, incompatibility
 from ...shared.compute_settings import (
     SECRET_PLACEHOLDER,
     redact_secret_settings,
@@ -64,7 +65,14 @@ class SubtitleStatus:
             status = remote.remote_get_with_timeout("/api/subtitle/node/status", timeout=8.0)
             if isinstance(status.get("settings"), dict):
                 status["settings"] = redact_secret_settings(status.get("settings"))
-            status["online"] = True
+            error = incompatibility(status)
+            status["protocol_error"] = error
+            status["protocol_mode"] = "incompatible" if error else ("negotiated" if "protocol_version" in status else "legacy")
+            if not error and status["protocol_mode"] == "negotiated":
+                status["negotiated_version"] = VERSION
+            if error:
+                status.update(status="incompatible", reachable=True, error=error)
+            status["online"] = not error
             status["mode"] = "remote"
             status["backend_url"] = remote.backend_url()
             return status

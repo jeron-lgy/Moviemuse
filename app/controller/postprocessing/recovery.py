@@ -10,9 +10,11 @@ from typing import Any, Callable
 
 from fastapi import HTTPException
 
+from ...shared.compute_protocol import incompatibility
 from ..dependencies import ComputeGateway, ControllerServices
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions.wash import WashRequests
+from ..worker_binding import matches_node
 from ..worker_results import (
     observe_unconfirmed_stop,
     worker_snapshot,
@@ -29,6 +31,7 @@ from ..worker_results import (
     transcode_attempt,
     worker_accepting,
     worker_online,
+    worker_failure_code,
 )
 from .activation import MediaActivation
 from .downloads import DownloadMonitor
@@ -110,8 +113,11 @@ class TaskRecovery:
             for task in post.list_tasks(statuses=["subtitle_processing"], limit=None):
                 self._observe(task, "offline", "算力端断线，保留字幕任务等待重连")
             return {"checked": 0, "results": [], "offline": True}
-        result = self.media_activation.poll_subtitle_postprocess_once()
+        result = self.media_activation.poll_subtitle_postprocess_once(status)
         for task in post.list_tasks(statuses=["subtitle_processing"], limit=None):
+            if not matches_node(task, self.compute, status, subtitle=True):
+                self._observe(task, "worker_changed", "请连接原接收端，继续核对字幕任务")
+                continue
             job = task["data"].get("subtitle_status") or {}
             if job.get("id") and job["id"] == task["data"].get("subtitle_job_id"):
                 self._track_progress(task, job)
@@ -179,7 +185,7 @@ class TaskRecovery:
                     if (task["data"].get("worker_sync") or {}).get("state") in {"cancel_missing", "cancel_unconfirmed"}:
                         observe_unconfirmed_stop(post, task)
                     continue
-                updated = request_task_stop(post, self.compute, task, snapshot=snapshot)
+                updated = request_task_stop(post, self.compute, task, snapshot=snapshot, node_status=status)
             except HTTPException as exc:
                 if exc.status_code == 409:
                     continue
@@ -192,7 +198,8 @@ class TaskRecovery:
             return [], []
         if not online:
             for task in post.list_tasks(statuses=TRANSCODE_STATES, limit=None):
-                self._observe(task, "offline", "算力端断线，保留当前任务等待重连")
+                error = incompatibility(status)
+                self._observe(task, "incompatible" if error else "offline", error or "算力端断线，保留当前任务等待重连")
             return [], []
         snapshot = snapshot or worker_snapshot(self.compute, status)
         return (self.recover_finished_worker_jobs(status, snapshot),
@@ -212,6 +219,9 @@ class TaskRecovery:
         post = self.services.postprocess()
         recovered: list[dict[str, Any]] = []
         for task in post.list_tasks(statuses=TRANSCODE_STATES, limit=None):
+            if not matches_node(task, self.compute, worker_status):
+                self._observe(task, "worker_changed", "当前接收端与派发设备不符，请连接原设备，任务不会重复派发")
+                continue
             job = next((item for item in jobs if worker_job_matches_task(item, task)), None)
             if not job:
                 continue
@@ -222,7 +232,9 @@ class TaskRecovery:
             if job.get("status") in failures:
                 message = str(job.get("error") or job.get("message") or "算力端任务已停止")
                 failure = {key: job[key] for key in ("id", "status", "error_code", "temporary_path", "finished_at") if key in job}
-                code = "worker_interrupted" if job.get("error_code") == "worker_interrupted" else "worker_failed"
+                code = worker_failure_code(job)
+                if job.get("output_sha256"):
+                    failure["output_sha256"] = job["output_sha256"]
                 if post.update_task(task["id"], **_guard(task), status="failed", error_code=code,
                                     error_message=message, data={"worker_sync": {}, "worker_result": failure}):
                     post.add_event(task["id"], "error", "worker_failed_recovered", message, {"worker_job_id": transcode_attempt(task)})
@@ -269,6 +281,11 @@ class TaskRecovery:
     def _observe(self, task: dict[str, Any], state: str, message: str, *, progress=None, since=None) -> None:
         """Persist transitions and meaningful progress, not every poll or stderr heartbeat."""
         previous = task["data"].get("worker_sync") or {}
+        if state == "worker_changed":
+            key = "subtitle_worker_id" if task["status"] == "subtitle_processing" else "worker_id"
+            device = task["data"].get(key)
+            if device:
+                message += f"（原设备 ID {device[:8]}）"
         if previous.get("state") == state and previous.get("progress") == progress:
             return
         post = self.services.postprocess()
@@ -307,12 +324,19 @@ class TaskRecovery:
             attempt = transcode_attempt(task)
             previous = task["data"].get("worker_sync") or {}
             since = worker_numeric_value(previous.get("since"), now)
+            if not matches_node(task, self.compute, worker_status):
+                self._observe(task, "worker_changed", "当前接收端与派发设备不符，请连接原设备，任务不会重复派发")
+                continue
             job = next((item for item in jobs if worker_job_matches_task(item, task)), None)
             if job:
                 if job.get("status") in {"queued", "running", "transcoding"}:
                     self._track_progress(task, job)
-                elif previous.get("state") in {"missing", "offline", "unconfirmed"}:
+                elif previous.get("state") in {"missing", "offline", "incompatible", "unconfirmed", "worker_changed"}:
                     self._observe(task, "active", "")
+                continue
+            if (any((item.get("id") or item.get("job_id")) == attempt for item in jobs)
+                    or (worker_status.get("worker_id") and not task["data"].get("worker_id") and self.compute.backend_url())):
+                self._observe(task, "unconfirmed", "无法确认原接收端或任务归属，请核对原设备")
                 continue
             if not complete:
                 self._observe(task, "unconfirmed", "算力端清单不完整，等待下次核对")

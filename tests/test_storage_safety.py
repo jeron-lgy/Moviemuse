@@ -1,5 +1,7 @@
 """Failure injection for worker receipts and explicit file review. No external media."""
 import io
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sqlite3
@@ -13,6 +15,7 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from app.shared import sqlite_snapshots
 from app.shared import transcode as worker
 from app.shared import transcode_storage as storage
 from app.shared.compute_api import register_compute_routes
@@ -68,6 +71,111 @@ class StorageSafetyTests(unittest.TestCase):
         row, = worker.transcode_storage_report()["artifacts"]
         self.assertEqual(row["temporary"]["state"], "present")
         self.assertFalse(row["can_clean"])
+
+    def test_rotation_skips_two_damaged_generations_and_remembers_restore_source(self):
+        self.create()
+        worker.set_transcode_job("job", status="running")
+        worker.cancel_transcode_job("job", "task")
+        store = worker._store
+        files = sqlite_snapshots.generations(store.path)
+        self.assertEqual(store.health["backup_count"], 3)
+        self.assertEqual([p.is_file() for p in files], [True] * 3)
+        for path in (store.path, *files[:2]):
+            path.write_bytes(b"damaged")
+        with self.assertLogs("app.shared.transcode_store"):
+            restored = self.restart()
+        self.assertEqual(restored.health["restored_from"], files[2].name)
+        self.assertEqual(self.restart().health["restored_from"], files[2].name)
+        self.assertFalse(restored.health["history_complete"])
+        self.assertEqual(worker.transcode_job_snapshot("job")["error_code"], "worker_interrupted")
+        self.assertEqual(len(list(self.data.glob("*.corrupt"))), 3)
+
+    def test_missing_primary_skips_snapshot_with_wrong_schema(self):
+        self.create()
+        worker.cancel_transcode_job("job", "task")
+        store = worker._store
+        store.path.unlink()
+        store.backup.unlink()
+        with closing(sqlite3.connect(store.backup)) as db:
+            db.execute("CREATE TABLE unrelated(id TEXT)")
+        with self.assertLogs("app.shared.transcode_store"):
+            restored = self.restart()
+        self.assertEqual(restored.health["restored_from"], "transcode_jobs.backup.2.sqlite3")
+        self.assertEqual(worker.transcode_job_snapshot("job")["status"], "failed")
+
+    def test_reservation_check_is_atomic_across_concurrent_folders(self):
+        self.data.mkdir()
+        folder = self.media / "second"
+        folder.mkdir()
+        barrier = threading.Barrier(2)
+        mib = 1024 ** 2
+
+        def submit(output):
+            with storage.SpaceReservation(40 * mib) as claim:
+                try:
+                    storage.check_space(output, self.data, reservation=claim)
+                    result = "accepted"
+                except storage.StorageError as exc:
+                    result = exc.code
+                barrier.wait(timeout=3)
+                return result
+
+        with patch.object(storage.shutil, "disk_usage", return_value=Mock(free=170 * mib)):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(submit, [self.output, folder / "other.mp4"]))
+            self.assertCountEqual(results, ["accepted", "disk_space_low"])
+            self.assertEqual(storage.volume_status(self.media)["reserved_bytes"], 0)
+
+    def test_bytes_already_written_are_not_counted_twice(self):
+        self.data.mkdir()
+        mib = 1024 ** 2
+        free = Mock(free=100 * mib + 1000)
+        with (storage.SpaceReservation(1000) as claim,
+              patch.object(storage.shutil, "disk_usage", return_value=free)):
+            storage.check_space(self.output, self.data, reservation=claim)
+            self.temporary.write_bytes(b"x" * 700)
+            free.free -= 700
+            storage.check_space(self.output, self.data, reservation=claim, staged=self.temporary)
+            self.assertEqual(storage.volume_status(self.media)["reserved_bytes"], 300)
+            with self.assertRaises(storage.StorageError):
+                storage.check_space(self.output, self.data, required_bytes=1)
+            storage.check_space(self.output, self.data, reservation=claim, finished=True)
+            self.assertEqual(storage.volume_status(self.media)["reserved_bytes"], 0)
+
+    def test_estimate_blocks_before_spawn_and_releases_on_exception(self):
+        self.create()
+        self.input.write_bytes(b"x" * 100)
+        with patch.dict(os.environ, TRANSCODE_ESTIMATE_PERCENT="125"):
+            self.assertEqual(storage.estimate_output_bytes(self.input), 125)
+            with (patch.object(storage.shutil, "disk_usage", return_value=Mock(free=100 * 1024 ** 2 + 124)),
+                  patch.object(worker, "_launch_ffmpeg") as launch):
+                worker.run_transcode_job_background("job", self.callback)
+            launch.assert_not_called()
+        self.assertEqual(worker.transcode_job_snapshot("job")["error_code"], "disk_space_low")
+        self.assertEqual(storage.volume_status(self.media)["reserved_bytes"], 0)
+        worker.create_transcode_job({**self.payload, "job_id": "other"}, on_local_result=self.callback, start=False)
+        with patch.object(worker, "probe_video_duration", side_effect=RuntimeError("probe failed")):
+            worker.run_transcode_job_background("other", self.callback)
+        self.assertEqual(storage.volume_status(self.media)["reserved_bytes"], 0)
+
+    def test_separate_volumes_and_input_unavailable(self):
+        self.data.mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        free = Mock(free=100 * 1024 ** 2 + 100)
+        with (storage.SpaceReservation(100) as claim,
+              patch.object(storage.shutil, "disk_usage", return_value=free),
+              patch.object(storage, "_volume_key", side_effect=lambda path: str(path))):
+            storage.check_space(self.output, self.data, reservation=claim)
+            storage.check_space(other / "other.mkv", self.data, required_bytes=100)
+            with self.assertRaises(storage.StorageError):
+                storage.check_space(self.output, self.data, required_bytes=1)
+        self.create()
+        self.input.unlink()
+        with patch.object(worker, "_launch_ffmpeg") as launch:
+            worker.run_transcode_job_background("job", self.callback)
+        launch.assert_not_called()
+        self.assertEqual(worker.transcode_job_snapshot("job")["error_code"], "input_unavailable")
 
     def test_corrupt_db_restores_validated_snapshot_and_preserves_original(self):
         self.create()

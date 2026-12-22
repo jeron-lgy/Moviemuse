@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -18,6 +19,7 @@ from fastapi import HTTPException
 
 from app.shared import subtitle_service as subtitles
 from app.shared import transcode as worker
+from app.shared.runtime import worker_id
 from app.shared.transcode_output import file_identity, publish_output, stage_command
 from app.shared.transcode_store import TranscodeStore
 
@@ -27,6 +29,7 @@ class TranscodeRecoveryTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.data = self.root / "data"
         self.source = self.root / "input video.mkv"
+        self.source.write_bytes(b"test fixture")
         self.output = self.root / "output video.mkv"
         self.enterContext(patch.dict(os.environ, APP_DATA_DIR=str(self.data), MEDIA_DIRS=str(self.root),
                                      COMPUTE_ALLOWED_MEDIA_DIRS=str(self.root), TRANSCODE_FFMPEG_EXTRA=""))
@@ -43,6 +46,36 @@ class TranscodeRecoveryTests(unittest.TestCase):
         worker._store = None
         worker.initialize_transcode_jobs()
         return worker.transcode_job_snapshot("job")
+
+    def test_device_identity_is_concurrent_persistent_and_separate_from_receipts(self):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ids = set(pool.map(lambda _: worker_id(), range(32)))
+        self.assertEqual(len(ids), 1)
+        device = ids.pop()
+        self.assertEqual(self.create()["worker_id"], device)
+        self.assertEqual(self.restart()["worker_id"], device)
+        with patch.dict(os.environ, APP_DATA_DIR=str(self.root / "other")):
+            self.assertNotEqual(worker_id(), device)
+            with self.assertRaises(HTTPException) as raised:
+                self.create(worker_id=device)
+            self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(worker_id(), device)
+        (self.data / "worker-id").write_text("damaged", encoding="ascii")
+        with self.assertRaises(ValueError):
+            worker_id()
+
+    def test_completed_receipt_with_replaced_file_is_not_replayed(self):
+        self.output.write_bytes(b"first")
+        job = self.create()
+        worker.set_transcode_job(job["id"], status="worker_done", publication=file_identity(self.output),
+                                 output_sha256=hashlib.sha256(b"first").hexdigest())
+        other = self.root / "other"
+        other.write_bytes(b"other")
+        os.replace(other, self.output)
+        restored = self.restart()
+        self.assertEqual(restored["status"], "failed")
+        self.assertEqual(restored["error_code"], "worker_output_unconfirmed")
+        self.assertEqual(self.output.read_bytes(), b"other")
 
     def test_simultaneous_submissions_queue_locally_and_cancel_before_spawning(self):
         release = threading.Event()
@@ -111,7 +144,9 @@ class TranscodeRecoveryTests(unittest.TestCase):
 import os,sys,time
 from pathlib import Path
 from app.shared import transcode as worker
+from app.shared.runtime import worker_id
 root=Path(os.environ['MEDIA_DIRS'])
+(root / "input.mkv").write_bytes(b"test fixture")
 worker.create_transcode_job({
     'job_id':'job', 'task_id':'task', 'input_path':str(root/'input.mkv'),
     'output_path':str(root/'output.mkv'), 'ffmpeg_mode':'custom',
@@ -193,6 +228,7 @@ os._exit(23)
         script = """
 import json, os, sys
 from app.shared import transcode as worker
+from app.shared.runtime import worker_id
 payload = json.loads(sys.argv[1])
 for key in ("job", "waiting", "stopping", "stopped"):
     job = worker.create_transcode_job(dict(payload, job_id=key, output_path=payload["output_path"]+key),
@@ -372,7 +408,7 @@ os._exit(23)
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg and ffprobe")
     def test_real_ffmpeg_custom_template_then_lost_callback(self):
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x108:rate=12",
-                        "-t", "2", "-c:v", "mpeg4", str(self.source)], check=True, timeout=20)
+                        "-t", "2", "-c:v", "mpeg4", "-y", str(self.source)], check=True, timeout=20)
         self.create(target_codec="h265", ffmpeg_mode="custom", ffmpeg_custom_template=(
             'ffmpeg -nostdin -loglevel error -i "{input}" -c:v libx265 -preset ultrafast '
             '-x265-params pools=1 -an "{output}" -y'))
@@ -385,6 +421,10 @@ os._exit(23)
         self.assertEqual(job["callback_error"], "controller offline")
         self.assertEqual(job["timestamp_copy"]["target_path"], str(self.output))
         self.assertEqual(self.callback.call_args.args[1]["output_path"], str(self.output))
+        digest = hashlib.sha256(self.output.read_bytes()).hexdigest()
+        self.assertEqual(self.callback.call_args.args[1]["output_sha256"], digest)
+        self.assertEqual(self.callback.call_args.args[1]["worker_id"], worker_id())
+        self.assertEqual(worker.public_transcode_job(self.restart())["output_sha256"], digest)
         self.assertEqual(self.restart()["status"], "worker_done")
 
 

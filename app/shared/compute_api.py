@@ -8,6 +8,7 @@ from typing import Any, Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
 
 from .access import require_subtitle_token
+from .compute_protocol import VERSION, require_version
 from .compute_settings import (
     compute_settings_payload,
     local_model_dirs,
@@ -15,12 +16,20 @@ from .compute_settings import (
     translation_backend_options,
 )
 from .ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
-from .runtime import compute_node_only, settings
+from .runtime import compute_node_only, settings, worker_id
 from .subtitle_service import SubtitleService, load_compute_config
 from .transcode import (
     cancel_transcode_job, manage_transcode_artifact, public_transcode_job, transcode_inventory,
     transcode_job_snapshot, transcode_storage_report,
 )
+
+
+def _check_device(payload: dict[str, Any]) -> str:
+    require_version(payload)
+    current = worker_id()
+    if payload.get("worker_id") and current != payload["worker_id"]:
+        raise HTTPException(status_code=409, detail="接收端设备已变更，请重新核对")
+    return current
 
 
 def register_compute_routes(
@@ -65,17 +74,18 @@ def register_compute_routes(
     def api_storage_report() -> dict[str, Any]:
         if not compute_node_only():
             raise HTTPException(status_code=404, detail="请从任务中心访问")
-        return transcode_storage_report()
+        return {**transcode_storage_report(), "worker_id": worker_id(), "protocol_version": VERSION}
 
     @app.post("/api/transcode/storage", dependencies=[Depends(require_subtitle_token)])
     def api_storage_action(payload: dict[str, Any]) -> dict[str, Any]:
         if not compute_node_only():
             raise HTTPException(status_code=404, detail="请从任务中心访问")
+        _check_device(payload)
         return manage_transcode_artifact(payload)
 
     @app.get("/api/transcode/jobs", dependencies=[Depends(require_subtitle_token)])
     def api_list_transcode_jobs(limit: int = 100) -> dict[str, object]:
-        inventory = transcode_inventory()
+        inventory = {**transcode_inventory(), "worker_id": worker_id(), "protocol_version": VERSION}
         if limit:
             inventory["jobs"] = inventory["jobs"][:max(1, min(500, limit))]
         return inventory
@@ -101,8 +111,9 @@ def register_compute_routes(
         payload = await request.json()
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="转码任务格式不正确")
+        device = _check_device(payload)
         job = create_transcode_job(payload)
-        return {"status": job.get("status", "queued"), "job_id": job["id"], "job": public_transcode_job(job)}
+        return {"status": job.get("status", "queued"), "job_id": job["id"], "worker_id": device, "protocol_version": VERSION, "job": public_transcode_job(job)}
 
     @app.get("/api/transcode/jobs/{job_id}", dependencies=[Depends(require_subtitle_token)])
     def api_get_transcode_job(job_id: str) -> dict[str, object]:
@@ -110,4 +121,5 @@ def register_compute_routes(
 
     @app.post("/api/transcode/jobs/{job_id}/cancel", dependencies=[Depends(require_subtitle_token)])
     def api_cancel_transcode_job(job_id: str, payload: dict[str, Any]) -> dict[str, object]:
-        return cancel_transcode_job(job_id, str(payload.get("task_id") or ""))
+        device = _check_device(payload)
+        return {**cancel_transcode_job(job_id, str(payload.get("task_id") or "")), "worker_id": device, "protocol_version": VERSION}
