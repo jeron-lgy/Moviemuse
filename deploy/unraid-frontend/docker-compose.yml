@@ -19,6 +19,8 @@ services:
       MEDIA_DIRS: /media
       TRASH_DIR: /media/trash
       APP_DATA_DIR: /data
+      MOVIEMUSE_SAFE_MODE: "${MOVIEMUSE_SAFE_MODE:-0}"
+      MOVIEMUSE_UPGRADE_APPROVAL: "${MOVIEMUSE_UPGRADE_APPROVAL:-}"
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12}
       no_proxy: ${no_proxy:-localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12}
 

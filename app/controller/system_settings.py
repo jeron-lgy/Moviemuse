@@ -6,6 +6,7 @@ import json
 import hashlib
 import os
 import secrets
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -122,10 +123,11 @@ class SystemSettingsService:
         self._normalize_auth()
         self._normalize_demo()
         self._normalize_duplicate_scan()
-        if self._initialized_auth_password or self._settings_migrated:
-            self._save()
         if self._generated_initial_password:
             self._write_initial_password_hint(self.data["auth"]["username"], self._generated_initial_password)
+            self._generated_initial_password = None
+        if self._initialized_auth_password or self._settings_migrated:
+            self._save()
 
     def _load(self) -> dict[str, Any]:
         data = json.loads(json.dumps(DEFAULT_SETTINGS))
@@ -200,7 +202,6 @@ class SystemSettingsService:
                     self.data["auth"]["username"] = username
                 if password:
                     self.data["auth"]["password_hash"] = password_hash(password)
-                    self._remove_initial_password_hint()
             self.data["mteam"]["enabled"] = bool(self.data.get("mteam", {}).get("enabled"))
             self._normalize_network()
             self._normalize_notifications()
@@ -208,6 +209,8 @@ class SystemSettingsService:
             self._normalize_demo()
             self._normalize_duplicate_scan()
             self._save()
+            if isinstance(auth, dict) and auth.get("password"):
+                self._remove_initial_password_hint()
             return self.get()
 
     def duplicate_scan(self) -> dict[str, Any]:
@@ -269,14 +272,13 @@ class SystemSettingsService:
             f"Password: {password}\n"
             "Please change this password in System -> User Settings after first login.\n"
         )
-        try:
-            self.initial_password_file.write_text(message, encoding="utf-8")
-        except Exception:
-            pass
-        print(
-            f"[MovieMuse] initial admin password generated: username={username} password={password}",
-            flush=True,
-        )
+        # Create with owner-only permissions, independent of the container umask.
+        with tempfile.TemporaryDirectory(dir=self.data_dir) as directory:
+            pending = Path(directory) / self.initial_password_file.name
+            with os.fdopen(os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as out:
+                out.write(message)
+            os.replace(pending, self.initial_password_file)
+        print("[MovieMuse] 初始管理员密码已写入数据目录的 initial_admin_password.txt，请登录后修改。", flush=True)
 
     def _remove_initial_password_hint(self) -> None:
         try:

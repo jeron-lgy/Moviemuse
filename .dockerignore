@@ -19,3 +19,12 @@ frontend/node_modules/
 frontend/dist/
 frontend/.npm-cache/
 frontend/.vite/
+frontend/worker-dist/
+dist/
+docker-data/
+.tmp-*/
+tmp-tests/
+*.log
+**/initial_admin_password.txt
+**/compute_settings.json
+**/system_settings.json

@@ -85,7 +85,7 @@ Unraid /media 下的视频
 
 ### 镜像状态
 
-当前仓库已经加入 GitHub Container Registry 发布流程，后续推送 `v*` tag 或发布 GitHub Release 时会自动构建并推送：
+仅发布正式版 GitHub Release 会更新 `latest`。内测请先阅读[升级保护和 Beta 部署](deploy/unraid-frontend/README.md#升级保护和-beta-部署)。镜像仓库如下。
 
 ```text
 ghcr.io/jeron-lgy/moviemuse
@@ -128,6 +128,8 @@ services:
       MEDIA_DIRS: /media
       TRASH_DIR: /media/trash
       APP_DATA_DIR: /data
+      MOVIEMUSE_SAFE_MODE: "${MOVIEMUSE_SAFE_MODE:-0}"
+      MOVIEMUSE_UPGRADE_APPROVAL: "${MOVIEMUSE_UPGRADE_APPROVAL:-}"
       UNRAID_MOUNT_ROOT: /unraid
       UNRAID_TRASH_RELATIVE: media/trash
       MOVIEMUSE_TIMEZONE: Asia/Shanghai
@@ -143,7 +145,7 @@ services:
       - /mnt:/unraid
 
     command: >
-      sh -c "umask 022 && uvicorn app.main:app --host 0.0.0.0 --port 18180"
+      sh -c "umask 022 && exec uvicorn app.main:app --host 0.0.0.0 --port 18180"
 
     restart: unless-stopped
 ```
@@ -168,10 +170,9 @@ docker compose -f docker-compose.release.yml up -d
 http://UNRAID-IP:18188
 ```
 
-首次启动会自动生成控制台初始密码。用户名默认为 `admin`，密码可在容器日志或数据目录提示文件中查看：
+首次启动会自动生成控制台初始密码。用户名默认为 `admin`，密码仅写入数据目录的提示文件。容器日志不会打印密码。
 
 ```bash
-docker logs moviemuse
 cat /mnt/user/appdata/moviemuse/data/initial_admin_password.txt
 ```
 

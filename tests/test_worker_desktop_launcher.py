@@ -15,6 +15,25 @@ SPEC.loader.exec_module(launcher)
 
 
 class WorkerDesktopLauncherTests(TestCase):
+    def test_beta_never_inherits_stable_pairing_paths_or_port(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(launcher, "BETA", True),
+              mock.patch.object(launcher, "APP_TITLE", "MovieMuse Worker Beta"),
+              mock.patch.object(launcher, "DEFAULT_PORT", 18191),
+              mock.patch.object(launcher, "_migrate_legacy_data") as migrate,
+              mock.patch.dict(os.environ, {"LOCALAPPDATA":tmp, "APP_DATA_DIR":tmp, "PORT":"18181",
+                  "SUBTITLE_API_TOKEN":"old", "MOVIEMUSE_BUILD_VERSION":"v3.0.1", "COMPUTE_NODE_ONLY":"0",
+                  "COMPUTE_ALLOWED_MEDIA_DIRS":"production", "SUBTITLE_PATH_MAP":"old"}, clear=True)):
+            env = launcher._backend_environment(Path(tmp), launcher.configured_port())
+            self.assertEqual(env["PORT"], "18191")
+            self.assertEqual(env["COMPUTE_NODE_ONLY"], "1")
+            self.assertEqual(env["COMPUTE_ALLOWED_MEDIA_DIRS"], str(Path(env["APP_DATA_DIR"]) / "test-media"))
+            self.assertNotEqual(Path(env["APP_DATA_DIR"]), Path(tmp))
+            self.assertEqual(env["SUBTITLE_PATH_MAP"], "")
+            self.assertNotIn("SUBTITLE_API_TOKEN", env)
+            self.assertNotIn("MOVIEMUSE_BUILD_VERSION", env)
+            migrate.assert_not_called()
+
     def test_configured_port_falls_back_for_invalid_values(self) -> None:
         with mock.patch.dict(os.environ, {"PORT": "invalid"}):
             self.assertEqual(launcher.configured_port(), 18181)
@@ -35,7 +54,7 @@ class WorkerDesktopLauncherTests(TestCase):
 
     def test_backend_environment_loads_downloaded_gpu_runtime(self) -> None:
         root = Path("C:/MovieMuse-Worker")
-        data_root = Path("C:/MovieMuse-Data")
+        data_root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         cublas = data_root / "gpu-runtime" / "nvidia" / "cublas" / "bin"
         cudnn = data_root / "gpu-runtime" / "nvidia" / "cudnn" / "bin"
         with (
@@ -48,7 +67,9 @@ class WorkerDesktopLauncherTests(TestCase):
 
     def test_default_data_root_uses_local_app_data(self) -> None:
         root = Path("C:/MovieMuse-Worker")
-        result = launcher._default_data_root(root, {"LOCALAPPDATA": "C:/Users/test/AppData/Local"})
+        with mock.patch.object(launcher, "os", mock.Mock(name="windows")) as system:
+            system.name = "nt"
+            result = launcher._default_data_root(root, {"LOCALAPPDATA": "C:/Users/test/AppData/Local"})
         self.assertEqual(result, Path("C:/Users/test/AppData/Local/MovieMuse Worker"))
 
     def test_legacy_worker_data_is_copied_once(self) -> None:

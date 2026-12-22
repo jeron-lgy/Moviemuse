@@ -105,7 +105,8 @@
           <BaseSwitch v-model="computeEnabled" label="启用 Windows 算力端" />
           <div class="worker-connection-summary" :class="{ online: backendOnline, pairing: backendPairingRequired }">
             <div><strong>{{ workerConnectionTitle }}</strong><span>{{ backendPairingRequired ? '网络已经连通，请输入 Worker 显示的六位配对码' : backendStatus.readiness?.summary || connection.subtitle_backend_url || '可以自动扫描同一局域网中的 Worker' }}</span></div>
-            <BaseButton type="button" :disabled="discoveringWorkers" @click="discoverWorkers">{{ discoveringWorkers ? '扫描中…' : '自动扫描' }}</BaseButton>
+            <BaseButton type="button" :disabled="discoveringWorkers" @click="discoverWorkers(18181)">{{ discoveringWorkers ? '扫描中…' : '自动扫描' }}</BaseButton>
+            <BaseButton type="button" :disabled="discoveringWorkers" @click="discoverWorkers(18191)">扫描 Beta</BaseButton>
           </div>
           <div v-if="discoveredWorkers.length" class="worker-discovery-list">
             <button v-for="worker in discoveredWorkers" :key="worker.url" type="button" :class="{ active: selectedWorker?.url === worker.url }" @click="selectWorker(worker)">
@@ -643,12 +644,12 @@ async function saveConnection() {
   return result
 }
 
-async function discoverWorkers() {
+async function discoverWorkers(port = 18181) {
   discoveringWorkers.value = true
   errorMessage.value = ''
   try {
     const host = window.location.hostname || ''
-    const payload = await api(`/api/subtitle/discovery?host=${encodeURIComponent(host)}`)
+    const payload = await api(`/api/subtitle/discovery?host=${encodeURIComponent(host)}&port=${port}`)
     discoveredWorkers.value = payload.workers || []
     if (discoveredWorkers.value.length === 1) selectWorker(discoveredWorkers.value[0])
     notice.value = discoveredWorkers.value.length

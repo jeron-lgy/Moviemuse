@@ -191,20 +191,26 @@ class SubscriptionSchedule:
         return result
 
     def subscription_poll_loop(self) -> None:
-        try:
-            self.task_recovery.recover_on_startup()
-        except Exception as exc:
-            self.services.log("error", "postprocess", "启动恢复未完成，将继续定时轮询", {
-                "stage": "postprocess_startup_recovery", "error": str(exc),
-            })
+        startup_pending = True
         check_worker = False
         while not self.subscription_poll_stop.is_set():
             try:
                 service = self.services.subscriptions()
                 # Both services initialize tables in the same database, even when polling is paused.
-                backup_if_due(self.services.postprocess().db_file)
+                post = self.services.postprocess()
+                backup_if_due(post.db_file)
                 sub_settings = service.get_settings()
-                if sub_settings.get("poll_enabled", True):
+                polling = sub_settings.get("poll_enabled", True)
+                if startup_pending and (polling or post.get_settings().get("worker_auto_run", False)):
+                    startup_pending = False
+                    check_worker = False
+                    try:
+                        self.task_recovery.recover_on_startup()
+                    except Exception as exc:
+                        self.services.log("error", "postprocess", "启动恢复未完成，将继续定时轮询", {
+                            "stage": "postprocess_startup_recovery", "error": str(exc),
+                        })
+                if polling:
                     now = local_now()
                     minute_key = now.strftime("%Y-%m-%d %H:%M")
                     schedules = (

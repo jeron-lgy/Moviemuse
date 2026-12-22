@@ -67,7 +67,12 @@ class WorkerRecoveryTests(unittest.TestCase):
 
         def accept(path, payload, timeout):
             self.assertEqual(payload["worker_id"], "A")
-            self.assertEqual(self.post.get_task(task_id)["data"]["worker_id"], "A")
+            data = self.post.get_task(task_id)["data"]
+            self.assertEqual(data["worker_id"], "A")
+            token = payload["callback_token"]
+            self.assertTrue(token)
+            self.assertNotIn(token, str(data))
+            self.assertEqual(data["callback_token_hash"], hashlib.sha256(token.encode()).hexdigest())
             return {"status": "queued", "job_id": payload["job_id"], "worker_id": "A"}
 
         self.compute.post.side_effect = accept

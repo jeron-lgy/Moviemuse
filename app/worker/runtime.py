@@ -62,18 +62,16 @@ def get_worker_gpu_runtime_service() -> WorkerGpuRuntimeService:
 
 def worker_build_version() -> str:
     configured = os.getenv("MOVIEMUSE_BUILD_VERSION", "").strip()
-    if configured:
-        return configured
     build_info = BASE_DIR.parent / "BUILD-INFO.txt"
     if build_info.exists():
         try:
             for line in build_info.read_text(encoding="utf-8", errors="ignore").splitlines():
                 key, _, value = line.partition("=")
                 if key.strip() == "version" and value.strip():
-                    return value.strip()
+                    return value.strip() if "-beta." in value else (configured or value.strip())
         except OSError:
             pass
-    return "dev"
+    return configured or "dev"
 
 
 def require_worker_compute_enabled() -> None:

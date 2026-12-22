@@ -2,6 +2,21 @@
 
 This machine runs Whisper on the local GPU and exposes the API used by the Unraid frontend.
 
+## Beta channel
+
+The Windows Beta package uses a separate desktop instance, WebView2 profile, pairing state, permanent device ID, model directory and task database. It does not migrate another installation's data. Extract the whole archive into a fresh directory and keep BUILD-INFO.txt beside the executable.
+
+| Setting | Stable | Beta |
+| --- | --- | --- |
+| Default port | 18181 | 18191 |
+| Data directory under LOCALAPPDATA | MovieMuse Worker | MovieMuse Worker Beta |
+| Version feed | main / worker-release.json | codex/subscription-state-unification / worker-release-beta.json |
+| Custom feed | MOVIEMUSE_WORKER_UPDATE_URL | MOVIEMUSE_WORKER_BETA_UPDATE_URL |
+
+Use the controller's **扫描 Beta** button or enter the Beta address manually. Keep test media under `%LOCALAPPDATA%\MovieMuse Worker Beta\test-media` or set `MOVIEMUSE_BETA_MEDIA_DIRS` to dedicated test directories separated by semicolons. Map the controller's sandbox to these folders. Override the Beta port and data directory with `MOVIEMUSE_BETA_PORT` and `MOVIEMUSE_BETA_DATA_DIR` if necessary. Keep the two data directories separate.
+
+The Beta manifest starts with `published: false`. Publish the archive and verify its checksum before updating the feed with its version, channel, HTTPS release URL, publication date and `published: true`. The client checks for updates without installing them automatically. A missing feed before the first push does not stop local processing.
+
 ## Start
 
 The portable release uses a native desktop window. Extract the full zip and double-click:
@@ -109,7 +124,7 @@ Uploaded videos are limited to 8 GiB by default. Override `SUBTITLE_UPLOAD_MAX_B
 From the repository root on Windows with Python 3.13 available for the desktop-shell build:
 
 ```powershell
-.\deploy\windows-backend\build_release.ps1 -Version v2.2.1
+.\deploy\windows-backend\build_release.ps1 -Version v3.1.0-beta.1 -BuildFolder phase11
 ```
 
-The script creates `MovieMuseWorker.exe`, a clean portable Python runtime, and a zip under `dist/`. It copies only tracked application files and rejects SQLite databases, settings, logs, credentials, and Whisper model files.
+The script creates `MovieMuseWorker.exe`, a portable Python runtime and a ZIP under `dist/`. Use a new build folder for each repeat build. The script checks the launcher with `--package-check`, loads the packaged application and verifies its version and update channel. It rejects SQLite databases, settings, logs, credentials and Whisper models. The optional `-UseWorkerWheelCache` switch requires a complete set of Windows CPython 3.12 wheels in `dist/_downloads`. Desktop build dependencies are installed separately.

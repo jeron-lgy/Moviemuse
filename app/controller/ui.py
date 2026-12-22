@@ -33,6 +33,7 @@ def frontend_app_response() -> FileResponse:
 
 
 def register_dashboard_pages(app: FastAPI) -> None:
+    @app.get("/upgrade", response_class=HTMLResponse)
     @app.get("/dashboard", response_class=HTMLResponse)
     def dashboard_page(request: Request, legacy: int = 0) -> Response:
         if compute_node_only():

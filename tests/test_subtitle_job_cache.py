@@ -22,7 +22,7 @@ class SubtitleJobCacheTest(unittest.TestCase):
         import app.main as main
 
         self.main = main
-        for name in ("app_log_service", "system_settings_service", "subscription_service"):
+        for name in ("app_log_service", "system_settings_service", "subscription_service", "postprocess_service"):
             self.enterContext(patch.object(main, name, None))
 
     def tearDown(self) -> None:
@@ -144,6 +144,7 @@ class SubtitleJobCacheTest(unittest.TestCase):
 
     def test_subtitle_upload_rejects_file_over_configured_limit(self) -> None:
         with patch.dict(os.environ, {"SUBTITLE_UPLOAD_MAX_BYTES": str(1024 ** 2)}), \
+            patch.object(self.main.auth, "current_console_user", return_value="tester"), \
             patch.object(self.main.remote, "backend_url", return_value=""), \
             TestClient(self.main.app) as client:
             response = client.post(

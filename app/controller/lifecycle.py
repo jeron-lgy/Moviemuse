@@ -14,13 +14,13 @@ from fastapi import FastAPI
 
 from ..shared.compute_settings import ComputeConfig
 from ..shared.runtime import compute_node_only, settings
-from .database_backups import check_before_start
 from ..shared.transcode import start_transcode_storage
 from ..shared.subtitle_runtime import SubtitleRuntime
 from .dependencies import ControllerServices
 from .javdb_service import javdb
 from .javlibrary_service import javlibrary
 from .network import NetworkSettings
+from .upgrade import prepare_controller
 
 
 @dataclass
@@ -32,10 +32,15 @@ class ApplicationLifecycle:
     poll: Callable[[], None]
     services: ControllerServices
     subscription_poll_thread: threading.Thread | None = None
+    review: dict | None = None
 
     def start_subscription_polling(self) -> None:
         if not compute_node_only() and self.subscription_poll_thread is None:
-            check_before_start(settings()[2])
+            self.review = prepare_controller(settings()[2], self.services)
+            if self.review is not None:
+                self.services.system_settings()
+                print("[MovieMuse] 升级安全模式，已暂停任务与外部连接。请登录控制台核对。", flush=True)
+                return
         self.network.apply_system_proxy_settings()
         self.compute_config.migrate_compute_config_ownership()
         start_transcode_storage()
@@ -80,7 +85,10 @@ class ApplicationLifecycle:
     @asynccontextmanager
     async def lifespan(self, app: FastAPI) -> AsyncIterator[None]:
         self.start_subscription_polling()
+        app.state.upgrade_review = self.review
         try:
             yield
         finally:
-            self.stop_subscription_polling()
+            app.state.upgrade_review = None
+            if self.review is None:
+                self.stop_subscription_polling()

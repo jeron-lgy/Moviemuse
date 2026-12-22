@@ -378,5 +378,7 @@ class StorageSafetyTests(unittest.TestCase):
             self.assertEqual(client.post(endpoint, json=payload).status_code, 401)
             self.assertEqual(client.get(endpoint, headers={"X-API-Key": "test-only"}).status_code, 200)
         with patch.dict(os.environ, COMPUTE_NODE_ONLY="0", SUBTITLE_API_TOKEN=""):
-            self.assertEqual(client.post(endpoint, json=payload).status_code, 404)
+            self.assertEqual(client.post(endpoint, json=payload).status_code, 401)
+        with patch.dict(os.environ, COMPUTE_NODE_ONLY="0", SUBTITLE_API_TOKEN="test-only"):
+            self.assertEqual(client.post(endpoint, json=payload, headers={"X-API-Key": "test-only"}).status_code, 404)
         self.assertTrue(self.temporary.exists())

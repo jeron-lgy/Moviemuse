@@ -1,18 +1,29 @@
 param(
     [string]$Version = "v3.0.1",
-    [string]$PythonVersion = "3.12.10"
+    [string]$PythonVersion = "3.12.10",
+    [string]$BuildFolder = "",
+    [switch]$UseWorkerWheelCache
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-if ($Version -notmatch '^v\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?$') {
-    throw "Version must look like v2.1.0."
+if ($Version -cnotmatch '^v\d+\.\d+\.\d+(?:-beta\.\d+)?$') {
+    throw "Version must look like v3.1.0 or v3.1.0-beta.1."
 }
+$isBeta = $Version.Contains("-beta.")
+$channel = if ($isBeta) { "beta" } else { "stable" }
+$workerPort = if ($isBeta) { 18191 } else { 18181 }
+$scanAction = if ($isBeta) { "Scan Beta" } else { "Auto scan" }
+$dataName = if ($isBeta) { "MovieMuse Worker Beta" } else { "MovieMuse Worker" }
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
 $outputRoot = Join-Path $repoRoot "dist"
 $cacheRoot = Join-Path $outputRoot "_downloads"
+if ($BuildFolder) {
+    if ($BuildFolder -notmatch '^[a-zA-Z0-9_-]+$') { throw "Invalid build folder." }
+    $outputRoot = Join-Path $outputRoot $BuildFolder
+}
 $packageName = "Moviemuse-Windows-Worker-$Version-win64"
 $packageRoot = Join-Path $outputRoot $packageName
 $archivePath = "$packageRoot.zip"
@@ -51,14 +62,15 @@ function Copy-ReleaseFile([string]$RelativePath) {
 }
 
 New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
+New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 Assert-ReleaseTarget $packageRoot
 Assert-ReleaseTarget $archivePath
 
 if (Test-Path -LiteralPath $packageRoot) {
-    Remove-Item -LiteralPath $packageRoot -Recurse -Force
+    throw "Output directory already exists. Preserve it or choose a new build directory."
 }
 if (Test-Path -LiteralPath $archivePath) {
-    Remove-Item -LiteralPath $archivePath -Force
+    throw "Release archive already exists."
 }
 New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
 
@@ -86,7 +98,10 @@ New-Item -ItemType Directory -Path $sitePackages -Force | Out-Null
 Copy-Item -LiteralPath $pipZipApp -Destination (Join-Path $packageRoot "pip.pyz") -Force
 
 Write-Host "Installing locked Windows worker dependencies..."
+$workerPipOptions = @("--only-binary=:all:", "--no-compile")
+if ($UseWorkerWheelCache) { $workerPipOptions += "--no-index" }
 & (Join-Path $pythonRoot "python.exe") (Join-Path $packageRoot "pip.pyz") install `
+    @workerPipOptions `
     --disable-pip-version-check `
     --no-cache-dir `
     --find-links $cacheRoot `
@@ -119,6 +134,16 @@ foreach ($relativePath in $appFiles) {
 }
 if ($appFiles -notcontains "app/worker/worker_service.py") {
     Copy-ReleaseFile "app/worker/worker_service.py"
+}
+if ($appFiles -notcontains "app/controller/upgrade.py") {
+    Copy-ReleaseFile "app/controller/upgrade.py"
+}
+if ($isBeta) {
+    $firewall = Join-Path $packageRoot "allow_windows_backend_firewall.bat"
+    (Get-Content -LiteralPath $firewall -Raw).Replace("18181", "18191") | Set-Content -LiteralPath $firewall -Encoding ASCII
+    foreach ($file in @("start_local_backend.bat", "start_windows_backend.bat")) {
+        '@echo off', 'start "" "%~dp0MovieMuseWorker.exe"' | Set-Content -LiteralPath (Join-Path $packageRoot $file) -Encoding ASCII
+    }
 }
 
 $workerFrontendRoot = Join-Path $repoRoot "frontend"
@@ -223,27 +248,29 @@ MovieMuse Windows Worker $Version
 
 3. Open the model page. If no compatible CUDA 12 / cuDNN 9 runtime is detected,
    use "Install GPU runtime" once. The download is about 1.2 GB and is stored in
-   %LOCALAPPDATA%\MovieMuse Worker\gpu-runtime. Restart MovieMuseWorker.exe after installation.
+   %LOCALAPPDATA%\$dataName\gpu-runtime. Restart MovieMuseWorker.exe after installation.
 
 4. Download or verify Whisper model files in the Worker UI. Models are stored in
-   %LOCALAPPDATA%\MovieMuse Worker\whisper-models and survive Worker upgrades.
+   %LOCALAPPDATA%\$dataName\whisper-models and survive Worker upgrades.
 
-5. The LAN URL uses port 18181, for example:
-   http://192.168.x.x:18181
+5. The $channel LAN URL uses port $workerPort, for example:
+   http://192.168.x.x:$workerPort
 
-6. In MovieMuse, choose "Auto scan", select this Worker, and enter the six-digit
+6. In MovieMuse, choose "$scanAction", select this Worker, and enter the six-digit
    pairing code shown on the Worker overview page. Configure path mapping only if needed.
 
 Compute settings and model activation remain controlled by MovieMuse.
 
-Optional local path lock:
-  set COMPUTE_ALLOWED_MEDIA_DIRS=\\NAS\media
+Local path lock:
+  Stable: COMPUTE_ALLOWED_MEDIA_DIRS
+  Beta: MOVIEMUSE_BETA_MEDIA_DIRS (default: %LOCALAPPDATA%\MovieMuse Worker Beta\test-media)
+  Never point the Beta worker at production media or a stable data directory.
 
 Defaults:
   WHISPER_MODEL=large-v3-turbo
   WHISPER_DEVICE=cuda
   WHISPER_COMPUTE_TYPE=float16
-  PORT=18181
+  PORT=$workerPort
 
 This lightweight core package includes portable Python and Worker dependencies.
 Large NVIDIA cuBLAS/cuDNN libraries and Whisper models are not included. If compatible
@@ -251,9 +278,10 @@ GPU runtime libraries already exist on Windows, the Worker reuses them instead o
 
 If Microsoft Edge WebView2 Runtime is missing, install it from Microsoft and launch MovieMuseWorker.exe again.
 
-The BAT files are retained only for command-line troubleshooting.
+Beta start scripts use the isolated desktop launcher. Use Scan Beta on the controller.
 "@ | Set-Content -LiteralPath (Join-Path $packageRoot "README-WINDOWS-WORKER.txt") -Encoding UTF8
-Copy-Item -LiteralPath (Join-Path $repoRoot "deploy\windows-backend\worker-release.json") -Destination (Join-Path $packageRoot "WORKER-RELEASE.json") -Force
+$manifest = [ordered]@{version=$Version; channel=$channel; port=$workerPort}
+$manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $packageRoot "WORKER-RELEASE.json") -Encoding ASCII
 
 $commit = (git -C $repoRoot rev-parse HEAD).Trim()
 $sourceDirty = if (@(git -C $repoRoot status --porcelain).Count -gt 0) { "true" } else { "false" }
@@ -261,6 +289,7 @@ $requirementsHash = (Get-FileHash -LiteralPath $requirementsFile -Algorithm SHA2
 $gpuRequirementsHash = (Get-FileHash -LiteralPath $gpuRequirementsFile -Algorithm SHA256).Hash.ToLowerInvariant()
 @"
 version=$Version
+channel=$channel
 source_commit=$commit
 source_dirty=$sourceDirty
 python=$PythonVersion
@@ -300,7 +329,12 @@ try {
         $env:APP_DATA_DIR = $validationRoot
         $env:COMPUTE_NODE_ONLY = "1"
         $env:MOVIEMUSE_ADMIN_PASSWORD = "release-validation-only"
-        & (Join-Path $pythonRoot "python.exe") -c "import fastapi, faster_whisper, uvicorn; from app.main import app; print('worker_import_check=ok')"
+        $check = Start-Process -FilePath (Join-Path $packageRoot "MovieMuseWorker.exe") -ArgumentList "--package-check" -WindowStyle Hidden -PassThru -Wait
+        if ($check.ExitCode -ne 0) {
+            throw "Frozen launcher self-test failed with exit code $($check.ExitCode)."
+        }
+        Write-Host "worker_launcher_check=ok"
+        & (Join-Path $pythonRoot "python.exe") -B -c "import fastapi, faster_whisper, uvicorn; from app.main import app; from app.worker.runtime import get_worker_software_update_service; s=get_worker_software_update_service().status(); assert s['channel']=='$channel' and s['current_version']=='$Version'; print('worker_import_check=ok')"
         if ($LASTEXITCODE -ne 0) {
             throw "Windows worker import check failed with exit code $LASTEXITCODE."
         }

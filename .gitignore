@@ -31,6 +31,7 @@ frontend/.vite/
 
 # Generated packages / temporary work dirs
 /dist/
+/deploy/unraid-frontend/wheelhouse/*.whl
 /moviemuse-move-*/
 .tmp-*/
 tmp-tests/

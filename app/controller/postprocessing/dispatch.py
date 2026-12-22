@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ from fastapi import HTTPException
 from ...shared.compute_protocol import incompatibility, negotiate, valid_version
 from ...shared.ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
 from ...shared.jobs import job_payload
-from ...shared.runtime import frontend_api_token, worker_id
+from ...shared.runtime import worker_id
 from ...shared.transcode_output import file_identity
 from ..dependencies import ComputeGateway, ControllerServices
 from ..path_mapping import rewrite_proxy_path
@@ -165,7 +166,7 @@ class TaskDispatch:
                 "ffmpeg_custom_template": transcode_settings.get("ffmpeg_custom_template"),
                 "ffmpeg_standard_command": build_ffmpeg_preview(transcode_settings),
                 "callback_url": callback_url,
-                "callback_token": frontend_api_token() if remote_worker else "",
+                "callback_token": secrets.token_urlsafe(32) if remote_worker else "",
             }
             if owner["worker_id"]:
                 payload["worker_id"] = owner["worker_id"]
@@ -177,6 +178,7 @@ class TaskDispatch:
             pending = post.update_task(
                 task_id, expected_status=task["status"], expected_updated_at=task.get("updated_at"),
                 output_path=output_path, data={"worker_job_id": payload["job_id"], "worker_payload": saved_payload,
+                                               "callback_token_hash": hashlib.sha256(payload["callback_token"].encode()).hexdigest() if remote_worker else "",
                                                **owner, "worker_protocol": protocol.get("protocol_version"),
                                                "source_identity": source_identity, "worker_cancel_confirmed": False},
             )

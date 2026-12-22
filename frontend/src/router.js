@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { api } from './lib/api'
 
 const DashboardView = () => import('./views/DashboardView.vue')
 const LoginView = () => import('./views/LoginView.vue')
@@ -18,6 +19,7 @@ const UiPreviewView = () => import('./views/UiPreviewView.vue')
 
 export const routes = [
   { path: '/', redirect: '/dashboard' },
+  { path: '/upgrade', name: 'upgrade', component: () => import('./views/UpgradeView.vue'), meta: { title: '升级核对', fullBleed: true } },
   { path: '/login', name: 'login', component: LoginView, meta: { title: '登录', public: true, fullBleed: true } },
   { path: '/dashboard', name: 'dashboard', component: DashboardView, meta: { title: '首页' } },
   { path: '/subtitles', name: 'task-center', component: TaskCenterView, meta: { title: '任务中心' } },
@@ -60,10 +62,11 @@ router.onError((error) => {
 router.beforeEach(async (to) => {
   if (to.meta.public) return true
   try {
-    const response = await fetch('/api/auth/me', { headers: { Accept: 'application/json' } })
-    if (response.ok) {
-      const payload = await response.json()
-      if (payload.authenticated) return true
+    const payload = await api('/api/auth/me', { skipAuthRedirect: true })
+    if (payload.authenticated) {
+      if (payload.upgrade_review && to.name !== 'upgrade') return { name: 'upgrade' }
+      if (!payload.upgrade_review && to.name === 'upgrade') return { name: 'dashboard' }
+      return true
     }
   } catch {
     // Fall through to login.

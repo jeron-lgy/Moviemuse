@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -66,6 +67,9 @@ class PostprocessFlowTest(unittest.TestCase):
         main.system_settings_service = None
         main.subtitle_runtime.subtitle_service = None
         main.app_log_service = None
+        # These scenarios add tasks to an already initialized, current installation.
+        from app.controller.upgrade import prepare_controller
+        prepare_controller(self.root / "data", main.controller_services)
         with main.transcode_jobs_lock:
             main.transcode_jobs.clear()
 
@@ -299,12 +303,12 @@ class PostprocessFlowTest(unittest.TestCase):
         data_dir = self.root / "migrate-data"
         data_dir.mkdir()
         db_file = data_dir / "subscriptions.sqlite3"
-        with sqlite3.connect(db_file) as conn:
+        with closing(sqlite3.connect(db_file)) as conn, conn:
             conn.execute("CREATE TABLE postprocess_tasks (id TEXT PRIMARY KEY)")
 
         service = PostprocessService(data_dir)
         task = service.create_task(av_id="TEST-MIGRATE", task_type="subscription")
-        with sqlite3.connect(db_file) as conn:
+        with closing(sqlite3.connect(db_file)) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(postprocess_tasks)").fetchall()}
 
         self.assertIn("torrent_hash", columns)
@@ -2034,6 +2038,10 @@ class PostprocessFlowTest(unittest.TestCase):
     def test_prepare_remote_output_path_does_not_require_setgid(self) -> None:
         target = self.root / "worker-output-existing" / "TEST-PERM" / "movie.mkv"
         target.parent.mkdir(parents=True)
+        # Exercise an already group-writable directory regardless of the host umask.
+        if os.name != "nt":
+            target.parent.chmod(0o770)
+        original_mode = oct(target.parent.stat().st_mode & 0o7777)
 
         with (
             patch("app.controller.postprocessing.media.Path", return_value=target),
@@ -2043,7 +2051,8 @@ class PostprocessFlowTest(unittest.TestCase):
             result = self.main.prepare_remote_output_path(str(target))
 
         self.assertFalse(result["directory_created"])
-        self.assertEqual(result["directory_mode"], "0o777")
+        self.assertEqual(result["directory_mode"], original_mode)
+        self.assertTrue(int(original_mode, 8) & 0o020)
         chmod.assert_not_called()
 
     def test_retry_completed_subtitle_failure_dispatches_translation_only(self) -> None:

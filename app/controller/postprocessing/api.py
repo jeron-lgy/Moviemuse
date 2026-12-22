@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import secrets
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from ...shared.access import require_subtitle_token
+from ...shared.access import api_credentials
+from ...shared.runtime import frontend_api_token
 from ...shared.compute_protocol import negotiate, valid_version
 from ...shared.ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_payload
 from ...shared.jobs import job_payload
@@ -255,6 +258,22 @@ class PostprocessAPI:
             raise HTTPException(status_code=409, detail="任务状态已变化，未删除记录")
         return {"status": "ok", "deleted": deleted}
 
+    def require_worker_callback(self, task_id: str, request: Request) -> None:
+        # New dispatches use an attempt-specific credential. Older workers received
+        # the configured controller token. A browser session never authorizes a callback.
+        credentials = api_credentials(request)
+        if not any(credentials):
+            raise HTTPException(status_code=401, detail="缺少接收端回调凭据")
+        task = self.services.postprocess().get_task(task_id)
+        data = (task or {}).get("data") or {}
+        expected = data.get("callback_token_hash")
+        if "callback_token_hash" not in data:
+            legacy = frontend_api_token()
+            expected = hashlib.sha256(legacy.encode()).hexdigest() if legacy else ""
+        if not expected or not any(secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), expected)
+                                   for token in credentials if token):
+            raise HTTPException(status_code=401, detail="接收端回调凭据无效")
+
     async def api_postprocess_worker_done(self, task_id: str, request: Request) -> dict[str, object]:
         payload = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
         if not isinstance(payload, dict):
@@ -417,7 +436,7 @@ class PostprocessAPI:
         app.add_api_route("/api/postprocess/tasks/{task_id}", self.api_delete_postprocess_task, methods=["DELETE"])
         app.add_api_route(
             "/api/postprocess/tasks/{task_id}/worker-done", self.api_postprocess_worker_done,
-            methods=["POST"], dependencies=[Depends(require_subtitle_token)],
+            methods=["POST"], dependencies=[Depends(self.require_worker_callback)],
         )
         app.add_api_route("/api/postprocess/tasks/{task_id}/validate", self.api_validate_postprocess_task, methods=["POST"])
         app.add_api_route("/api/postprocess/versions", self.api_postprocess_versions, methods=["GET"])

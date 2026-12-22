@@ -226,7 +226,6 @@ send_notification_event = delivery.send_notification_event
 javdb.set_logger(app_log)
 dmm.set_logger(app_log)
 javlibrary.set_logger(app_log)
-network.apply_system_proxy_settings()
 
 
 # Compute and subtitle services.

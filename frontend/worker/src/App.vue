@@ -321,7 +321,7 @@ function modelVersionClass(model) {
   return ''
 }
 function softwareVersionText(value) {
-  return ({ not_checked: '尚未检查', development: '开发版本', up_to_date: '已是最新版本', update_available: `发现 ${softwareUpdate.value.latest_version || '新版本'}`, check_failed: '检查失败' })[value] || '尚未检查'
+  return ({ not_checked: '尚未检查', unpublished: '渠道暂无发布版本', development: '开发版本', up_to_date: '已是最新版本', update_available: `发现 ${softwareUpdate.value.latest_version || '新版本'}`, check_failed: '检查失败' })[value] || '尚未检查'
 }
 function downloadStateText(state) {
   return ({ queued: '等待下载', downloading: '正在下载', pausing: '正在暂停', paused: '已暂停', cancelling: '正在取消', failed: '下载失败' })[state] || state
@@ -428,7 +428,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
 
         <article class="card overview-footer">
           <div><label>当前模型</label><strong>{{ status?.effective_config?.model || '—' }}</strong><small>由 MovieMuse 控制端启用</small></div>
-          <div><label>Worker 版本</label><strong>{{ status?.build_version || 'dev' }}</strong><small :class="{ update: softwareUpdate.update_available, error: softwareUpdate.version_status === 'check_failed' }">{{ softwareVersionText(softwareUpdate.version_status) }}</small></div>
+          <div><label>Worker 版本 · {{ softwareUpdate.channel === 'beta' ? 'Beta' : '正式渠道' }}</label><strong>{{ status?.build_version || 'dev' }}</strong><small :class="{ update: softwareUpdate.update_available, error: softwareUpdate.version_status === 'check_failed' }">{{ softwareVersionText(softwareUpdate.version_status) }}</small></div>
           <div><label>最近错误</label><strong :class="{ error: status?.last_error }">{{ status?.last_error ? '有异常，请查看活动' : '无异常' }}</strong><small>{{ status?.last_error ? String(status.last_error).slice(0, 72) : `已运行 ${uptime(status?.uptime_seconds)}` }}</small></div>
           <div class="actions"><button class="mini" @click="copyDiagnostics"><Copy :size="16" />复制诊断</button><button class="secondary compact" @click="go('activity')"><Activity :size="18" />查看活动</button></div>
         </article>

@@ -11,8 +11,9 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
+from ..shared.runtime import compute_node_only
 from .dependencies import ControllerServices
 
 
@@ -58,7 +59,7 @@ CONSOLE_AUTH_LEGACY_WRITE_EXACT = {
 def console_auth_required_path(path: str) -> bool:
     if path in CONSOLE_AUTH_OPEN_EXACT:
         return False
-    if any(path.startswith(prefix) for prefix in CONSOLE_AUTH_OPEN_PREFIXES):
+    if any(path == prefix or path.startswith(prefix + "/") for prefix in CONSOLE_AUTH_OPEN_PREFIXES):
         return False
     if path.startswith("/api/postprocess/tasks/") and path.endswith("/worker-done"):
         return False
@@ -101,7 +102,18 @@ class ConsoleAuth:
     services: ControllerServices
 
     async def console_auth_middleware(self, request: Request, call_next: Callable[[Request], Any]) -> Response:
-        if console_auth_required_path(request.url.path) and not self.current_console_user(request):
+        path = request.url.path
+        if getattr(request.app.state, "upgrade_review", None) is not None:
+            read = request.method in {"GET", "HEAD"} and (
+                path in {"/", "/dashboard", "/login", "/upgrade", "/health", "/api/auth/me"}
+                or path.startswith(("/assets/", "/static/icons/"))
+            )
+            if not read and not (request.method == "POST" and path in {"/api/auth/login", "/api/auth/logout"}):
+                return JSONResponse({"detail": "升级安全模式，业务操作和外部连接已暂停"}, status_code=423)
+        if path.startswith("/api/worker/") and not compute_node_only():
+            return Response(status_code=404)
+        request.state.console_authenticated = bool(self.current_console_user(request))
+        if console_auth_required_path(path) and not request.state.console_authenticated:
             return Response('{"detail":"请先登录"}', status_code=401, media_type="application/json")
         return await call_next(request)
 
@@ -123,9 +135,11 @@ class ConsoleAuth:
     def api_auth_me(self, request: Request) -> dict[str, object]:
         username = self.current_console_user(request)
         auth = self.services.system_settings().auth()
+        review = getattr(request.app.state, "upgrade_review", None)
         return {
             "authenticated": bool(username),
             "username": username or auth["username"],
+            **({"upgrade_review": review} if username and review is not None else {}),
         }
 
     async def api_auth_login(self, request: Request, response: Response) -> dict[str, object]:

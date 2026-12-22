@@ -17,6 +17,7 @@ from app.shared.subtitle_runtime import SubtitleRuntime
 
 class ApplicationLifecycleTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("app.controller.lifecycle.prepare_controller", return_value=None))
         self.catalog = self.enterContext(patch("app.controller.lifecycle.javdb"))
         self.library = self.enterContext(patch("app.controller.lifecycle.javlibrary"))
         self.started = threading.Event()

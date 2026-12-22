@@ -3,27 +3,32 @@
 from __future__ import annotations
 
 import os
+import secrets
 
-from fastapi import HTTPException, Header
+from fastapi import HTTPException, Header, Request
 
 from .compute_protocol import VERSION
 from .runtime import compute_node_only, frontend_api_token, worker_id
 
 
+def api_credentials(request: Request) -> tuple[str, str]:
+    authorization = request.headers.get("authorization", "")
+    bearer = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+    return request.headers.get("x-api-key", ""), bearer
+
+
 def require_subtitle_token(
-    authorization: str | None = Header(default=None),
-    x_api_key: str | None = Header(default=None),
+    request: Request,
     x_moviemuse_protocol: str | None = Header(default=None),
     x_moviemuse_worker: str | None = Header(default=None),
 ) -> None:
-    expected = frontend_api_token()
-    if not expected and compute_node_only():
-        raise HTTPException(status_code=401, detail="算力端尚未与 MovieMuse 配对")
-    bearer = ""
-    if authorization and authorization.lower().startswith("bearer "):
-        bearer = authorization[7:].strip()
-    if expected and x_api_key != expected and bearer != expected:
-        raise HTTPException(status_code=401, detail="字幕 API token 不正确")
+    worker = compute_node_only()
+    if worker or not getattr(request.state, "console_authenticated", False):
+        expected = frontend_api_token()
+        if not expected or not any(secrets.compare_digest(value.encode(), expected.encode())
+                                   for value in api_credentials(request) if value):
+            detail = "算力端尚未与 MovieMuse 配对" if worker and not expected else "请登录或提供有效 API Token"
+            raise HTTPException(status_code=401, detail=detail)
     if isinstance(x_moviemuse_protocol, str) and x_moviemuse_protocol != str(VERSION):
         raise HTTPException(status_code=409, detail="协议版本不兼容")
     if isinstance(x_moviemuse_worker, str) and x_moviemuse_worker != worker_id():
