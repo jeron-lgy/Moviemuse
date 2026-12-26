@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from app.shared import whisper_process as speech
@@ -29,6 +30,33 @@ def fail(pipe, *_args):
 
 
 class WhisperProcessTests(unittest.TestCase):
+    def test_sparse_audio_preserves_first_pass_and_rejects_noisy_or_disjoint_words(self):
+        def item(text, start, end, score=-0.4):
+            return SimpleNamespace(text=text, start=start, end=end, avg_logprob=score, no_speech_prob=0.05,
+                                   compression_ratio=1.0, words=[SimpleNamespace(start=start, end=end)])
+
+        model = mock.Mock()
+        info = SimpleNamespace(duration=3000, language="ja", language_probability=0.98)
+        gap = item("错误", 2010, 2011)
+        gap.words.append(SimpleNamespace(start=2016, end=2017))
+        model.transcribe.side_effect = [
+            ([item("原文", 100, 102)], info),
+            ([item("替换", 99, 101), item("噪音", 1600, 1601, -1.2), item("过长", 1700, 1900),
+              gap, item("后半段", 2050, 2053)], info),
+        ]
+        result = speech.recognize(model, mock.sentinel.samples, None, mock.Mock(), lambda: False)
+        self.assertEqual([(x.start, x.text) for x in result[0]], [(100, "原文"), (2050, "后半段")])
+        self.assertEqual(model.transcribe.call_args.kwargs["language"], "ja")
+        self.assertEqual(model.transcribe.call_args.kwargs["vad_parameters"]["threshold"], 0.32)
+
+    def test_low_confidence_or_complete_recordings_do_not_retry(self):
+        for probability, end in [(0.4, 400), (0.97, 2600)]:
+            model = mock.Mock()
+            model.transcribe.return_value = ([SimpleNamespace(text="原文", start=end - 1, end=end, words=[])],
+                                             SimpleNamespace(duration=3000, language="ja", language_probability=probability))
+            speech.recognize(model, mock.sentinel.samples, None, mock.Mock(), lambda: False)
+            model.transcribe.assert_called_once()
+
     def test_audio_clock_accounts_for_delay_and_prefers_track_duration(self):
         probe = {"format": {"start_time": "2", "duration": "100"},
                  "streams": [{"codec_type": "video"}, {"codec_type": "audio", "start_time": "3", "duration": "95"}]}

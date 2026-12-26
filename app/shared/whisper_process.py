@@ -82,14 +82,43 @@ def decode_audio(video: str):
     return samples
 
 
+def _recover_late_speech(model: Any, audio: Any, language: str, params: dict[str, Any], duration: float,
+                         segments: list[SubtitleSegment], cancelled: Callable[[], bool]) -> None:
+    """A conservative second VAD pass for long tracks that would fail the coverage check."""
+    later, _ = model.transcribe(
+        audio, language=language, **{**params, "vad_parameters": {
+            "min_silence_duration_ms": 500, "speech_pad_ms": 300, "threshold": 0.32,
+        }},
+    )
+    for item in later:
+        if cancelled():
+            return
+        # Keep the original transcript intact. A relaxed detector can mistake noise for speech
+        # and join words from unrelated parts of a long silence into one segment.
+        if (item.avg_logprob < -0.8 or item.no_speech_prob > 0.35 or item.compression_ratio > 2.2
+                or not item.words):
+            continue
+        bounds = subtitle_word_bounds(item)
+        if not bounds:
+            continue
+        start, end = bounds
+        if (not segments[-1].end + 0.1 <= start < end <= duration or end - start > 8
+                or any(b.start - a.end > 1.5 for a, b in zip(item.words, item.words[1:]))):
+            continue
+        text = " ".join(str(item.text).split())
+        if text:
+            segments.append(SubtitleSegment(start=start, end=end, text=text, timing_from_words=True))
+
+
 def recognize(model: Any, video: Any, language: str | None, progress: Callable[[float, float], None],
               cancelled: Callable[[], bool]) -> tuple[list[SubtitleSegment], float, str | None] | None:
-    raw, info = model.transcribe(
-        video, language=language, vad_filter=True,
+    params = dict(
+        vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200},
         beam_size=5, word_timestamps=True, condition_on_previous_text=False,
         hallucination_silence_threshold=2.0,
     )
+    raw, info = model.transcribe(video, language=language, **params)
     duration = float(getattr(info, "duration", 0.0) or 0.0)
     segments = []
     for segment in raw:
@@ -102,7 +131,15 @@ def recognize(model: Any, video: Any, language: str | None, progress: Callable[[
             segments.append(SubtitleSegment(start=start, end=end, text=text, timing_from_words=bounds is not None))
         if duration:
             progress(max(0.0, min(duration, float(segment.end))), duration)
-    return segments, duration, getattr(info, "language", None)
+    detected = getattr(info, "language", None)
+    if (not isinstance(video, str) and duration >= 120 and segments and segments[-1].end < duration * 0.5
+            and detected and float(getattr(info, "language_probability", 0.0) or 0.0) >= 0.85):
+        if cancelled():
+            return None
+        _recover_late_speech(model, video, detected, params, duration, segments, cancelled)
+        if cancelled():
+            return None
+    return segments, duration, detected
 
 
 def _child(pipe, model_args, video, language):
