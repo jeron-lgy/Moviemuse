@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from app.controller.javlibrary_service import JavLibraryService
+from app.controller.javlibrary_service import SERVICE_COOLDOWN_SECONDS, JavLibraryService
 
 
 class FakeResponse:
@@ -24,6 +24,32 @@ def ok_html(html: str) -> dict[str, object]:
 
 
 class JavLibraryServiceSessionTest(unittest.TestCase):
+    def test_exhausted_service_errors_pause_followup_lookups_until_cooldown(self):
+        service = JavLibraryService()
+        service.set_service_url_provider(lambda: "http://service.test/v1")
+        with patch("app.controller.javlibrary_service.requests.post", return_value=FakeResponse({}, 500)) as http, \
+                patch("app.controller.javlibrary_service.time.monotonic", return_value=100) as clock, \
+                patch.object(service, "_backoff"):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+                service.fetch_with_flaresolverr("https://example.test/first", retries=1)
+            self.assertEqual(http.call_count, 2)
+            with self.assertRaisesRegex(RuntimeError, "稍后重试"):
+                service.fetch_with_flaresolverr("https://example.test/next")
+            self.assertEqual(http.call_count, 2)
+            clock.return_value += SERVICE_COOLDOWN_SECONDS
+            http.return_value = FakeResponse(ok_html("<html>ready</html>"))
+            self.assertIn("ready", service.fetch_with_flaresolverr("https://example.test/next", cooldown=0))
+
+    def test_cooldown_is_specific_to_the_failed_endpoint(self):
+        service = JavLibraryService()
+        service.set_service_url_provider(lambda: "http://first.test/v1")
+        with patch("app.controller.javlibrary_service.requests.post", return_value=FakeResponse({}, 503)) as http:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                service.fetch_with_flaresolverr("https://example.test/first", retries=0)
+            service.set_service_url_provider(lambda: "http://other.test/v1")
+            http.return_value = FakeResponse(ok_html("<html>ok</html>"))
+            self.assertIn("ok", service.fetch_with_flaresolverr("https://example.test/next", cooldown=0))
+
     def test_reuses_warmed_flaresolverr_session(self) -> None:
         service = JavLibraryService()
         service.set_service_url_provider(lambda: "http://flaresolverr.local/v1")

@@ -22,6 +22,7 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 520, 522, 524}
 SESSION_TTL_SECONDS = 45 * 60
 SESSION_FAILURE_RESET_THRESHOLD = 2
 SESSION_DESTROY_ATTEMPTS = 2
+SERVICE_COOLDOWN_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,10 @@ class FlareSolverrSessionError(RetryableFetchError):
     pass
 
 
+class FlareSolverrUnavailable(RetryableFetchError):
+    """An HTTP failure of the configured service itself."""
+
+
 class JavLibraryService:
     def __init__(self) -> None:
         self._logger: Callable[[str, str, str, dict[str, Any] | None], None] | None = None
@@ -53,6 +58,8 @@ class JavLibraryService:
         self._last_error = ""
         self._last_success_at = 0.0
         self._preview_retry_after = 0.0
+        self._unavailable_endpoint = ""
+        self._retry_after = 0.0
         self._session_lock = threading.RLock()
         self._session_service_url = ""
         self._session = ""
@@ -149,6 +156,10 @@ class JavLibraryService:
             # call a failing secondary source while the user waits for that page.
             if preview and time.monotonic() < self._preview_retry_after:
                 raise RuntimeError("JavLibrary 暂不可用，预览模式稍后再试")
+            # A single lookup may exhaust the retry budget. Fall back to cached
+            # data for subsequent titles instead of retrying a failed service for each one.
+            if self._unavailable_endpoint == service_url and time.monotonic() < self._retry_after:
+                raise RuntimeError("FlareSolverr 暂不可用，稍后重试")
             for attempt in range(1, retries + 2):
                 session = ""
                 try:
@@ -158,6 +169,8 @@ class JavLibraryService:
                     if cooldown > 0:
                         time.sleep(cooldown)
                     self._last_success_at = time.time()
+                    self._unavailable_endpoint = ""
+                    self._retry_after = 0.0
                     self._session_uses += 1
                     self._session_consecutive_failures = 0
                     return html
@@ -206,6 +219,12 @@ class JavLibraryService:
                     break
             if preview:
                 self._preview_retry_after = time.monotonic() + 60
+            elif isinstance(last_error, FlareSolverrUnavailable):
+                self._unavailable_endpoint = service_url
+                self._retry_after = time.monotonic() + SERVICE_COOLDOWN_SECONDS
+                self._log("warning", "FlareSolverr 请求失败，暂缓后续查询", {
+                    "stage": "javlibrary_service_cooldown", "seconds": SERVICE_COOLDOWN_SECONDS,
+                })
         self._requests_failed += 1
         raise RuntimeError(f"JavLibrary fetch failed: {last_error}") from last_error
 
@@ -304,7 +323,7 @@ class JavLibraryService:
             timeout=(connect_timeout, timeout_ms / 1000 + timeout_overhead),
         )
         if response.status_code in RETRYABLE_STATUS_CODES:
-            raise RetryableFetchError(f"FlareSolverr API returned HTTP {response.status_code}")
+            raise FlareSolverrUnavailable(f"FlareSolverr API returned HTTP {response.status_code}")
         response.raise_for_status()
         data = response.json()
         if data.get("status") != "ok":
