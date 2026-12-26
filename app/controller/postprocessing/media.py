@@ -12,6 +12,7 @@ from typing import Any
 
 from ...shared.jobs import SUBTITLE_FILE_KINDS
 from ...shared.runtime import settings
+from ...shared.transcode_output import file_identity, publish_output, staging_path
 from ...shared.transcode_storage import SpaceReservation, check_space
 from ..catalog import canonical_av_id
 from ..dependencies import ControllerServices
@@ -101,13 +102,35 @@ def ensure_managed_subtitle_product(
     return str(target)
 
 
-def move_postprocess_metadata_sidecars(task: dict[str, Any], product_path: str) -> dict[str, Any]:
+def _copy_seed_sidecar(source: Path, target: Path) -> None:
+    """Publish an independent copy without overwriting artwork or modifying a seeded file."""
+    before = file_identity(source)
+    temporary = staging_path(target)
+    writer = temporary.open("xb")
+    try:
+        with writer, source.open("rb") as reader:
+            shutil.copyfileobj(reader, writer)
+            writer.flush()
+            os.fsync(writer.fileno())
+        copied = file_identity(temporary)
+        if before != file_identity(source) or copied["size"] != before["size"]:
+            raise ValueError("复制期间刮削元数据发生变化")
+        publish_output(temporary, target, copied)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def sync_postprocess_metadata_sidecars(
+    task: dict[str, Any], product_path: str, *, keep_source: bool,
+) -> dict[str, Any]:
     source = Path(str(task.get("input_path") or ""))
     product = Path(product_path)
     payload: dict[str, Any] = {
         "source": str(source),
         "target_dir": str(product.parent),
         "moved": [],
+        "copied": [],
         "skipped": [],
         "missing": [],
     }
@@ -120,7 +143,7 @@ def move_postprocess_metadata_sidecars(task: dict[str, Any], product_path: str) 
     prefixes: list[str] = []
     for prefix in (source.stem, av_id):
         prefix = str(prefix or "").strip()
-        if prefix and prefix not in prefixes:
+        if prefix and Path(prefix).name == prefix and prefix not in prefixes:
             prefixes.append(prefix)
 
     wanted: list[tuple[str, str, tuple[str, ...]]] = [("nfo", "", (".nfo",))]
@@ -141,6 +164,9 @@ def move_postprocess_metadata_sidecars(task: dict[str, Any], product_path: str) 
             continue
 
         target = product.parent / found.name
+        if keep_source and (found.is_symlink() or not found.stat().st_size):
+            payload["skipped"].append({"kind": kind, "path": str(found), "reason": "invalid_sidecar"})
+            continue
         try:
             if found.resolve() == target.resolve():
                 payload["skipped"].append({"kind": kind, "path": str(found), "reason": "already_in_place"})
@@ -148,13 +174,21 @@ def move_postprocess_metadata_sidecars(task: dict[str, Any], product_path: str) 
         except OSError:
             pass
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            payload["skipped"].append({"kind": kind, "source": str(found), "target": str(target), "reason": "target_exists"})
+        entry = {"kind": kind, "source": str(found), "target": str(target)}
+        if os.path.lexists(target):
+            payload["skipped"].append({**entry, "reason": "target_exists"})
             continue
-        shutil.move(str(found), str(target))
-        payload["moved"].append({"kind": kind, "source": str(found), "target": str(target)})
+        if keep_source:
+            try:
+                _copy_seed_sidecar(found, target)
+            except FileExistsError:
+                payload["skipped"].append({**entry, "reason": "target_exists"})
+                continue
+        else:
+            shutil.move(str(found), str(target))
+        payload["copied" if keep_source else "moved"].append(entry)
 
-    payload["status"] = "ok" if payload["moved"] or payload["skipped"] else "missing"
+    payload["status"] = "ok" if payload["moved"] or payload["copied"] or payload["skipped"] else "missing"
     return payload
 
 
@@ -428,16 +462,18 @@ class MediaProducts:
             shutil.copy2(source, target)
         return str(target)
 
-    def record_postprocess_metadata_sidecars(self, task_id: str, task: dict[str, Any], product_path: str) -> dict[str, Any]:
+    def record_postprocess_metadata_sidecars(
+        self, task_id: str, task: dict[str, Any], product_path: str, *, keep_source: bool,
+    ) -> dict[str, Any]:
         post = self.services.postprocess()
         try:
-            payload = move_postprocess_metadata_sidecars(task, product_path)
+            payload = sync_postprocess_metadata_sidecars(task, product_path, keep_source=keep_source)
             post.update_task(task_id, data={"metadata_sidecars": payload})
             post.add_event(
                 task_id,
                 "info",
-                "metadata_sidecars_moved",
-                "刮削元数据已移动到转码目录",
+                "metadata_sidecars_copied" if keep_source else "metadata_sidecars_moved",
+                "刮削元数据同步检查完成，保留做种源" if keep_source else "刮削元数据已移动到转码目录",
                 payload,
             )
             return payload

@@ -90,6 +90,8 @@ class MediaActivation:
         if subtitle_failure:
             post.add_event(task_id, "error", "subtitle_failed", "字幕阶段失败，继续保留并激活视频成品", subtitle_failure)
         task_data = task.get("data") if isinstance(task.get("data"), dict) else {}
+        source_type = str(task.get("task_type") or "subscription")
+        keep_qb_source = source_type == "external_qb" and not settings_payload.get("external_qb_trash_source_enabled")
         metadata_sidecars = task_data.get("metadata_sidecars") if isinstance(task_data.get("metadata_sidecars"), dict) else {}
         if transcode:
             if not post.update_task(task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
@@ -111,7 +113,9 @@ class MediaActivation:
             if proof and Path(product_path) != proof.path:
                 return require_review(post, post.get_task(task_id), ValueError("校验路径与派发记录不一致"))
             if not subtitle_path and not task_data.get("instant_play"):
-                metadata_sidecars = self.media_products.record_postprocess_metadata_sidecars(task_id, task, product_path)
+                metadata_sidecars = self.media_products.record_postprocess_metadata_sidecars(
+                    task_id, task, product_path, keep_source=keep_qb_source,
+                )
             if bool(settings_payload.get("auto_subtitle_enabled")) and bool(task.get("needs_subtitle")) and not subtitle_path and not subtitle_failure:
                 if problem := check_product(product_path):
                     return problem
@@ -179,7 +183,6 @@ class MediaActivation:
                 )
                 if cleanup_payload.get("moved"):
                     post.add_event(task_id, "info", "subtitle_artifacts_cleaned", "字幕中间文件已移动到 trash", cleanup_payload)
-        source_type = str(task.get("task_type") or "subscription")
         version_codec = (
             str(task.get("target_codec") or settings_payload.get("target_codec") or "")
             if transcode
@@ -311,9 +314,7 @@ class MediaActivation:
                 post.add_event(task_id, "error", "old_version_trashing", "旧 active version 移动到 trash 失败，新版本保持激活", old_version_trash_failure)
         source_trash_payload: dict[str, Any] | None = None
         source_trash_failure: dict[str, Any] | None = None
-        if task_data.get("instant_play") or (
-            source_type == "external_qb" and not settings_payload.get("external_qb_trash_source_enabled")
-        ):
+        if task_data.get("instant_play") or keep_qb_source:
             source_trash_payload = {
                 "status": "skipped",
                 "reason": "标准库保留下载源文件做种" if task_data.get("instant_play") else "外部 qB 接管任务默认保留源文件，避免影响做种",

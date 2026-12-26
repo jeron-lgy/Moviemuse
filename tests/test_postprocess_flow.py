@@ -131,7 +131,7 @@ class PostprocessFlowTest(unittest.TestCase):
         )
         self.assertEqual(leading_zero, str(output_root / "SNOS-071" / "SNOS-071-4K.mkv"))
 
-    def test_transcode_validation_copies_metadata_sidecars(self) -> None:
+    def test_transcode_validation_moves_subscription_metadata_sidecars(self) -> None:
         source_dir = self.root / "study3"
         source_dir.mkdir(parents=True)
         input_path = source_dir / "IPZZ-872.mp4"
@@ -185,6 +185,58 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(len(updated["data"]["metadata_sidecars"]["moved"]), 4)
         events = post.list_events(task["id"])
         self.assertTrue(any(event["stage"] == "metadata_sidecars_moved" for event in events))
+
+    def test_external_qb_transcode_preserves_seed_metadata_and_existing_artwork(self) -> None:
+        source = self.root / "downloads" / "MMQA-1001.mp4"
+        product = self.root / "processed" / source.stem / source.name
+        make_sample_video(source)
+        product.parent.mkdir(parents=True)
+        shutil.copyfile(source, product)
+        originals = [source.with_suffix(".nfo"), source.parent / "MMQA-1001-fanart.jpg",
+                     source.parent / "MMQA-1001-poster.jpg", source.parent / "MMQA-1001-thumb.png"]
+        for path in originals:
+            path.write_bytes(path.name.encode())
+        existing = product.parent / originals[-1].name
+        existing.write_bytes(b"custom artwork")
+        self.configure_postprocess(product.parent.parent)
+        post = self.main.get_postprocess_service()
+        task = post.create_task(av_id=source.stem, task_type="external_qb", status="worker_done",
+                                target_codec="h264", needs_subtitle=False)
+        post.update_task(task["id"], input_path=str(source), output_path=str(product))
+
+        result = self.main.validate_and_activate_postprocess_task(task["id"], output_path=str(product))
+        self.assertEqual(result["status"], "completed", result)
+        self.assertTrue(source.is_file())
+        for path in originals:
+            self.assertTrue(path.is_file(), path.name)
+            self.assertEqual(path.read_bytes(), path.name.encode())
+            copy = product.parent / path.name
+            self.assertFalse(path.samefile(copy))
+            self.assertEqual(copy.read_bytes(), b"custom artwork" if copy == existing else path.name.encode())
+        payload = post.get_task(task["id"])["data"]["metadata_sidecars"]
+        self.assertEqual(payload["moved"], [])
+        self.assertEqual(len(payload["copied"]), 3)
+        self.assertEqual(payload["skipped"][0]["reason"], "target_exists")
+        self.assertTrue(any(e["stage"] == "metadata_sidecars_copied" for e in post.list_events(task["id"])))
+
+    def test_seed_metadata_copy_never_publishes_a_partial_file_or_overwrites_a_racing_writer(self) -> None:
+        from app.controller.postprocessing import media
+
+        source = self.root / "downloads" / "MMQA-1002.nfo"
+        target = self.root / "processed" / source.name
+        source.parent.mkdir()
+        target.parent.mkdir()
+        source.write_bytes(b"original metadata")
+        with patch.object(media.shutil, "copyfileobj", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                media._copy_seed_sidecar(source, target)
+        self.assertEqual(list(target.parent.iterdir()), [])
+        target.write_bytes(b"another writer")
+        with self.assertRaises(FileExistsError):
+            media._copy_seed_sidecar(source, target)
+        self.assertEqual(list(target.parent.iterdir()), [target])
+        self.assertEqual(source.read_bytes(), b"original metadata")
+        self.assertEqual(target.read_bytes(), b"another writer")
 
     def test_nfo_actor_repair_syncs_actor_within_single_movie_directory(self) -> None:
         output_root = self.root / "out"
