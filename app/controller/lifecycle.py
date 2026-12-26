@@ -33,6 +33,8 @@ class ApplicationLifecycle:
     services: ControllerServices
     subscription_poll_thread: threading.Thread | None = None
     review: dict | None = None
+    catalog_poll: Callable[[], None] | None = None
+    catalog_poll_thread: threading.Thread | None = None
 
     def start_subscription_polling(self) -> None:
         if not compute_node_only() and self.subscription_poll_thread is None:
@@ -53,17 +55,23 @@ class ApplicationLifecycle:
             self.stop_event.clear()
             self.subscription_poll_thread = threading.Thread(target=self.poll, name="subscription-poll", daemon=True)
             self.subscription_poll_thread.start()
+        if self.catalog_poll and (self.catalog_poll_thread is None or not self.catalog_poll_thread.is_alive()):
+            self.catalog_poll_thread = threading.Thread(target=self.catalog_poll, name="catalog-poll", daemon=True)
+            self.catalog_poll_thread.start()
 
     def stop_subscription_polling(self) -> None:
         started_at = time.monotonic()
         timeout = max(3.0, float(os.getenv("MOVIEMUSE_SHUTDOWN_TIMEOUT_SECONDS", "12")))
         self.stop_event.set()
-        poll_stopped = True
-        if self.subscription_poll_thread and self.subscription_poll_thread.is_alive():
-            self.subscription_poll_thread.join(timeout=min(5.0, timeout))
-            poll_stopped = not self.subscription_poll_thread.is_alive()
-        if poll_stopped:
+        deadline = started_at + min(5.0, timeout)
+        for thread in (self.subscription_poll_thread, self.catalog_poll_thread):
+            if thread and thread.is_alive():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self.subscription_poll_thread and not self.subscription_poll_thread.is_alive():
             self.subscription_poll_thread = None
+        if self.catalog_poll_thread and not self.catalog_poll_thread.is_alive():
+            self.catalog_poll_thread = None
+        poll_stopped = self.subscription_poll_thread is None and self.catalog_poll_thread is None
 
         javlibrary_closed = True
         javdb_closed = True

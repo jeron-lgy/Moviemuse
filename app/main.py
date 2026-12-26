@@ -567,6 +567,7 @@ lifecycle = ApplicationLifecycle(
     subtitle_runtime=subtitle_runtime,
     stop_event=subscription_poll_stop,
     poll=lambda: subscription_poll_loop(),
+    catalog_poll=subscription_schedule.catalog_poll_loop,
     services=controller_services,
 )
 

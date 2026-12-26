@@ -190,7 +190,38 @@ class SubscriptionSchedule:
         self.services.log("info", "task", "定时任务执行完成", {"stage": "task_done", "task_id": task_id})
         return result
 
+    def catalog_poll_loop(self) -> None:
+        """Keep catalog and download jobs serial while the Worker poller stays responsive."""
+        schedules = (
+            ("actress_poll", "actress_cron", "last_poll_minute"),
+            ("av_download", "av_cron", "last_av_poll_minute"),
+            ("wash_download", "wash_cron", "last_wash_poll_minute"),
+            ("maker_refresh", "maker_cron", "last_maker_poll_minute"),
+            ("ranking_refresh", "ranking_cron", "last_ranking_poll_minute"),
+            ("asset_maintenance", "asset_cron", "last_asset_poll_minute"),
+        )
+        while not self.subscription_poll_stop.is_set():
+            try:
+                service = self.services.subscriptions()
+                settings = service.get_settings()
+                if settings.get("poll_enabled", True):
+                    now = local_now()
+                    minute_key = now.strftime("%Y-%m-%d %H:%M")
+                    for task_id, cron_key, last_key in schedules:
+                        if settings.get(last_key) == minute_key or not self.cron_matches(str(settings.get(cron_key) or ""), now):
+                            continue
+                        current = service.get_settings()
+                        if self.subscription_poll_stop.is_set() or not current.get("poll_enabled", True):
+                            break
+                        if current.get(cron_key) != settings.get(cron_key) or current.get(last_key) == minute_key:
+                            continue
+                        self.run_subscription_task(task_id, minute_key=minute_key)
+            except Exception as exc:
+                print(f"[CatalogPoll] error: {exc}", flush=True)
+            self.subscription_poll_stop.wait(30)
+
     def subscription_poll_loop(self) -> None:
+        """Own startup recovery, periodic snapshots, qB polling and Worker reconciliation."""
         startup_pending = True
         check_worker = False
         last_qb_check: tuple[str, datetime] | None = None
@@ -215,31 +246,17 @@ class SubscriptionSchedule:
                     last_qb_check = None
                 else:
                     now = local_now()
-                    schedules = (
-                        ("actress_poll", "actress_cron", "last_poll_minute"),
-                        ("av_download", "av_cron", "last_av_poll_minute"),
-                        ("wash_download", "wash_cron", "last_wash_poll_minute"),
-                        ("postprocess_qb", "postprocess_cron", "last_postprocess_poll_minute"),
-                        ("maker_refresh", "maker_cron", "last_maker_poll_minute"),
-                        ("ranking_refresh", "ranking_cron", "last_ranking_poll_minute"),
-                        ("asset_maintenance", "asset_cron", "last_asset_poll_minute"),
-                    )
+                    cron = str(sub_settings.get("postprocess_cron") or "")
+                    due = now if self.cron_matches(cron, now) else None
+                    if not due and last_qb_check and last_qb_check[0] == cron:
+                        due = self._missed_qb_poll(cron, last_qb_check[1], now)
+                    last_qb_check = (cron, now)
                     ran_postprocess = False
-                    for task_id, cron_key, last_minute_key in schedules:
-                        cron = str(sub_settings.get(cron_key) or "")
-                        due = now if self.cron_matches(cron, now) else None
-                        if task_id == "postprocess_qb":
-                            if not due and last_qb_check and last_qb_check[0] == cron:
-                                due = self._missed_qb_poll(cron, last_qb_check[1], now)
-                            last_qb_check = (cron, now)
-                        if not due:
-                            continue
+                    if due:
                         minute_key = due.strftime("%Y-%m-%d %H:%M")
-                        previous = str(sub_settings.get(last_minute_key) or "")
-                        if previous == minute_key or (due < now and previous > minute_key):
-                            continue
-                        self.run_subscription_task(task_id, minute_key=minute_key)
-                        if task_id == "postprocess_qb":
+                        previous = str(sub_settings.get("last_postprocess_poll_minute") or "")
+                        if previous != minute_key and (due == now or previous < minute_key):
+                            self.run_subscription_task("postprocess_qb", minute_key=minute_key)
                             ran_postprocess = True
                     if check_worker and not ran_postprocess:
                         self.task_recovery.maintain_worker()

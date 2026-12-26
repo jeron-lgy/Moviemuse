@@ -34,14 +34,26 @@ class ApplicationLifecycleTests(unittest.TestCase):
         self.stop.wait(5)
 
     @patch("app.controller.lifecycle.compute_node_only", return_value=False)
-    def test_console_starts_one_poller_and_stops_without_loading_models(self, _):
+    def test_console_starts_each_poller_once_and_stops_without_loading_models(self, _):
+        catalog_started = threading.Event()
+
+        def catalog_poll():
+            catalog_started.set()
+            self.stop.wait(5)
+
+        self.lifecycle.catalog_poll = catalog_poll
         with patch("app.shared.subtitle_runtime.SubtitleService") as engine:
             with TestClient(self.app):
                 self.assertTrue(self.started.wait(2))
+                self.assertTrue(catalog_started.wait(2))
                 thread = self.lifecycle.subscription_poll_thread
+                catalog = self.lifecycle.catalog_poll_thread
+                self.assertIsNot(thread, catalog)
                 self.lifecycle.start_subscription_polling()
                 self.assertIs(self.lifecycle.subscription_poll_thread, thread)
+                self.assertIs(self.lifecycle.catalog_poll_thread, catalog)
             engine.assert_not_called()
+        self.assertIsNone(self.lifecycle.catalog_poll_thread)
         self.assertTrue(self.stop.is_set())
         self.assertFalse(thread.is_alive())
         self.assertIsNone(self.lifecycle.subscription_poll_thread)
@@ -50,6 +62,7 @@ class ApplicationLifecycleTests(unittest.TestCase):
 
     @patch("app.controller.lifecycle.compute_node_only", return_value=True)
     def test_worker_loads_and_releases_engine_without_catalog_or_polling(self, _):
+        catalog_poll = self.lifecycle.catalog_poll = Mock()
         with (
             patch("app.shared.subtitle_runtime.settings", return_value=([], None, None)),
             patch("app.shared.subtitle_runtime.load_subtitle_settings"),
@@ -62,6 +75,7 @@ class ApplicationLifecycleTests(unittest.TestCase):
         self.assertIsNone(self.runtime.subtitle_service)
         self.lifecycle.network.apply_system_proxy_settings.assert_not_called()
         self.catalog.start.assert_not_called()
+        catalog_poll.assert_not_called()
         self.library.close.assert_not_called()
         self.catalog.close.assert_not_called()
 

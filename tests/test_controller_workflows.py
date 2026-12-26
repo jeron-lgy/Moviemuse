@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime
@@ -453,6 +454,60 @@ class ControllerWorkflowTests(unittest.TestCase):
         recovery.poll_postprocess_once.assert_called_once_with()
         recovery.maintain_worker.assert_called_once_with()
         self.assertEqual(store.get_settings()["last_postprocess_poll_minute"], "2026-12-26 19:50")
+
+    def test_blocked_catalog_does_not_delay_or_repeat_qb_poll(self):
+        store = self.main.get_subscription_service()
+        store.update_settings({"poll_enabled": True, "postprocess_cron": "*/5 * * * *", "actress_cron": "0 21 * * *"})
+        stop, blocked, release, polled = (threading.Event() for _ in range(4))
+        recovery, catalog = Mock(), Mock()
+
+        def slow_lookup():
+            blocked.set()
+            release.wait(5)
+            return {"checked": 1, "added": [], "errors": []}
+
+        catalog.poll_subscriptions_once.side_effect = slow_lookup
+        recovery.poll_postprocess_once.side_effect = lambda: polled.set() or {"checked": 0}
+        schedule = replace(self.main.subscription_schedule, subscription_poll_stop=stop, task_recovery=recovery,
+                           subscription_polling=catalog)
+        first = threading.Thread(target=schedule.catalog_poll_loop, daemon=True)
+        second = threading.Thread(target=schedule.subscription_poll_loop, daemon=True)
+        with patch("app.controller.subscriptions.schedule.local_now", return_value=datetime(2026, 12, 26, 21, 0)):
+            try:
+                first.start()
+                self.assertTrue(blocked.wait(2))
+                second.start()
+                self.assertTrue(polled.wait(2))
+            finally:
+                stop.set()
+                release.set()
+                first.join(3)
+                if second.ident:
+                    second.join(3)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        recovery.poll_postprocess_once.assert_called_once_with()
+        catalog.poll_subscriptions_once.assert_called_once_with()
+        for key in ("last_poll_minute", "last_postprocess_poll_minute"):
+            self.assertEqual(store.get_settings()[key], "2026-12-26 21:00")
+
+    def test_catalog_preserves_download_order_and_honors_pause(self):
+        store = self.main.get_subscription_service()
+        store.update_settings({"poll_enabled": True, "av_cron": "0 22 * * *", "wash_cron": "0 22 * * *"})
+        for pause, expected in ((False, ["av_download", "wash_download"]), (True, ["av_download"])):
+            stop = threading.Event()
+            schedule = replace(self.main.subscription_schedule, subscription_poll_stop=stop)
+            called = []
+
+            def run(task_id, *, minute_key):
+                called.append(task_id)
+                if pause:
+                    store.update_settings({"poll_enabled": False})
+
+            with patch("app.controller.subscriptions.schedule.local_now", return_value=datetime(2026, 12, 26, 22, 0)), \
+                    patch.object(type(schedule), "run_subscription_task", side_effect=run), \
+                    patch.object(stop, "wait", side_effect=lambda _: stop.set()):
+                schedule.catalog_poll_loop()
+            self.assertEqual(called, expected)
 
     def test_cancelled_wash_ignores_late_worker_callback(self):
         subscriptions = self.main.get_subscription_service()
