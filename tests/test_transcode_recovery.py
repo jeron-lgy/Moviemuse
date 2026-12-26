@@ -446,6 +446,47 @@ os._exit(23)
         actual = subprocess.run([expected, "-version"], capture_output=True, timeout=10, check=True)
         self.assertEqual(banner.strip(), actual.stdout.splitlines()[0].strip())
 
+    def test_nvdec_filter_failure_retries_software_decode_in_the_same_worker_slot(self):
+        self.create()
+        calls = []
+
+        def launch(command):
+            calls.append(command)
+            stage = Path(command[-1])
+            self.assertFalse(stage.exists())
+            self.assertNotEqual(stage, self.source)
+            self.assertNotEqual(stage, self.output)
+            stage.write_bytes((b"x" if len(calls) == 1 else b"y") * 5000)
+            process = Mock(stderr=io.BytesIO(b"Error reinitializing filters!\n" if len(calls) == 1 else b""))
+            process.poll.return_value = process.wait.return_value = -40 if len(calls) == 1 else 0
+            return process
+
+        probe = {"format": {"duration": 20}, "streams": [
+            {"codec_type": "video", "codec_name": "av1", "width": 1920, "height": 1080}]}
+        options = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        with (patch.object(worker, "probe_video_duration", return_value=20),
+              patch.object(worker, "run_ffprobe", return_value=probe),
+              patch("app.shared.ffmpeg._nvdec_options", return_value=options),
+              patch.object(worker, "_launch_ffmpeg", side_effect=launch)):
+            worker.run_transcode_job_background("job", self.callback)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][4:8], options)
+        self.assertEqual(calls[1], calls[0][:4] + calls[0][8:])
+        self.callback.assert_called_once()
+        self.assertEqual(self.callback.call_args.args[1]["status"], "worker_done")
+        self.assertEqual(self.output.read_bytes(), b"y" * 5000)
+        self.assertEqual(self.source.read_bytes(), b"test fixture")
+        self.assertTrue(worker.transcode_job_snapshot("job")["decode_fallback"])
+
+    def test_nvdec_fallback_never_rewrites_custom_commands_or_retries_disk_errors(self):
+        command = ["ffmpeg", "-n", "-hide_banner", "-nostdin", "-hwaccel", "cuda", "-hwaccel_output_format",
+                   "cuda", "-i", "input", "output"]
+        self.assertIsNone(worker._retry_without_nvdec(command, {}, "No space left on device"))
+        self.assertIsNone(worker._retry_without_nvdec(command, {"ffmpeg_custom_enabled": True},
+                                                     "Error reinitializing filters!"))
+        fallback = worker._retry_without_nvdec(command, {}, "Error reinitializing filters!")
+        self.assertIsNone(worker._retry_without_nvdec(fallback, {}, "Error reinitializing filters!"))
+
     def test_nvdec_only_changes_input_options_for_compatible_nvenc_jobs(self):
         video = dict(codec_type="video", codec_name="hevc", width=3840, height=2160,
                      field_order="progressive", pix_fmt="yuv420p10le")

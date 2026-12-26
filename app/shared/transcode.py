@@ -493,6 +493,77 @@ def start_transcode_job(job_id: str, on_local_result: LocalResultHandler) -> Non
         _drain_locked(limit)
 
 
+def _monitor_encoder(job_id: str, job: dict[str, Any], process: Any, command: list[str], duration: float,
+                     temporary: Path, output_path: Path, data_dir: Path, reservation: SpaceReservation,
+                     deadline: float, timeout: int) -> tuple[int, str, float]:
+    chunks: queue.Queue[str | None] = queue.Queue()
+    if process.stderr:
+        threading.Thread(target=read_process_stream, args=(process.stderr, chunks), daemon=True).start()
+    stderr_tail = ""
+    line_buffer = ""
+    next_check = time.monotonic() + 5
+    while True:
+        if time.monotonic() >= next_check:
+            check_space(output_path, data_dir, reservation=reservation, staged=temporary)
+            next_check = time.monotonic() + 5
+        if deadline and time.time() > deadline and process.poll() is None:
+            _stop_process(process)
+            raise subprocess.TimeoutExpired(command, timeout)
+        try:
+            chunk = chunks.get(timeout=0.5)
+        except queue.Empty:
+            if process.poll() is not None:
+                break
+            continue
+        if chunk is None:
+            if process.poll() is not None:
+                break
+            continue
+        stderr_tail = append_tail(stderr_tail, chunk)
+        if chunk in {"\r", "\n"}:
+            line = line_buffer.strip()
+            line_buffer = ""
+            if not line:
+                set_transcode_job(job_id, stderr_tail=stderr_tail)
+                continue
+            progress_fields = parse_ffmpeg_progress_line(line, duration)
+            if progress_fields.get("duration"):
+                duration = float(progress_fields["duration"])
+            update_fields = {"stderr_tail": stderr_tail, "last_progress_line": line}
+            update_fields.update(progress_fields)
+            if progress_fields:
+                temp_job = {**job, **update_fields}
+                update_fields["message"] = transcode_progress_message(temp_job)
+            set_transcode_job(job_id, **update_fields)
+        else:
+            line_buffer += chunk
+    if line_buffer.strip():
+        line = line_buffer.strip()
+        progress_fields = parse_ffmpeg_progress_line(line, duration)
+        update_fields = {"stderr_tail": stderr_tail, "last_progress_line": line}
+        update_fields.update(progress_fields)
+        if progress_fields:
+            temp_job = {**job, **update_fields}
+            update_fields["message"] = transcode_progress_message(temp_job)
+        set_transcode_job(job_id, **update_fields)
+    returncode = process.wait()
+    return returncode, stderr_tail, duration
+
+
+def _retry_without_nvdec(command: list[str], job: dict[str, Any], stderr: str) -> list[str] | None:
+    options = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    if job.get("ffmpeg_custom_enabled") or command[4:8] != options:
+        return None
+    # A change of input properties mid-stream may require filters that cannot accept CUDA frames.
+    reason = stderr.lower()
+    if not any(text in reason for text in (
+        "error reinitializing filters", "failed setup for format cuda", "no device available for decoder",
+        "failed to configure output pad", "failed to initialise nvdec", "hardware is lacking required capabilities",
+    )):
+        return None
+    return command[:4] + command[8:]
+
+
 def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandler) -> None:
     callback_payload: dict[str, Any] = {}
     process = None
@@ -517,68 +588,35 @@ def run_transcode_job_background(job_id: str, on_local_result: LocalResultHandle
         command = stage_command(
             transcode_ffmpeg_command({**job, "output_path": str(temporary)}), temporary, output_path,
         )
-        set_transcode_job(job_id, command=command, duration=duration, estimated_bytes=reservation.estimate, message="ffmpeg 已启动")
         timeout = int(os.getenv("TRANSCODE_TIMEOUT_SECONDS", "43200"))
-        # Serialize the last cancellation check with spawning and registering the child.
-        with transcode_jobs_lock:
-            if transcode_jobs[job_id]["status"] != "running":
-                return
-            process = _launch_ffmpeg(command)
-            _transcode_processes[job_id] = process
-        chunks: queue.Queue[str | None] = queue.Queue()
-        if process.stderr:
-            threading.Thread(target=read_process_stream, args=(process.stderr, chunks), daemon=True).start()
-        stderr_tail = ""
-        line_buffer = ""
         deadline = time.time() + timeout if timeout > 0 else 0
-        next_check = time.monotonic() + 5
+        set_transcode_job(job_id, command=command, duration=duration, estimated_bytes=reservation.estimate, message="ffmpeg 已启动")
         while True:
-            if time.monotonic() >= next_check:
-                check_space(output_path, data_dir, reservation=reservation, staged=temporary)
-                next_check = time.monotonic() + 5
-            if deadline and time.time() > deadline and process.poll() is None:
-                _stop_process(process)
-                raise subprocess.TimeoutExpired(command, timeout)
-            try:
-                chunk = chunks.get(timeout=0.5)
-            except queue.Empty:
-                if process.poll() is not None:
-                    break
-                continue
-            if chunk is None:
-                if process.poll() is not None:
-                    break
-                continue
-            stderr_tail = append_tail(stderr_tail, chunk)
-            if chunk in {"\r", "\n"}:
-                line = line_buffer.strip()
-                line_buffer = ""
-                if not line:
-                    set_transcode_job(job_id, stderr_tail=stderr_tail)
-                    continue
-                progress_fields = parse_ffmpeg_progress_line(line, duration)
-                if progress_fields.get("duration"):
-                    duration = float(progress_fields["duration"])
-                update_fields = {"stderr_tail": stderr_tail, "last_progress_line": line}
-                update_fields.update(progress_fields)
-                if progress_fields:
-                    temp_job = {**job, **update_fields}
-                    update_fields["message"] = transcode_progress_message(temp_job)
-                set_transcode_job(job_id, **update_fields)
-            else:
-                line_buffer += chunk
-        if line_buffer.strip():
-            line = line_buffer.strip()
-            progress_fields = parse_ffmpeg_progress_line(line, duration)
-            update_fields = {"stderr_tail": stderr_tail, "last_progress_line": line}
-            update_fields.update(progress_fields)
-            if progress_fields:
-                temp_job = {**job, **update_fields}
-                update_fields["message"] = transcode_progress_message(temp_job)
-            set_transcode_job(job_id, **update_fields)
-        returncode = process.wait()
-        if transcode_job_snapshot(job_id)["status"] in {"cancelling", "cancelled"}:
-            return
+            # Serialize the last cancellation check with spawning and registering the child.
+            with transcode_jobs_lock:
+                if transcode_jobs[job_id]["status"] != "running":
+                    return
+                if os.path.lexists(temporary):
+                    raise FileExistsError("转码临时路径已存在，未覆盖")
+                process = _launch_ffmpeg(command)
+                _transcode_processes[job_id] = process
+            returncode, stderr_tail, duration = _monitor_encoder(
+                job_id, job, process, command, duration, temporary, output_path, data_dir, reservation, deadline, timeout,
+            )
+            if transcode_job_snapshot(job_id)["status"] in {"cancelling", "cancelled"}:
+                return
+            fallback = _retry_without_nvdec(command, job, stderr_tail) if returncode else None
+            if not fallback:
+                break
+            # Only discard the current attempt's private, unpublished scratch file, after FFmpeg has exited.
+            if os.path.lexists(temporary):
+                if temporary.is_symlink() or not temporary.is_file() or temporary.stat().st_nlink != 1:
+                    raise ValueError("临时文件状态异常，无法重试解码")
+                temporary.unlink()
+            command = fallback
+            job = set_transcode_job(job_id, command=command, decode_fallback=True, progress=0, frame=0,
+                                    processed_seconds=0, progress_percent=0, fps=0, speed="", stderr_tail="",
+                                    message="当前视频不支持显卡解码，改用软件解码，保留原编码设置")
         if returncode != 0:
             message = f"ffmpeg 退出码 {returncode}"
             job = set_transcode_job(
