@@ -136,6 +136,7 @@ class JellyfinRepair:
         expected_path = normalize_media_path(str(video_path))
         params = {
             "Recursive": "true",
+            "CollapseBoxSetItems": "false",
             "IncludeItemTypes": "Movie,Video,Episode",
             "SearchTerm": av_id,
             "Limit": "20",

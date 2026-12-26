@@ -11,6 +11,7 @@ from typing import Any, Callable
 from fastapi import HTTPException
 
 from ..dependencies import ControllerServices
+from ..jellyfin.library import refresh_subtitle_item
 from ..worker_binding import matches_node
 from ..worker_results import guarded_activation
 from ..path_mapping import rewrite_backend_path_to_console
@@ -467,6 +468,7 @@ class MediaActivation:
                     lookup = partial(lookup, device=device)
             if repairs.repair_in_progress(task):
                 result = repairs.poll_repair(post, task, lookup, self.validate_subtitle_output)
+                self._refresh_repaired_subtitle(result)
                 results.append({"task_id": task_id, "status": result["status"], "subtitle_job_id": job_id, "translation_only": True})
                 continue
             try:
@@ -517,4 +519,21 @@ class MediaActivation:
         return {"checked": len(tasks), "results": results}
 
     def finish_postprocess_subtitle_repair(self, task: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
-        return repairs.complete_job(self.services.postprocess(), task, job, self.validate_subtitle_output)
+        result = repairs.complete_job(self.services.postprocess(), task, job, self.validate_subtitle_output)
+        self._refresh_repaired_subtitle(result)
+        return result
+
+    def _refresh_repaired_subtitle(self, result: dict[str, Any]) -> None:
+        task = result.get("task")
+        if not task or not result.get("subtitle_path") or task["data"].get("instant_play"):
+            return
+        config = self.services.system_settings().get().get("jellyfin", {})
+        if not isinstance(config, dict):
+            return
+        refresh = refresh_subtitle_item(config, task["av_id"], task["output_path"])
+        if refresh["status"] != "skipped":
+            self.services.postprocess().add_event(
+                task["id"], "warning" if refresh["status"] == "error" else "info", "subtitle_item_refresh",
+                "字幕已补做，Jellyfin 条目刷新失败" if refresh["status"] == "error" else "已通知 Jellyfin 重新读取字幕",
+                refresh,
+            )

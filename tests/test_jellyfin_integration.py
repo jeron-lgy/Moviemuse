@@ -119,6 +119,39 @@ class JellyfinIntegrationTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 find_jellyfin_matches("ABC-123", "", config, raise_errors=True)
 
+    def test_subtitle_refresh_expands_collections_and_only_refreshes_the_exact_product(self):
+        from app.controller.jellyfin.library import refresh_subtitle_item
+        calls = []
+        def respond(request):
+            calls.append(request)
+            if request.method == "GET":
+                self.assertEqual(request.url.params.get("CollapseBoxSetItems"), "false")
+                self.assertEqual(request.url.params["ParentId"], "films")
+                return httpx.Response(200, json={"Items": [
+                    {"Id": "seed", "Path": "/seed/A.mkv"}, {"Id": "product", "Path": "/output/A.mkv"},
+                ]})
+            return httpx.Response(204)
+        config = {"url": "http://jf", "api_key": "test", "library_id": "films"}
+        with patch.object(httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(respond))):
+            result = refresh_subtitle_item(config, "A", "/output/A.mkv")
+        self.assertEqual(result, {"status": "ok", "item_id": "product"})
+        self.assertEqual([r.url.path for r in calls], ["/Items", "/Items/product/Refresh"])
+        self.assertEqual(calls[1].url.params["replaceAllMetadata"], "false")
+        self.assertEqual(calls[1].url.params["replaceAllImages"], "false")
+
+    def test_subtitle_refresh_never_selects_a_different_path_for_the_same_number(self):
+        from app.controller.jellyfin.library import refresh_subtitle_item
+        calls = []
+        def respond(request):
+            calls.append(request.url.path)
+            if request.method == "GET":
+                return httpx.Response(200, json={"Items": [{"Id": "other", "Path": "/seed/A.mkv"}]})
+            return httpx.Response(204)
+        with patch.object(httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(respond))):
+            result = refresh_subtitle_item({"url": "http://jf", "api_key": "test"}, "A", "/output/A.mkv")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(calls, ["/Items", "/Items", "/Library/Media/Updated"])
+
     def test_jellyfin_requests_use_mediabrowser_authorization(self) -> None:
         config = {"url": "http://jf", "api_key": " test-key ", "username": "tester", "library_id": "lib"}
         routes = {

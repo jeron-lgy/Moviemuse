@@ -145,7 +145,7 @@ def check_standard(av, services, state):
         if not library_scope(folders):
             raise HTTPException(409, "标准库目录范围异常")
         if client.get("/Items", params={"SearchTerm": av, "Recursive": "true", "Limit": 1,
-                "IncludeItemTypes": "Movie,Video,Episode"}).raise_for_status().json()["TotalRecordCount"]:
+                "IncludeItemTypes": "Movie,Video,Episode", "CollapseBoxSetItems": "false"}).raise_for_status().json()["TotalRecordCount"]:
             raise HTTPException(409, "Jellyfin 已有同番号，未下载")
     return config
 

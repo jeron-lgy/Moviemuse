@@ -77,6 +77,18 @@ class SubtitleRepairTests(unittest.TestCase):
         self.activation.validate_video_output.assert_not_called()
         self.activation.refresh_jellyfin_library.assert_not_called()
 
+    def test_successful_repair_refreshes_one_item_only_once_and_keeps_subtitle_on_refresh_error(self):
+        self.activation.services.system_settings.return_value.get.return_value = {"jellyfin": {"url": "http://jf"}}
+        self.retry()
+        with patch("app.controller.postprocessing.activation.refresh_subtitle_item", return_value={"status": "error"}) as notify:
+            self.poll()
+            row = self.poll()
+        notify.assert_called_once_with({"url": "http://jf"}, self.av_id, str(self.video))
+        self.assertEqual(row["status"], "completed")
+        self.assertFalse(row["error_code"])
+        self.assertEqual(self.destination.read_bytes(), self.output.read_bytes())
+        self.activation.refresh_jellyfin_library.assert_not_called()
+
     def test_repair_obeys_worker_limit_without_changing_completed_video(self):
         self.post.update_settings({"max_concurrency": 1})
         self.post.create_task(av_id="other", task_type="subscription", status="transcoding")

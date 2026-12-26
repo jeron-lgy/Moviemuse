@@ -19,7 +19,7 @@ class JellyfinPlayback:
     def lookup(self, expected_id: str = "") -> dict | None:
         # Search across libraries so a monitored seeding path cannot pass as a second copy.
         data = self.client.get("/Items", params={
-            "Recursive": "true", "IncludeItemTypes": "Movie,Video,Episode",
+            "Recursive": "true", "CollapseBoxSetItems": "false", "IncludeItemTypes": "Movie,Video,Episode",
             "SearchTerm": self.number, "Limit": 2, "UserId": self.user_id,
             "Fields": "Path,MediaSources,MediaStreams", "EnableUserData": "true",
         }).raise_for_status().json()

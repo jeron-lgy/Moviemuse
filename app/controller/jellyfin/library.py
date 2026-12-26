@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from ..media_paths import normalize_media_path
+from .playback import JellyfinPlayback
 
 
 def jellyfin_auth_headers(config: dict[str, Any]) -> dict[str, str]:
@@ -41,6 +42,39 @@ def refresh_jellyfin_library(config: dict[str, Any]) -> dict[str, Any]:
         return {"status": "ok", "message": "Jellyfin 媒体库刷新已触发"}
     except Exception as exc:
         return {"status": "error", "message": str(exc)}
+
+
+def refresh_subtitle_item(config: dict[str, Any], number: str, video: str) -> dict[str, str]:
+    """Promote newly published sidecars without rescanning unrelated libraries."""
+    base = str(config.get("url") or "").strip().rstrip("/")
+    headers = jellyfin_auth_headers(config)
+    if os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1" or not (base and headers and number and video):
+        return {"status": "skipped"}
+    params = {
+        "Recursive": "true", "CollapseBoxSetItems": "false", "IncludeItemTypes": "Movie,Video,Episode",
+        "Fields": "Path", "EnableImages": "false", "EnableUserData": "false",
+    }
+    if config.get("library_id"):
+        params["ParentId"] = str(config["library_id"])
+    try:
+        with httpx.Client(base_url=base, headers=headers, timeout=12) as client:
+            playback = JellyfinPlayback(client, number, video, "")
+            for query in ({"SearchTerm": number, "Limit": 40},
+                          {"SortBy": "DateCreated", "SortOrder": "Descending", "Limit": 100}):
+                payload = client.get("/Items", params={**params, **query}).raise_for_status().json()
+                ids = {item["Id"] for item in payload["Items"] if item.get("Id") and item.get("Path") == video}
+                if len(ids) > 1:
+                    raise ValueError("成品路径匹配了多个 Jellyfin 条目")
+                if ids:
+                    item_id = ids.pop()
+                    if not re.fullmatch(r"[a-zA-Z0-9_-]+", item_id):
+                        raise ValueError("无效的 Jellyfin 条目 ID")
+                    playback.notify(item_id)
+                    return {"status": "ok", "item_id": item_id}
+            playback.notify()
+            return {"status": "ok", "method": "path"}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return {"status": "error", "message": jellyfin_lookup_error_message(exc)}
 
 
 def jellyfin_lookup_error_message(exc: Exception) -> str:
@@ -80,6 +114,7 @@ def find_jellyfin_matches(
                 path = f"/Users/{user_id}/Items" if user_id else "/Items"
                 params = {
                     "Recursive": "true",
+                    "CollapseBoxSetItems": "false",
                     "IncludeItemTypes": "Movie,Video,Episode",
                     "SearchTerm": term,
                     "Limit": "20",

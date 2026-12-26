@@ -28,7 +28,7 @@ def _digest(row):
 
 def _items(client, uid, **query):
     response = client.get("/Items", params=dict(UserId=uid, Recursive="true", Fields="Path,MediaSources",
-        IncludeItemTypes="Movie,Video,Episode", Limit=80, **query)).raise_for_status().json()
+        IncludeItemTypes="Movie,Video,Episode", CollapseBoxSetItems="false", Limit=80, **query)).raise_for_status().json()
     items = response["Items"]
     if len(items) != response["TotalRecordCount"]:
         raise ValueError("匹配结果不完整")
