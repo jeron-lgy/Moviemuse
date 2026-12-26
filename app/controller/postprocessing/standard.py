@@ -58,9 +58,7 @@ def source_proof(path, expected=None):
 def source_changed(path, record):
     # Cache migration changes identity. ctime also catches same-size edits with restored mtime.
     return (record["identity"] != file_identity(path)
-            or record.get("source_ctime") != path.lstat().st_ctime_ns
-            # A tiny file can be overwritten within one filesystem clock tick.
-            or (record["identity"]["size"] <= 65536 and output_digest(path) != record["sha256"]))
+            or record.get("source_ctime") != path.lstat().st_ctime_ns)
 
 
 def plan(slot, job):
@@ -142,7 +140,10 @@ def refresh(slot, record, *, full=False, change=None, settled=False):
         folder_disk = storage_location(slot.target.parent)
         video_disk = storage_location(slot.target)
         if folder_disk and video_disk and folder_disk != video_disk:
-            folder_changed = False
+            # A small rewrite can complete within the same filesystem tick.
+            # Recheck only on an ambiguous directory move. The switch verifies all sizes.
+            folder_changed = (updated["identity"]["size"] <= 65536
+                              and output_digest(slot.source) != record["sha256"])
     if full or source_changed(slot.source, record) or folder_changed:
         updated.update(source_proof(slot.source, record["sha256"]))
         _check(slot.source, updated["identity"], 1 if settled or record.get("upgrade") else 2)

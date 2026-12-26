@@ -123,7 +123,16 @@ def merge(db, folder, links):
         for key, value in settings.items():
             db.execute(f"INSERT OR REPLACE INTO {table}(key,value,updated_at) VALUES (?,?,?)",
                        (key, json.dumps(value), now))
+    findings = {}
+    for key, row in db.execute("SELECT id,data FROM main.subscription_av"):
+        current = json.loads(row)
+        if key in review or (current.get("jellyfin_item_id") and not valid(current)):
+            findings[key] = dict(item=current["jellyfin_item_id"], path=current.get("jellyfin_path"),
+                                 checked=current.get("library_checked_at"),
+                                 reason="存在两个有效播放版本，请核对" if key in review else "迁移时未匹配原播放条目，请核对")
     counts["review"] = len(review)
+    counts["unmatched"] = len(findings) - len(review)
+    (folder / "migration-findings.json").write_text(json.dumps(findings, ensure_ascii=False), encoding="utf-8")
     (folder / "review.json").write_text(json.dumps(review, ensure_ascii=False), encoding="utf-8")
     return counts
 

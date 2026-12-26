@@ -68,6 +68,18 @@ print(json.dumps([bool(standard_queue), len([x for x in routes if '/standard/' i
         queue.maintenance.tick.assert_not_called()
         self.assertTrue(resident.automatic())
 
+    def test_migration_review_lasts_only_until_an_explicit_recheck(self):
+        trial.ROOT.mkdir()
+        row = dict(id="TEST-123", jellyfin_item_id="old", jellyfin_path="/old.mp4",
+                   library_status="in_library", library_checked_at=10)
+        (trial.ROOT / "migration-findings.json").write_text(json.dumps(
+            {row["id"]: dict(item="old", path="/old.mp4", checked=10, reason="verify")}))
+        trial.subscription_view(Mock(), [row])
+        self.assertEqual(row["presentation"]["key"], "review")
+        row["library_checked_at"] += 1
+        trial.subscription_view(Mock(), [row])
+        self.assertEqual(row["presentation"]["key"], "library")
+
     def test_pause_survives_upgrades(self):
         WorkerRuntimeControl(self.root).set_enabled(False)
         after = WorkerRuntimeControl(self.root)

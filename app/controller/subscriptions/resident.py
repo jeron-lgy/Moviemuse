@@ -167,6 +167,8 @@ def view(services, records, state):
     by_av = {j["av"]: j for j in current}
     eligible = enrolled(history)
     auto = automatic()
+    pending = trial.ROOT / "migration-findings.json"
+    findings = json.loads(pending.read_bytes()) if pending.is_file() else {}
     for row in records:
         job = by_av.get(row["id"])
         row["standard_available"] = not job and trial.existing_allowed(row, state, eligible)
@@ -181,8 +183,13 @@ def view(services, records, state):
                     row["download_status"] = "downloading"
             if job["phase"] == "held":
                 row.update(download_status="error", needs_attention=True, standard_resume=job.get("resume") in RESUMABLE)
-        present_subscription(row, job or latest.get(row["id"]), enrolled=row["id"] in eligible,
-                             finding=current_finding(row))
+        finding = current_finding(row)
+        prior = findings.get(row["id"])
+        if (not finding and prior and prior["item"] == row.get("jellyfin_item_id")
+                and prior.get("path") == row.get("jellyfin_path")
+                and prior.get("checked") == row.get("library_checked_at")):
+            finding = dict(tier="E", reason=prior["reason"])
+        present_subscription(row, job or latest.get(row["id"]), enrolled=row["id"] in eligible, finding=finding)
     held = sum(j["phase"] == "held" for j in current)
     label = "自动订阅已开启" if auto else "自动订阅已暂停"
     waiting = sum(r["standard_available"] and r["id"] in eligible for r in records)
