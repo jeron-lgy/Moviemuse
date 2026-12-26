@@ -102,9 +102,15 @@ class ComputeBoundaryTests(TestCase):
         }
         transcode.transcode_jobs["j1"] = job
         local = Mock()
+
         def command(staged):
-            Path(staged["output_path"]).write_bytes(b"x" * 4096)
             return ["ffmpeg", staged["output_path"]]
+
+        def launch(args):
+            # An encoder creates the file only after the pre-launch collision check.
+            with Path(args[-1]).open("xb") as stream:
+                stream.write(b"x" * 4096)
+            return process
 
         probe = {"format": {"duration": "10"}, "streams": [{"codec_type": "video", "width": 128, "height": 96}]}
         process = Mock(stderr=io.BytesIO(b""))
@@ -115,7 +121,7 @@ class ComputeBoundaryTests(TestCase):
             patch.object(transcode, "transcode_ffmpeg_command", side_effect=command),
             patch.object(transcode, "run_ffprobe", return_value=probe),
             patch.object(transcode, "copy_transcode_output_timestamps", return_value={}),
-            patch.object(transcode, "_launch_ffmpeg", return_value=process),
+            patch.object(transcode, "_launch_ffmpeg", side_effect=launch),
             patch.object(transcode.httpx, "Client") as transport,
         ):
             transcode.run_transcode_job_background("j1", local)
