@@ -22,7 +22,7 @@ from .repairs import RETRYABLE_ERRORS, needs_recognition
 TASK_CENTER_RUNNING_STATUS_KEYS = {"running", "translating"}
 TASK_CENTER_WAITING_STATUS_KEYS = {"queued", "translation_queued"}
 TASK_CENTER_CURRENT_STATUS_KEYS = TASK_CENTER_RUNNING_STATUS_KEYS | TASK_CENTER_WAITING_STATUS_KEYS | {"detached", "failed"}
-TASK_CENTER_HISTORY_STATUS_KEYS = {"completed", "detached", "failed", "cancelled", "paused"}
+TASK_CENTER_HISTORY_STATUS_KEYS = {"completed", "detached", "failed", "cancelled", "paused", "skipped"}
 
 
 def task_center_postprocess_status_key(task: dict[str, Any]) -> str:
@@ -35,6 +35,8 @@ def task_center_postprocess_status_key(task: dict[str, Any]) -> str:
         return "translating"
     if task.get("status") == "ignored" and task.get("error_code") == "user_cancelled":
         return "cancelled"
+    if task.get("status") == "ignored" and task.get("error_code") in {"queue_duplicate", "queue_existing"}:
+        return "skipped"
     if task.get("status") == "cancel_pending":
         return "queued" if task.get("error_code") == "worker_cancel_review" else "running"
     if str(data.get("qb_state") or "") == "missingFiles":
@@ -105,7 +107,7 @@ def task_center_item(source_type: str, raw: dict[str, Any]) -> dict[str, Any]:
     else:
         status_key = task_center_postprocess_status_key(raw)
         active = status not in TERMINAL_TASK_STATUSES
-        can_retry = not active and not raw.get("retry_blocked") and (
+        can_retry = not active and status_key != "skipped" and not raw.get("retry_blocked") and (
             status != "completed" or bool(RETRYABLE_ERRORS.intersection(str(raw.get("error_code") or "").split(";")))
         )
         try:
@@ -159,7 +161,6 @@ class TaskCenter:
             "downloading",
         }
         transcode_waiting_statuses = {"waiting_worker", "ready_to_run", "created"}
-        transcode_failed_statuses = {"failed", "ignored", "conflict", "expired"}
         return {
             "tasks": tasks,
             "qb_torrents": qb_rows,
@@ -170,7 +171,7 @@ class TaskCenter:
             "ready_count": ready_count,
             "transcode_waiting_count": sum(1 for task in tasks if str(task.get("status") or "") in transcode_waiting_statuses),
             "transcode_running_count": sum(1 for task in tasks if str(task.get("status") or "") in transcode_running_statuses),
-            "transcode_failed_count": sum(1 for task in tasks if str(task.get("status") or "") in transcode_failed_statuses),
+            "transcode_failed_count": sum(task_center_postprocess_status_key(task) == "failed" for task in tasks),
             "transcode_completed_count": sum(1 for task in tasks if str(task.get("status") or "") == "completed"),
         }
 

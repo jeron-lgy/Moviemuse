@@ -1001,7 +1001,7 @@ function adaptPostprocessJob(task, statusKey, canRetry) {
     title: phase === 'subtitle' ? `${avId} · 生成字幕` : phase === 'transcode' ? `${avId} · 转码` : avId,
     path: displayPath,
     statusKey,
-    statusLabel: task.automation_held ? '已暂停' : task.dispatch_blocked ? '同番号待核对' : task.error_code === 'worker_cancel_review' ? '待核对停止' : postprocessStatusLabel(task.status, phase, statusKey, qbIssue),
+    statusLabel: task.automation_held ? '已暂停' : task.dispatch_blocked ? '同番号待核对' : task.error_code === 'worker_cancel_review' ? '待核对停止' : postprocessStatusLabel(task.status, phase, statusKey, qbIssue, task.error_code),
     progressTone: postprocessProgressTone(task.status, statusKey, qbIssue),
     createdLabel: formatTime(task.created_at),
     createdAt: task.created_at,
@@ -1010,7 +1010,8 @@ function adaptPostprocessJob(task, statusKey, canRetry) {
     modelLabel: `${task.target_codec || postprocessSettings.target_codec || 'av1'} / ${task.task_type || '后处理'}`,
     ...progressInfo,
     repairingSubtitle,
-    progressDetail: (task.automation_held && '早于自动处理起始时间，已保留原记录。')
+    progressDetail: (statusKey === 'skipped' && task.error_message)
+      || (task.automation_held && '早于自动处理起始时间，已保留原记录。')
       || (task.before_automation_start && (task.error_message || '早于自动处理起始时间，已暂停重试。'))
       || (task.dispatch_blocked && '同番号有多条任务，已暂停派发。请核对来源和文件路径。')
       || (task.retry_blocked && '同番号已有待处理任务，暂时无法重试。请先核对任务来源和文件路径。')
@@ -1146,7 +1147,8 @@ function postprocessPhase(status) {
   return 'postprocess'
 }
 
-function postprocessStatusLabel(status, phase, statusKey, qbIssue = null) {
+function postprocessStatusLabel(status, phase, statusKey, qbIssue = null, errorCode = '') {
+  if (statusKey === 'skipped') return errorCode === 'queue_existing' ? '已复用成品' : '已保留其他版本'
   if (status === 'cancel_pending') return '等待取消确认'
   if (qbIssue) return qbIssue.label
   if (String(status || '') === 'dispatching') return '派发中'
@@ -1207,6 +1209,7 @@ function progressTone(statusKey) {
 }
 
 function postprocessProgressTone(status, statusKey, qbIssue = null) {
+  if (statusKey === 'skipped') return 'idle'
   if (qbIssue) return qbIssue.statusKey === 'detached' ? 'detached' : 'failed'
   if (String(status || '') === 'created') return 'idle'
   return progressTone(statusKey)

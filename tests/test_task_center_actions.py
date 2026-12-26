@@ -184,6 +184,17 @@ class TaskCenterTests(unittest.TestCase):
         self.assertEqual(self.post.get_task(task_id)["status"], "sent_to_worker")
         self.dispatch.assert_not_called()
 
+    def test_verified_existing_and_duplicate_downloads_are_history_not_failures(self):
+        self.worker.subtitle_jobs.return_value = {"jobs": []}
+        for code in ("queue_duplicate", "queue_existing"):
+            self.post.update_task(self.task(code), status="ignored", error_code=code)
+        self.post.update_task(self.task("unverified"), status="ignored", error_code="protected_check_failed")
+        self.assertEqual(self.center.api_task_center()["counts"]["failed"], 1)
+        history = self.center.api_task_center(scope="history")["items"]
+        skipped = [item for item in history if item["status_key"] == "skipped"]
+        self.assertEqual(len(skipped), 2)
+        self.assertFalse(any(item["can_run"] or item["can_retry"] for item in skipped))
+
     def test_current_history_and_status_filters_use_same_latest_attempt(self):
         self.worker.subtitle_jobs.return_value = {"jobs": [
             {"id": "old", "video_path": "A.mp4", "status": "completed", "updated_at": 1},
