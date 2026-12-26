@@ -127,15 +127,29 @@ class MediaActivation:
             product_path = str(validation.get("path") or chosen_output)
             if proof and Path(product_path) != proof.path:
                 return require_review(post, post.get_task(task_id), ValueError("校验路径与派发记录不一致"))
+            needs_job = (bool(settings_payload.get("auto_subtitle_enabled")) and bool(task.get("needs_subtitle"))
+                         and not subtitle_path and not subtitle_failure)
+            # A pause drains accepted jobs. Subtitle recognition is a separate Worker job.
+            if (needs_job and proof and proof.attempt
+                    and self.task_dispatch.compute.status().get("compute_enabled") is False):
+                if problem := check_product(product_path):
+                    return problem
+                if not post.update_task(task_id, expected_status="transcode_validating", status="waiting_worker",
+                                        output_path=product_path, error_code="", error_message="",
+                                        data={"transcode_validation": validation, "pending_subtitle_for": proof.attempt}):
+                    return {"status": "ignored", "reason": "status_changed"}
+                post.add_event(task_id, "info", "subtitle_deferred", "转码校验通过，算力端恢复接单后继续字幕")
+                return {"task_id": task_id, "status": "waiting_worker", "reason": "worker_paused"}
             if not subtitle_path and not task_data.get("instant_play"):
                 metadata_sidecars = self.media_products.record_postprocess_metadata_sidecars(
                     task_id, task, product_path, keep_source=keep_qb_source,
                 )
-            if bool(settings_payload.get("auto_subtitle_enabled")) and bool(task.get("needs_subtitle")) and not subtitle_path and not subtitle_failure:
+            if needs_job:
                 if problem := check_product(product_path):
                     return problem
                 if not post.update_task(task_id, expected_status="transcode_validating", status="transcode_done",
                                         output_path=product_path, data={"transcode_validation": validation,
+                                                                        "pending_subtitle_for": "",
                                                                         "metadata_sidecars": metadata_sidecars}):
                     return {"status": "ignored", "reason": "status_changed"}
                 post.add_event(task_id, "info", "transcode_done", "转码校验通过，继续派发字幕任务", {"output_path": product_path})

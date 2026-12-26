@@ -179,7 +179,11 @@ class TaskRecovery:
                 continue
             if local_step_active(task_id) or (not startup and task["updated_at"] > cutoff):
                 continue
-            if task["status"] == "dispatching" and transcode_attempt(task):
+            if task["status"] == "dispatching" and data.get("pending_subtitle_for"):
+                if post.update_task(task_id, **_guard(task), status="waiting_worker", error_code="", error_message=""):
+                    post.add_event(task_id, "info", "subtitle_deferred", "重新核对转码成品后继续字幕")
+                continue
+            elif task["status"] == "dispatching" and transcode_attempt(task):
                 fields = dict(status="sent_to_worker", error_code="worker_ack_pending", error_message="处理恢复中，等待核对派发结果")
             elif (task_ids is not None and task["status"] == "dispatching" and not data.get("worker_payload")
                   and task["output_path"] and not os.path.lexists(Path(task["output_path"]).parent)):

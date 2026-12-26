@@ -37,6 +37,58 @@ class ControllerWorkflowTests(unittest.TestCase):
         post.set_automation_since(2_000_000_000)
         return post
 
+    def _pause_after_transcode(self):
+        from hashlib import sha256
+        from app.controller.worker_results import guarded_activation
+        from app.shared.transcode_output import file_identity
+
+        post = self.main.get_postprocess_service()
+        post.update_settings({"auto_transcode_enabled": True, "auto_subtitle_enabled": True})
+        source = Path(os.environ["MEDIA_DIRS"]) / "source.mp4"
+        source.write_bytes(b"original")
+        product = source.with_name("product.mp4")
+        product.write_bytes(b"encoded")
+        key = post.create_task(av_id="TEST-561", task_type="subscription", status="worker_done",
+                               target_codec="av1", needs_subtitle=True)["id"]
+        receipt = {"task_id": key, "job_id": "job", "worker_id": "device", "status": "worker_done",
+                   "output_sha256": sha256(product.read_bytes()).hexdigest()}
+        post.update_task(key, input_path=str(source), output_path=str(product),
+                         data={"worker_id": "device", "worker_job_id": "job", "worker_done": receipt,
+                               "resume_input": file_identity(source), "queue_resumed_at": 2_000_000_001})
+        self.enterContext(patch.object(self.main, "validate_video_output", return_value={"ok": True, "path": str(product)}))
+        status = self.enterContext(patch.object(self.main, "subtitle_backend_status",
+                                               return_value={"online": True, "compute_enabled": False}))
+        submit = self.enterContext(patch.object(self.main, "submit_subtitle_job_for_path", return_value={"id": "sub"}))
+        result = guarded_activation(post, self.main.validate_and_activate_postprocess_task, key, output_path=str(product))
+        self.assertEqual(result["status"], "waiting_worker")
+        self.assertEqual(post.active_worker_count(), 0)
+        self.assertEqual(post.get_task(key)["data"]["pending_subtitle_for"], "job")
+        submit.assert_not_called()
+        status.return_value["compute_enabled"] = True
+        return post, key, product, submit, receipt
+
+    def test_resume_after_paused_transcode_only_dispatches_subtitles(self):
+        post, key, product, submit, receipt = self._pause_after_transcode()
+        claimed = self.main.task_queue.claim_postprocess_task_for_dispatch(post.get_task(key), 1)
+        self.assertEqual(claimed["data"]["worker_done"], receipt)
+        self.main.task_recovery._recover_interrupted(startup=True)
+        self.assertEqual(post.get_task(key)["status"], "waiting_worker")
+        with patch.object(self.main, "create_transcode_job") as encode:
+            result = self.main.task_queue.api_run_postprocess_task(key)
+        self.assertEqual(result["status"], "subtitle_processing")
+        submit.assert_called_once_with(str(product))
+        encode.assert_not_called()
+        data = post.get_task(key)["data"]
+        self.assertEqual(data["worker_done"], receipt)
+        self.assertFalse(data["pending_subtitle_for"])
+
+    def test_paused_transcode_rechecks_file_before_dispatching_subtitles(self):
+        post, key, product, submit, _ = self._pause_after_transcode()
+        product.write_bytes(b"altered")
+        self.main.task_queue.api_run_postprocess_task(key)
+        submit.assert_not_called()
+        self.assertEqual(post.get_task(key)["error_code"], "worker_output_unconfirmed")
+
     def test_initialization_serializes_failed_product_import_with_active_writers(self):
         from app.controller import postprocess_service as storage
         post = self._cutover()

@@ -220,14 +220,20 @@ class TaskQueue:
             return None
         if task.get("status") not in RUNNABLE_POSTPROCESS_STATUSES:
             return None
+        # Keep the original receipt when only the subtitle stage remains.
+        attempt = {"dispatch_attempt": uuid4().hex}
+        if not (task.get("data") or {}).get("pending_subtitle_for"):
+            attempt.update({
+                "worker_job_id": "", "worker_result": {}, "worker_done": {}, "worker_payload": {},
+                "worker_sync": {}, "subtitle_job_id": "", "subtitle_status": {}, "worker_id": "",
+                "worker_endpoint": "", "worker_protocol": None, "source_identity": {},
+                "subtitle_worker_id": "", "subtitle_worker_endpoint": "",
+            })
         claimed = self.services.postprocess().update_task(
             task_id, expected_status=task["status"], expected_updated_at=task.get("updated_at"),
             guard_dispatch=True, worker_limit=worker_limit, overlap_subtitles=overlap_subtitles,
             status=DISPATCHING_POSTPROCESS_STATUS if worker_limit else "version_validating",
-            error_code="", error_message="",
-            data={"dispatch_attempt": uuid4().hex, "worker_job_id": "", "worker_result": {}, "worker_done": {}, "worker_payload": {},
-                  "worker_sync": {}, "subtitle_job_id": "", "subtitle_status": {}, "worker_id": "", "worker_endpoint": "", "worker_protocol": None,
-                  "source_identity": {}, "subtitle_worker_id": "", "subtitle_worker_endpoint": ""},
+            error_code="", error_message="", data=attempt,
         )
         if claimed:
             self.services.postprocess().add_event(task_id, "info", "task_dispatch_claimed", "后处理任务已进入派发保护状态")
@@ -456,6 +462,7 @@ class TaskQueue:
         available_slots = max(0, max_concurrency - active_count)
         overlap = (active_count <= max_concurrency and len(worker_candidates) > available_slots
                    and not (worker_candidates[available_slots].get("data") or {}).get("queue_subtitle_target")
+                   and not (worker_candidates[available_slots].get("data") or {}).get("pending_subtitle_for")
                    and can_overlap_subtitles(settings_payload, worker_status) and post.has_resumed_subtitle())
         if overlap:
             available_slots += 1

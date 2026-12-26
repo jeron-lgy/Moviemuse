@@ -762,6 +762,7 @@ class PostprocessService:
                 ).fetchone():
                     return None
                 may_encode = (guard_dispatch and updates.get("status") == "dispatching"
+                              and not current["data"].get("pending_subtitle_for")
                               and not current["data"].get("queue_subtitle_target"))
                 _check_worker_capacity(conn, worker_limit, overlap_subtitles=overlap_subtitles and may_encode)
             cursor = conn.execute(f"UPDATE postprocess_tasks SET {', '.join(assignments)} WHERE {where}", params + where_params)

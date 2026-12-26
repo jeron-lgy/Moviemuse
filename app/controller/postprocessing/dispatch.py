@@ -25,6 +25,7 @@ from ..postprocess_service import PostprocessService, queue_resume_time
 from ..worker_binding import binding
 from ..worker_results import guarded_activation, worker_failure_code, worker_online
 from . import repairs
+from .identity import require_review
 from .media import (
     MediaProducts,
     build_postprocess_original_output_path,
@@ -67,6 +68,8 @@ def record_worker_offline(
     message: str,
 ) -> dict[str, Any] | None:
     task_id = str(task.get("id") or "")
+    if worker_status.get("compute_enabled") is False and worker_online(worker_status):
+        message = "算力端已暂停接单，任务保留在等待队列"
     message = incompatibility(worker_status) or message
     transitioned = (
         str(task.get("status") or "") != "waiting_worker"
@@ -150,6 +153,14 @@ class TaskDispatch:
                 if held:
                     post.add_event(task_id, "warning", "resume_conflict", reason)
                 return {"task_id": task_id, "status": "conflict" if held else "skipped", "reason": reason}
+        pending = (task.get("data") or {}).get("pending_subtitle_for")
+        if pending:
+            data = task["data"]
+            if pending != data.get("worker_job_id") or not (data.get("worker_done") or {}).get("output_sha256"):
+                return require_review(post, task, ValueError("待补字幕的转码回执缺失或已改变"))
+            # Revalidate the original receipt and the complete file before submitting any subtitles.
+            return guarded_activation(post, self.validate_and_activate_postprocess_task, task_id,
+                                      output_path=task["output_path"])
         if bool(settings_payload.get("auto_transcode_enabled")):
             transcode_settings = normalize_transcode_settings_payload({
                 **settings_payload,
