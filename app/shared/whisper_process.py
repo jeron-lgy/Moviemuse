@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import math
 import multiprocessing
 import os
+import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from .ffmpeg import run_ffprobe
+from .runtime import WINDOWS_CREATE_NO_WINDOW
 from .subtitle_service import SubtitleSegment, add_nvidia_dll_dirs, subtitle_word_bounds
 
 
@@ -27,7 +31,58 @@ def load_model(source: str, device: str, compute_type: str, directory: Path | No
     return WhisperModel(source, device=device, compute_type=compute_type, download_root=str(directory) if directory else None)
 
 
-def recognize(model: Any, video: str, language: str | None, progress: Callable[[float, float], None],
+def _audio_duration(probe: dict[str, Any]) -> float:
+    track = next((s for s in probe.get("streams", []) if s.get("codec_type") == "audio"), None)
+    if not track:
+        raise RuntimeError("视频缺少可识别的音轨")
+    container = probe.get("format", {})
+
+    def seconds(value: Any) -> float:
+        try:
+            number = float(value)
+        except (ValueError, TypeError):
+            return 0.0
+        return number if math.isfinite(number) else 0.0
+
+    duration = seconds(track.get("duration"))
+    if duration > 0:
+        # FFmpeg rebases timestamps to the input start. Account for a delayed first sample.
+        start = seconds(track.get("start_time", container.get("start_time")))
+        return duration + start - seconds(container.get("start_time"))
+    return seconds(container.get("duration"))
+
+
+def decode_audio(video: str):
+    """Decode the entire first audio track with FFmpeg before running the Windows model.
+
+    PyAV can return a truncated buffer without reporting an error on some AV1 files.
+    A pipe also ensures that terminating the recognition process closes the decoder's
+    output, without leaving a full-length copy of the audio on disk.
+    """
+    import numpy as np
+
+    expected = _audio_duration(run_ffprobe(Path(video)))
+    args = [
+        os.getenv("FFMPEG_BIN", "ffmpeg"), "-nostdin", "-hide_banner", "-v", "error",
+        "-threads", "1", "-i", video, "-map", "0:a:0", "-ac", "1",
+        "-af", "aresample=16000:async=1:first_pts=0", "-ar", "16000", "-f", "s16le", "pipe:1",
+    ]
+    raw = bytearray()
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=WINDOWS_CREATE_NO_WINDOW) as decoder:
+        while chunk := decoder.stdout.read(1024 * 1024):
+            raw.extend(chunk)
+        if decoder.wait() or not raw or len(raw) % 2:
+            raise RuntimeError("FFmpeg 音频解码失败，未生成字幕")
+    duration = len(raw) / 32000
+    if expected > 0 and abs(duration - expected) > max(2.0, expected * 0.005):
+        raise RuntimeError(f"解码音轨时长不匹配，预期 {expected:.2f} 秒，实际 {duration:.2f} 秒，未生成字幕")
+    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+    samples /= 32768.0
+    return samples
+
+
+def recognize(model: Any, video: Any, language: str | None, progress: Callable[[float, float], None],
               cancelled: Callable[[], bool]) -> tuple[list[SubtitleSegment], float, str | None] | None:
     raw, info = model.transcribe(
         video, language=language, vad_filter=True,
@@ -55,7 +110,7 @@ def _child(pipe, model_args, video, language):
     with pipe:
         try:
             model = load_model(*model_args)
-            result = recognize(model, video, language, lambda *p: pipe.send(("progress", p)), lambda: False)
+            result = recognize(model, decode_audio(video), language, lambda *p: pipe.send(("progress", p)), lambda: False)
             pipe.send(("result", result))
         except Exception as exc:
             pipe.send(("error", str(exc)))

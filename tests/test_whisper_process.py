@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import importlib.util
 import os
+import shutil
+import tempfile
 import unittest
+import wave
+from pathlib import Path
 from unittest import mock
 
 from app.shared import whisper_process as speech
@@ -24,6 +29,42 @@ def fail(pipe, *_args):
 
 
 class WhisperProcessTests(unittest.TestCase):
+    def test_audio_clock_accounts_for_delay_and_prefers_track_duration(self):
+        probe = {"format": {"start_time": "2", "duration": "100"},
+                 "streams": [{"codec_type": "video"}, {"codec_type": "audio", "start_time": "3", "duration": "95"}]}
+        self.assertEqual(speech._audio_duration(probe), 96)
+        probe["streams"][1]["duration"] = "N/A"
+        self.assertEqual(speech._audio_duration(probe), 100)
+        with self.assertRaisesRegex(RuntimeError, "音轨"):
+            speech._audio_duration({"streams": [{"codec_type": "video"}]})
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe") and importlib.util.find_spec("numpy"),
+                         "Worker FFmpeg and NumPy required")
+    def test_decode_checks_full_clock_and_delivers_normalized_mono(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "音频 test.wav"
+            with wave.open(str(file), "wb") as writer:
+                writer.setparams((2, 2, 8000, 0, "NONE", ""))
+                writer.writeframes(b"\x00\x40\x00\x40" * 8000)
+            pcm = speech.decode_audio(str(file))
+            self.assertEqual(pcm.shape, (16000,))
+            self.assertEqual(str(pcm.dtype), "float32")
+            self.assertAlmostEqual(float(pcm[-100]), 0.5, places=3)
+            with mock.patch.object(speech, "_audio_duration", return_value=8.0):
+                with self.assertRaisesRegex(RuntimeError, "时长不匹配"):
+                    speech.decode_audio(str(file))
+
+    def test_worker_passes_checked_samples_to_the_model(self):
+        model = mock.Mock()
+        model.transcribe.return_value = ([], mock.Mock(duration=6.0, language="ja"))
+        pipe = mock.MagicMock()
+        with mock.patch.object(speech, "load_model", return_value=model), \
+                mock.patch.object(speech, "decode_audio", return_value=mock.sentinel.samples) as decoder:
+            speech._child(pipe, (), "example.mkv", None)
+        decoder.assert_called_once_with("example.mkv")
+        self.assertIs(model.transcribe.call_args.args[0], mock.sentinel.samples)
+        pipe.send.assert_called_once_with(("result", ([], 6.0, "ja")))
+
     def run_child(self, target, progress, cancel=lambda: False):
         with mock.patch.object(speech, "_child", target):
             return speech.recognize_in_child((), "sample.mp4", "zh", progress, cancel)
