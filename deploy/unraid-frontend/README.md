@@ -87,6 +87,16 @@ MOVIEMUSE_HTTP_PORT=18188
 
 容器将媒体根目录映射到 `/media`，数据目录映射到 `/data`。正式配置还为同盘移动挂载 `/mnt:/unraid`，需要核对宿主机写权限。新安装推荐在媒体根目录准备 `downloads`、`processed` 和 `trash`。升级会保留 WebUI 中已保存的路径，先按上文完成备份和核对。
 
+### 缓存池空间与 SQLite
+
+批量压制时，媒体和应用数据可能共用缓存池。若轮询日志出现 `unable to open database file`，同时检查阵列和缓存池可用空间、[共享目录与池的预留空间](https://docs.unraid.net/unraid-os/using-unraid-to/manage-storage/cache-pools/)及 UID 99 对数据目录的实际新建文件能力。SQLite 在 WAL 模式下还要在数据库旁创建日志和共享内存文件。已有数据库可读、目录权限显示可写，并不能证明新文件能创建。
+
+如果 `appdata` 固定在单一缓存池，没有次级存储，也不会由 Mover 迁移，可以让 `MOVIEMUSE_DATA_DIR` 直接指向该池中已有的数据目录。例如池名为 `cache` 时可用 `/mnt/cache/appdata/moviemuse/data`。容器内仍使用 `/data`。此设置只适用于数据确实全部位于该池的情况，仍需监控真实可用空间。
+
+切换前先备份并停止写入，核实原目录和池目录的数据库、配置及文件清单一致。若数据跨池或分散在阵列上，应先查明实际位置，避免空目录初始化。只更改 Compose 的绑定来源，切勿在两个路径间复制、移动同一份数据或同时经两条路径打开生产数据库。启动后核实原任务数量、Worker 连接及下一轮自动轮询。保留相同的挂载来源供后续升级和备份使用。
+
+### 初始权限与启动
+
 首次安装初始化数据目录权限：
 
 ```bash
