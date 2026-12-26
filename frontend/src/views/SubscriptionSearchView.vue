@@ -402,7 +402,7 @@ async function confirmSubscribe(filters, live = false) {
     await avQuery.refetch()
     errorMessage.value = ''
     notice.value = live ? '已提交订阅，查重并匹配资源后开始下载。' :
-      `${subscribeItem.value.id} 已加入订阅${live ? '，已提交标准库检查' : preview.value ? '，未发起下载' : ''}`
+      `${subscribeItem.value.id} 已加入订阅${preview.value ? '，未发起下载' : ''}`
     subscribeItem.value = null
   } catch (error) {
     errorMessage.value = error.message || '订阅失败'

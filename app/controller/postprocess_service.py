@@ -17,6 +17,7 @@ from typing import Any, Iterator
 from ..shared.log_service import append_json_log
 from ..shared.transcode_output import file_identity
 from .catalog import canonical_av_id
+from .scanner import detect_catalog_number
 
 
 DEFAULT_POSTPROCESS_DOWNLOAD_DIR = "/media/downloads"
@@ -236,6 +237,29 @@ def _record_product(conn: sqlite3.Connection, task: dict[str, Any]) -> None:
           task["input_path"], task["output_path"], task["target_codec"], task["error_code"], task["finished_at"],
           digest if isinstance(digest, str) else "",
           review.get("stamp", "") if kept else "", review.get("time", 0) if kept else 0))
+
+
+def inferred_record_av_id(record: dict[str, Any]) -> str:
+    direct_value = record.get("av_id") if "av_id" in record else record.get("id")
+    direct = canonical_av_id(direct_value)
+    if direct:
+        return direct
+    data = record.get("data") if isinstance(record.get("data"), dict) else {}
+    candidates = [
+        record.get("path"),
+        record.get("input_path"),
+        record.get("output_path"),
+        record.get("content_path"),
+        data.get("mteam_keyword"),
+        data.get("selected_torrent_title"),
+        data.get("qb_name"),
+        data.get("title"),
+    ]
+    for candidate in candidates:
+        detected = detect_catalog_number(str(candidate or ""))
+        if detected:
+            return canonical_av_id(detected)
+    return ""
 
 
 class PostprocessService:
@@ -606,14 +630,18 @@ class PostprocessService:
         return [row_to_task(row) for row in rows]
 
     def tasks_for_av(self, av_id: str) -> list[dict[str, Any]]:
-        # Include legacy rows without an ID for filename inference in the library.
+        # Unnumbered legacy rows are candidates, never blanket reservations.
+        # Resolve their filename or download metadata before returning an owner.
+        target = canonical_av_id(av_id)
+        if not target:
+            return []
         with self._connect() as conn:
             conn.create_function("canonical_av_id", 1, canonical_av_id)
             rows = conn.execute(
                 "SELECT * FROM postprocess_tasks WHERE canonical_av_id(av_id) IN (?, '')",
-                (canonical_av_id(av_id),),
+                (target,),
             ).fetchall()
-        return [row_to_task(row) for row in rows]
+        return [task for row in rows if inferred_record_av_id(task := row_to_task(row)) == target]
 
     def find_latest_task(self, av_id: str, task_type: str) -> dict[str, Any] | None:
         with self._connect() as conn:

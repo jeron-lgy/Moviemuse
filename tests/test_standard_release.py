@@ -80,6 +80,16 @@ print(json.dumps([bool(standard_queue), len([x for x in routes if '/standard/' i
         trial.subscription_view(Mock(), [row])
         self.assertEqual(row["presentation"]["key"], "library")
 
+    def test_unnumbered_history_is_not_a_global_reservation(self):
+        from app.controller.postprocess_service import PostprocessService
+
+        post = PostprocessService(self.root)
+        post.create_task(av_id="", task_type="external_qb", status="ignored")
+        linked = post.create_task(av_id="", task_type="external_qb", status="completed")
+        post.update_task(linked["id"], input_path="/media/downloads/TEST-123.mp4")
+        self.assertEqual(post.tasks_for_av("TEST-456"), [])
+        self.assertEqual([t["id"] for t in post.tasks_for_av("TEST-123")], [linked["id"]])
+
     def test_pause_survives_upgrades(self):
         WorkerRuntimeControl(self.root).set_enabled(False)
         after = WorkerRuntimeControl(self.root)

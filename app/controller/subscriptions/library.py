@@ -12,33 +12,9 @@ from ..catalog import canonical_av_id
 from ..dependencies import ControllerServices
 from ..media_paths import VIDEO_EXTENSIONS
 from ..notifications import notification_filename, notification_parent_path
-from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR, TERMINAL_TASK_STATUSES, queue_resume_time
+from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR, TERMINAL_TASK_STATUSES, inferred_record_av_id, queue_resume_time
 from ..postprocessing.repairs import is_repair_task
-from ..scanner import detect_catalog_number
 from ..subscription_status import subscription_is_in_library
-
-
-def inferred_record_av_id(record: dict[str, Any]) -> str:
-    direct_value = record.get("av_id") if "av_id" in record else record.get("id")
-    direct = canonical_av_id(direct_value)
-    if direct:
-        return direct
-    data = record.get("data") if isinstance(record.get("data"), dict) else {}
-    candidates = [
-        record.get("path"),
-        record.get("input_path"),
-        record.get("output_path"),
-        record.get("content_path"),
-        data.get("mteam_keyword"),
-        data.get("selected_torrent_title"),
-        data.get("qb_name"),
-        data.get("title"),
-    ]
-    for candidate in candidates:
-        detected = detect_catalog_number(str(candidate or ""))
-        if detected:
-            return canonical_av_id(detected)
-    return ""
 
 
 def record_matches_av_id(record: dict[str, Any], av_id: str) -> bool:
