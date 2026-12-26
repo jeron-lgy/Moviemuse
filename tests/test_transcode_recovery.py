@@ -446,6 +446,27 @@ os._exit(23)
         actual = subprocess.run([expected, "-version"], capture_output=True, timeout=10, check=True)
         self.assertEqual(banner.strip(), actual.stdout.splitlines()[0].strip())
 
+    def test_nvdec_only_changes_input_options_for_compatible_nvenc_jobs(self):
+        video = dict(codec_type="video", codec_name="hevc", width=3840, height=2160,
+                     field_order="progressive", pix_fmt="yuv420p10le")
+        job = {**self.payload, "target_codec": "av1", "target_encoder": "av1_nvenc"}
+        with patch.dict(os.environ, MOVIEMUSE_NVDEC="0", TRANSCODE_FFMPEG_EXTRA=""):
+            default = worker.transcode_ffmpeg_command(job)
+        with (patch.dict(os.environ, MOVIEMUSE_NVDEC="1", TRANSCODE_FFMPEG_EXTRA=""),
+              patch("app.shared.ffmpeg.run_ffprobe", return_value={"streams": [video]}) as probe):
+            accelerated = worker.transcode_ffmpeg_command(job)
+            idx = default.index("-i")
+            self.assertEqual(accelerated, default[:idx] + ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+                             + default[idx:])
+            for updates in ({"codec_name": "h264"}, {"codec_name": "vp9"}, {"field_order": "tt"},
+                            {"side_data_list": [{"rotation": 90}]}, {"width": 7000}, {"pix_fmt": "yuv444p"}):
+                probe.return_value = {"streams": [{**video, **updates}]}
+                self.assertEqual(worker.transcode_ffmpeg_command(job), default)
+            probe.return_value = {"streams": [video, video]}
+            self.assertEqual(worker.transcode_ffmpeg_command(job), default)
+            probe.side_effect = OSError("unreadable")
+            self.assertEqual(worker.transcode_ffmpeg_command(job), default)
+
     def test_template_keeps_unc_share_and_spaces_as_single_arguments(self):
         source = r"\\server\video folder\input.mkv"
         temporary = r"\\server\video folder\.moviemuse-id.part"

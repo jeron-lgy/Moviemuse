@@ -299,6 +299,27 @@ def build_ffmpeg_preview(settings_payload: dict[str, Any], input_path: str = "<è
     return f'ffmpeg -hide_banner -nostdin -i "{input_path}" -c:v {encoder} {preset_flag} {preset} {quality_flag} {crf} -c:a copy "{output_path}" -y'
 
 
+def _nvdec_options(input_path: str, encoder: str) -> list[str]:
+    """Allow a tested Windows GPU to keep decoded frames on device for NVENC."""
+    if (os.getenv("MOVIEMUSE_NVDEC", "").strip() != "1" or not encoder.endswith("_nvenc")
+            or os.getenv("TRANSCODE_FFMPEG_EXTRA", "").strip()):
+        return []
+    try:
+        probe = run_ffprobe(Path(input_path))
+        video, = (s for s in probe["streams"] if s.get("codec_type") == "video")
+        codec = video.get("codec_name")
+        width, height = int(video["width"]), int(video["height"])
+        if (codec not in {"h264", "hevc"} or video.get("pix_fmt") not in {"yuv420p", "yuv420p10le"}
+                or codec == "h264" and video.get("pix_fmt") != "yuv420p"
+                or not 128 <= width <= 4096 or not 128 <= height <= 4096 or width % 2 or height % 2
+                or video.get("field_order") != "progressive" or video.get("disposition", {}).get("attached_pic")
+                or video.get("tags", {}).get("rotate") or any("rotation" in s for s in video.get("side_data_list", []))):
+            return []
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
+        return []
+    return ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+
+
 def transcode_ffmpeg_command(job: dict[str, Any]) -> list[str]:
     job = normalize_transcode_settings_payload(job)
     ffmpeg = os.getenv("FFMPEG_BIN", "ffmpeg")
@@ -342,6 +363,7 @@ def transcode_ffmpeg_command(job: dict[str, Any]) -> list[str]:
         ffmpeg,
         "-hide_banner",
         "-nostdin",
+        *_nvdec_options(input_path, encoder),
         "-i",
         input_path,
         "-map",

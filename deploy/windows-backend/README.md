@@ -2,6 +2,8 @@
 
 This machine runs Whisper on the local GPU and exposes the API used by the Unraid frontend.
 
+To try hardware decoding on a compatible NVIDIA GPU, set `MOVIEMUSE_NVDEC=1` in the process that launches the Worker. The default is off. Standard NVENC jobs can then use CUDA decoding for one progressive H.264 (8-bit) or HEVC (8/10-bit) 4:2:0 video stream up to 4096 pixels per side. Rotated content, custom FFmpeg templates, extra FFmpeg flags and unsupported input layouts keep their original commands. Clear the variable and restart the Worker to use software decoding again.
+
 ## Beta channel
 
 The Windows Beta package uses a separate desktop instance, WebView2 profile, pairing state, permanent device ID, model directory and task database. It does not migrate another installation's data. Extract the whole archive into a fresh directory and keep BUILD-INFO.txt beside the executable.
