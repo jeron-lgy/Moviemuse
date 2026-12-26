@@ -7,9 +7,12 @@ import logging
 import math
 import os
 import stat
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Callable
+
+from .ffmpeg import probe_video_end
 
 
 _MUXERS = {
@@ -148,6 +151,25 @@ def check_video_streams(
                 "duration_delta": delta,
                 "duration_tolerance": tolerance,
             }
+    # Only seek containers with a reliable clock. Raw streams and MPEG-TS may wrap timestamps.
+    container = probe.get("format") or {}
+    if set(str(container.get("format_name") or "").split(",")) & {"matroska", "webm", "mov", "mp4", "m4a"}:
+        track = video_streams[0]
+        try:
+            stream_duration = float(track.get("duration") or 0)
+            if stream_duration > 0:
+                expected_end = float(track.get("start_time") or 0) + stream_duration
+            else:
+                expected_end = float(container.get("start_time") or 0) + duration
+            if not math.isfinite(expected_end):
+                raise ValueError("invalid timestamp")
+            end = probe_video_end(output, int(track["index"]), expected_end)
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
+            return {"ok": False, "reason": "无法验证视频片尾，文件可能损坏或不完整", "path": str(output)}
+        payload["last_video_timestamp"] = end
+        if end < expected_end - min(3.0, max(0.25, duration * 0.02)):
+            return {"ok": False, "reason": "实际视频帧未到达标称片尾", "path": str(output),
+                    "last_video_timestamp": end, "expected_end": expected_end}
     payload.update({
         "ok": True,
         "path": str(output),

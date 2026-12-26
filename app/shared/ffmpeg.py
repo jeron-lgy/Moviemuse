@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import math
 import os
 import queue
 import re
@@ -420,6 +421,34 @@ def run_ffprobe(path: Path) -> dict[str, Any]:
         creationflags=WINDOWS_CREATE_NO_WINDOW,
     )
     return json.loads(result.stdout or "{}")
+
+
+def probe_video_end(path: Path, stream_index: int, expected_end: float) -> float:
+    """Read real packet timestamps near EOF. A partial Matroska file can retain its original duration."""
+    ffprobe = find_ffprobe(os.getenv("FFMPEG_BIN", "ffmpeg"))
+    if not ffprobe:
+        raise RuntimeError("未找到 ffprobe，无法验证视频片尾")
+    # Seek before EOF and limit the read even for an input with a broken seek index.
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", str(stream_index),
+         "-read_intervals", f"{max(0, expected_end - 8):.6f}%+120",
+         "-show_entries", "packet=pts_time,duration_time", "-of", "json", str(path)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=40,
+        creationflags=WINDOWS_CREATE_NO_WINDOW,
+    )
+    if result.returncode or result.stderr.strip():
+        raise RuntimeError("片尾数据读取异常，文件可能不完整")
+    end = None
+    for packet in json.loads(result.stdout).get("packets", []):
+        try:
+            timestamp = float(packet["pts_time"]) + float(packet.get("duration_time") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(timestamp):
+            end = max(timestamp, end) if end is not None else timestamp
+    if end is None:
+        raise RuntimeError("片尾没有可读视频帧")
+    return end
 
 
 def probe_video_duration(path: str) -> float:
