@@ -43,6 +43,17 @@ class MediaActivation:
     validate_subtitle_output: Callable[..., dict[str, Any]]
     validate_video_output: Callable[..., dict[str, Any]]
 
+    def _refresh_product(self, number: str, video: str, *, subtitles: bool, sources_changed: bool) -> dict[str, Any]:
+        config = self.services.system_settings().get().get("jellyfin", {})
+        if subtitles and isinstance(config, dict):
+            # The watcher can index temporary original-language tracks during translation.
+            # A library scan may leave those stale indexes on an unchanged video file.
+            item = refresh_subtitle_item(config, number, video, existing_only=True)
+            if item["status"] == "ok" and not sources_changed:
+                return item
+        # The normal discovery pass is still required for new or removed videos.
+        return self.refresh_jellyfin_library(config)
+
     def validate_and_activate_postprocess_task(
         self,
         task_id: str,
@@ -344,7 +355,10 @@ class MediaActivation:
         if task_data.get("instant_play"):
             jellyfin_refresh = {"status": "skipped", "message": "等待独立播放路径切换后单项刷新"}
         else:
-            jellyfin_refresh = self.refresh_jellyfin_library(self.services.system_settings().get().get("jellyfin", {}))
+            jellyfin_refresh = self._refresh_product(
+                task["av_id"], product_path, subtitles=has_chinese_subtitle,
+                sources_changed=bool(supersede_version_id) or not keep_qb_source,
+            )
         post.add_event(
             task_id,
             "info" if jellyfin_refresh.get("status") in {"ok", "skipped"} else "error",

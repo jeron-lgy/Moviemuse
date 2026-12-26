@@ -139,6 +139,20 @@ class JellyfinIntegrationTest(unittest.TestCase):
         self.assertEqual(calls[1].url.params["replaceAllMetadata"], "false")
         self.assertEqual(calls[1].url.params["replaceAllImages"], "false")
 
+    def test_new_product_without_exact_match_keeps_normal_library_discovery(self):
+        from app.controller.jellyfin.library import refresh_subtitle_item
+        calls = []
+
+        def respond(request):
+            calls.append((request.method, request.url.path))
+            return httpx.Response(200, json={"Items": [{"Id": "old", "Path": "/seed/A.mkv"}]})
+
+        with patch.object(httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(respond))):
+            result = refresh_subtitle_item({"url": "http://jf", "api_key": "test"}, "A", "/output/A.mkv",
+                                           existing_only=True)
+        self.assertEqual(result["status"], "not_indexed")
+        self.assertEqual(calls, [("GET", "/Items"), ("GET", "/Items")])
+
     def test_subtitle_refresh_never_selects_a_different_path_for_the_same_number(self):
         from app.controller.jellyfin.library import refresh_subtitle_item
         calls = []

@@ -44,7 +44,8 @@ def refresh_jellyfin_library(config: dict[str, Any]) -> dict[str, Any]:
         return {"status": "error", "message": str(exc)}
 
 
-def refresh_subtitle_item(config: dict[str, Any], number: str, video: str) -> dict[str, str]:
+def refresh_subtitle_item(config: dict[str, Any], number: str, video: str, *,
+                          existing_only: bool = False) -> dict[str, str]:
     """Promote newly published sidecars without rescanning unrelated libraries."""
     base = str(config.get("url") or "").strip().rstrip("/")
     headers = jellyfin_auth_headers(config)
@@ -71,6 +72,8 @@ def refresh_subtitle_item(config: dict[str, Any], number: str, video: str) -> di
                         raise ValueError("无效的 Jellyfin 条目 ID")
                     playback.notify(item_id)
                     return {"status": "ok", "item_id": item_id}
+            if existing_only:
+                return {"status": "not_indexed"}
             playback.notify()
             return {"status": "ok", "method": "path"}
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:

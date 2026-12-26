@@ -89,6 +89,33 @@ class SubtitleRepairTests(unittest.TestCase):
         self.assertEqual(self.destination.read_bytes(), self.output.read_bytes())
         self.activation.refresh_jellyfin_library.assert_not_called()
 
+    def test_activation_refreshes_indexed_subtitles_after_sidecar_cleanup(self):
+        config = {"url": "http://jf", "api_key": "test"}
+        self.activation.services.system_settings.return_value.get.return_value = {"jellyfin": config}
+        with patch("app.controller.postprocessing.activation.refresh_subtitle_item",
+                   return_value={"status": "ok", "item_id": "published"}) as refresh:
+            result = self.activation._refresh_product(self.av_id, str(self.video), subtitles=True, sources_changed=False)
+        refresh.assert_called_once_with(config, self.av_id, str(self.video), existing_only=True)
+        self.assertEqual(result["item_id"], "published")
+        self.activation.refresh_jellyfin_library.assert_not_called()
+
+    def test_activation_preserves_discovery_on_missing_item_error_or_removed_source(self):
+        config = {"url": "http://jf", "api_key": "test"}
+        self.activation.services.system_settings.return_value.get.return_value = {"jellyfin": config}
+        scan = self.activation.refresh_jellyfin_library
+        scan.return_value = {"status": "ok", "message": "discovery"}
+        for status, captions, removed in (("not_indexed", True, False), ("error", True, False),
+                                          ("ok", True, True), ("ok", False, False)):
+            with (self.subTest(status=status, captions=captions, removed=removed),
+                  patch("app.controller.postprocessing.activation.refresh_subtitle_item",
+                        return_value={"status": status}) as refresh):
+                scan.reset_mock()
+                result = self.activation._refresh_product(self.av_id, str(self.video), subtitles=captions,
+                                                          sources_changed=removed)
+                self.assertEqual(result, scan.return_value)
+                scan.assert_called_once_with(config)
+                self.assertEqual(refresh.called, captions)
+
     def test_repair_obeys_worker_limit_without_changing_completed_video(self):
         self.post.update_settings({"max_concurrency": 1})
         self.post.create_task(av_id="other", task_type="subscription", status="transcoding")
