@@ -10,6 +10,8 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from app.controller.subtitles import status as status_module
+
 
 class SubtitleJobCacheTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -20,6 +22,8 @@ class SubtitleJobCacheTest(unittest.TestCase):
         import app.main as main
 
         self.main = main
+        for name in ("app_log_service", "system_settings_service", "subscription_service", "postprocess_service"):
+            self.enterContext(patch.object(main, name, None))
 
     def tearDown(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
@@ -42,8 +46,8 @@ class SubtitleJobCacheTest(unittest.TestCase):
             },
         ])
 
-        with patch.object(self.main, "backend_url", return_value="http://worker"), \
-            patch.object(self.main, "remote_get", side_effect=HTTPException(status_code=502, detail="worker offline")):
+        with patch.object(self.main.remote, "backend_url", return_value="http://worker"), \
+            patch.object(self.main.remote, "remote_get", side_effect=HTTPException(status_code=502, detail="worker offline")):
             payload = self.main.api_list_subtitle_jobs(limit=0)
 
         self.assertTrue(payload["cached"])
@@ -58,8 +62,8 @@ class SubtitleJobCacheTest(unittest.TestCase):
             {"id": "job-2", "status": "completed"},
         ])
 
-        with patch.object(self.main, "backend_url", return_value="http://worker"), \
-            patch.object(self.main, "remote_delete", return_value={"status": "ok"}):
+        with patch.object(self.main.remote, "backend_url", return_value="http://worker"), \
+            patch.object(self.main.remote, "remote_delete", return_value={"status": "ok"}):
             payload = self.main.api_delete_subtitle_job("job-1")
 
         self.assertEqual(payload["status"], "ok")
@@ -89,8 +93,8 @@ class SubtitleJobCacheTest(unittest.TestCase):
         self.assertEqual(without_existing["openai_model"], "deepseek-chat")
 
     def test_controller_node_status_does_not_start_local_compute_service(self) -> None:
-        with patch.object(self.main, "backend_url", return_value="http://worker"), \
-            patch.object(self.main, "compute_node_only", return_value=False), \
+        with patch.object(self.main.remote, "backend_url", return_value="http://worker"), \
+            patch.object(status_module, "compute_node_only", return_value=False), \
             patch.object(self.main, "local_node_status", side_effect=AssertionError("must stay lazy")):
             payload = self.main.api_subtitle_node_status()
 
@@ -125,8 +129,8 @@ class SubtitleJobCacheTest(unittest.TestCase):
             captured.update({"path": path, "payload": payload, "timeout": timeout})
             return {"status": "ok"}
 
-        with patch.object(self.main, "backend_url", return_value="http://worker:18181"), \
-            patch.object(self.main, "remote_post_json", side_effect=fake_remote_post):
+        with patch.object(self.main.remote, "backend_url", return_value="http://worker:18181"), \
+            patch.object(self.main.remote, "remote_post_json", side_effect=fake_remote_post):
             result = self.main.sync_remote_compute_settings()
 
         self.assertEqual(result["status"], "ok")
@@ -140,7 +144,8 @@ class SubtitleJobCacheTest(unittest.TestCase):
 
     def test_subtitle_upload_rejects_file_over_configured_limit(self) -> None:
         with patch.dict(os.environ, {"SUBTITLE_UPLOAD_MAX_BYTES": str(1024 ** 2)}), \
-            patch.object(self.main, "backend_url", return_value=""), \
+            patch.object(self.main.auth, "current_console_user", return_value="tester"), \
+            patch.object(self.main.remote, "backend_url", return_value=""), \
             TestClient(self.main.app) as client:
             response = client.post(
                 "/api/subtitle/upload",

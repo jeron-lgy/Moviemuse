@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { api } from './lib/api'
 
 const DashboardView = () => import('./views/DashboardView.vue')
 const LoginView = () => import('./views/LoginView.vue')
@@ -8,16 +9,15 @@ const SubscriptionSearchView = () => import('./views/SubscriptionSearchView.vue'
 const SubscriptionListView = () => import('./views/SubscriptionListView.vue')
 const MakersView = () => import('./views/MakersView.vue')
 const DmmRankingsView = () => import('./views/DmmRankingsView.vue')
-const SubscriptionTasksView = () => import('./views/SubscriptionTasksView.vue')
 const SubscriptionSettingsView = () => import('./views/SubscriptionSettingsView.vue')
 const AutomationView = () => import('./views/AutomationView.vue')
 const DuplicatesView = () => import('./views/DuplicatesView.vue')
 const LogsView = () => import('./views/LogsView.vue')
 const ScanApiView = () => import('./views/ScanApiView.vue')
-const UiPreviewView = () => import('./views/UiPreviewView.vue')
 
 export const routes = [
   { path: '/', redirect: '/dashboard' },
+  { path: '/upgrade', name: 'upgrade', component: () => import('./views/UpgradeView.vue'), meta: { title: '升级核对', fullBleed: true } },
   { path: '/login', name: 'login', component: LoginView, meta: { title: '登录', public: true, fullBleed: true } },
   { path: '/dashboard', name: 'dashboard', component: DashboardView, meta: { title: '首页' } },
   { path: '/subtitles', name: 'task-center', component: TaskCenterView, meta: { title: '任务中心' } },
@@ -35,7 +35,9 @@ export const routes = [
   { path: '/automation', name: 'automation', component: AutomationView, meta: { title: '自动任务' } },
   { path: '/logs', name: 'logs', component: LogsView, meta: { title: '日志系统' } },
   { path: '/scan-api', name: 'scan-api', component: ScanApiView, meta: { title: '扫描 API' } },
-  { path: '/ui-preview', name: 'ui-preview', component: UiPreviewView, meta: { title: 'UI Preview', public: true } }
+  ...(import.meta.env.DEV ? [
+    { path: '/ui-preview', name: 'ui-preview', component: () => import('./views/UiPreviewView.vue'), meta: { title: 'UI Preview', public: true } }
+  ] : [])
 ]
 
 export const router = createRouter({
@@ -60,10 +62,11 @@ router.onError((error) => {
 router.beforeEach(async (to) => {
   if (to.meta.public) return true
   try {
-    const response = await fetch('/api/auth/me', { headers: { Accept: 'application/json' } })
-    if (response.ok) {
-      const payload = await response.json()
-      if (payload.authenticated) return true
+    const payload = await api('/api/auth/me', { skipAuthRedirect: true })
+    if (payload.authenticated) {
+      if (payload.upgrade_review && to.name !== 'upgrade') return { name: 'upgrade' }
+      if (!payload.upgrade_review && to.name === 'upgrade') return { name: 'dashboard' }
+      return true
     }
   } catch {
     // Fall through to login.

@@ -93,7 +93,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, watch } from 'vue'
+import { computed, watch } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 import {
   ChevronLeft,
@@ -128,11 +128,12 @@ watch(
   { immediate: true }
 )
 
-onMounted(() => {
+watch(() => route.name, (name) => {
+  if (!name || route.meta.public || name === 'upgrade' || demo.loaded) return
   demo.load().catch(() => {
     demo.loaded = true
   })
-})
+}, { immediate: true })
 
 async function logout() {
   try {

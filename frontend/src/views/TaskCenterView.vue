@@ -3,7 +3,8 @@
   <section v-else class="task-center">
     <PageHeader kicker="任务中心" title="任务中心" description="集中查看字幕生成、翻译、转码、失败重试和历史记录。">
       <template #actions>
-        <BaseButton type="button" :disabled="loading" @click="refreshAll">刷新</BaseButton>
+        <BaseButton type="button" :disabled="loading || busy" @click="refreshAll">刷新</BaseButton>
+        <BaseButton type="button" :disabled="busy" @click="storageDialog = true">文件与存储</BaseButton>
         <BaseButton as="a" href="/docs" target="_blank" rel="noreferrer">API 文档</BaseButton>
       </template>
     </PageHeader>
@@ -34,34 +35,44 @@
     <NoticeBanner v-if="notice" >{{ notice }}</NoticeBanner>
     <NoticeBanner v-if="errorMessage" tone="error">{{ errorMessage }}</NoticeBanner>
 
+    <NoticeBanner v-if="report" :tone="report.failed ? 'error' : 'info'">
+      <details v-if="report.details.length" :open="report.failed" class="task-results">
+        <summary>{{ report.summary }} 查看明细</summary>
+        <ul><li v-for="(line, index) in report.details" :key="index">{{ line }}</li></ul>
+      </details>
+      <span v-else>{{ report.summary }}</span>
+    </NoticeBanner>
+    <NoticeBanner v-if="backendStatus.protocol_error" tone="error">{{ backendStatus.protocol_error }}。在途任务已保留。</NoticeBanner>
+    <NoticeBanner v-if="refreshError" tone="error">{{ refreshError }}</NoticeBanner>
+
     <BaseCard class="task-panel" padding="none">
       <div class="panel-head">
         <div>
           <h2>任务管理</h2>
-          <p>每 4 秒自动刷新；选择状态查看队列，勾选任务后可批量重试。</p>
+          <p>列表自动刷新，批量操作仅处理本页勾选的任务。</p>
         </div>
         <div class="bulk-actions">
-          <span v-if="selectedJobs.length">已选择 {{ selectedJobs.length }} 个任务</span>
-          <BaseButton  type="button" @click="toggleSelectVisible">{{ allVisibleSelected ? '取消本页全选' : '全选本页' }}</BaseButton>
-          <BaseButton type="button" :disabled="!runnableSelectedJobs.length || runningSelected" @click="runSelected">
-            {{ runningSelected ? '入队中' : '批量运行' }}
+          <span v-if="selectedJobs.length">已选 {{ selectedJobs.length }} · 可运行 {{ runnableSelectedJobs.length }} · 可重试 {{ retryableSelectedJobs.length }}</span>
+          <BaseButton  type="button" :disabled="busy || !visibleJobs.length" @click="toggleSelectVisible">{{ allVisibleSelected ? '取消本页全选' : '全选本页' }}</BaseButton>
+          <BaseButton type="button" :disabled="!runnableSelectedJobs.length || busy" @click="performAction('run', selectedJobs, true)">
+            {{ pendingAction === 'run' ? '入队中' : '批量运行' }}
           </BaseButton>
-          <BaseButton variant="primary"  type="button" :disabled="!selectedJobs.length || retryingSelected" @click="retrySelected">
-            {{ retryingSelected ? '重试中' : '批量重试' }}
+          <BaseButton variant="primary"  type="button" :disabled="!retryableSelectedJobs.length || busy" @click="performAction('retry', selectedJobs, true)">
+            {{ pendingAction === 'retry' ? '重试中' : '批量重试' }}
           </BaseButton>
-          <BaseButton variant="danger" type="button" :disabled="!selectedJobs.length || deletingSelected" @click="deleteSelected">
-            {{ deletingSelected ? '删除中' : '批量删除' }}
+          <BaseButton variant="danger" type="button" :disabled="!selectedJobs.length || busy || selectedJobs.some(job => !job.canDelete)" @click="deleteSelected">
+            {{ pendingAction === 'delete' ? '删除中' : '批量删除' }}
           </BaseButton>
         </div>
       </div>
 
       <div class="toolbar">
         <div class="segmented">
-          <button type="button" :class="{ active: taskTab === 'current' }" @click="taskTab = 'current'">当前任务 {{ taskCounts.current }}</button>
-          <button type="button" :class="{ active: taskTab === 'history' }" @click="taskTab = 'history'">历史任务 {{ taskCounts.history }}</button>
+          <button type="button" :disabled="busy" :class="{ active: taskTab === 'current' }" @click="taskTab = 'current'">当前任务 {{ taskCounts.current }}</button>
+          <button type="button" :disabled="busy" :class="{ active: taskTab === 'history' }" @click="taskTab = 'history'">历史任务 {{ taskCounts.history }}</button>
         </div>
         <div v-if="taskTab === 'current'" class="state-tabs">
-          <button v-for="state in statusTabs" :key="state.key" type="button" :class="{ active: taskStatusTab === state.key }" @click="taskStatusTab = state.key">
+          <button v-for="state in statusTabs" :key="state.key" type="button" :disabled="busy" :class="{ active: taskStatusTab === state.key }" @click="taskStatusTab = state.key">
             <span :class="['state-dot', state.key]"></span>{{ state.label }} <em>{{ state.count }}</em>
           </button>
         </div>
@@ -70,27 +81,32 @@
       <TaskTable
         :jobs="visiblePagedJobs"
         :selected-ids="selectedIds"
-        :retrying="retryingJob"
+        :busy="busy"
+        :pending-id="pendingId"
         @toggle="toggleJob"
-        @retry="retryJob"
-        @cancel="cancelJob"
+        @retry="performAction('retry', [$event])"
+        @run="performAction('run', [$event])"
+        @cancel="cancelTask"
+        @confirm-stopped="confirmStopped"
       />
 
       <div v-if="!visibleJobs.length" class="empty">这个状态暂时没有任务。</div>
       <div v-if="taskPagination.total" class="pagination">
-        <BaseButton type="button" :disabled="page <= 1 || loading" @click="changeTaskPage(page - 1)">上一页</BaseButton>
+        <BaseButton type="button" :disabled="page <= 1 || busy || loading" @click="changeTaskPage(page - 1)">上一页</BaseButton>
         <span>第 {{ page }} / {{ pageCount }} 页 · 显示 {{ taskPagination.start }}–{{ taskPagination.end }} / 共 {{ taskPagination.total }} 条</span>
-        <BaseButton type="button" :disabled="page >= pageCount || loading" @click="changeTaskPage(page + 1)">下一页</BaseButton>
+        <BaseButton type="button" :disabled="page >= pageCount || busy || loading" @click="changeTaskPage(page + 1)">下一页</BaseButton>
       </div>
     </BaseCard>
 
+    <TaskStorageDialog v-if="storageDialog" @close="storageDialog = false" />
     <TaskDialog v-if="computeDialog" title="Windows 算力端" @close="computeDialog = false">
       <div class="compute-settings">
         <section class="settings-section">
           <BaseSwitch v-model="computeEnabled" label="启用 Windows 算力端" />
           <div class="worker-connection-summary" :class="{ online: backendOnline, pairing: backendPairingRequired }">
             <div><strong>{{ workerConnectionTitle }}</strong><span>{{ backendPairingRequired ? '网络已经连通，请输入 Worker 显示的六位配对码' : backendStatus.readiness?.summary || connection.subtitle_backend_url || '可以自动扫描同一局域网中的 Worker' }}</span></div>
-            <BaseButton type="button" :disabled="discoveringWorkers" @click="discoverWorkers">{{ discoveringWorkers ? '扫描中…' : '自动扫描' }}</BaseButton>
+            <BaseButton type="button" :disabled="discoveringWorkers" @click="discoverWorkers(18181)">{{ discoveringWorkers ? '扫描中…' : '自动扫描' }}</BaseButton>
+            <BaseButton type="button" :disabled="discoveringWorkers" @click="discoverWorkers(18191)">扫描 Beta</BaseButton>
           </div>
           <div v-if="discoveredWorkers.length" class="worker-discovery-list">
             <button v-for="worker in discoveredWorkers" :key="worker.url" type="button" :class="{ active: selectedWorker?.url === worker.url }" @click="selectWorker(worker)">
@@ -100,7 +116,7 @@
           </div>
           <div class="form-grid compact-grid">
             <FormField label="算力端地址" wide>
-              <input v-model.trim="connection.subtitle_backend_url" placeholder="可手动填写 192.168.2.46:18181 或完整 http:// 地址" @input="selectedWorker = null">
+              <input v-model.trim="connection.subtitle_backend_url" placeholder="可手动填写主机地址和端口，如 192.168.1.100:18181" @input="selectedWorker = null">
             </FormField>
             <FormField v-if="computeEnabled" label="六位配对码" wide hint="自动扫描或手动填写地址都可以配对；API Token 会自动生成并安全保存。">
               <div class="pairing-input"><input v-model.trim="pairingCode" inputmode="numeric" maxlength="6" placeholder="000000"><BaseButton variant="primary" type="button" :disabled="pairingWorker || pairingCode.length !== 6 || !connection.subtitle_backend_url" @click="pairSelectedWorker">{{ pairingWorker ? '配对中…' : '使用此地址配对' }}</BaseButton></div>
@@ -163,36 +179,59 @@
           <span>{{ provider.desc }}</span>
         </button>
       </div>
-      <div class="form-grid">
-        <FormField v-for="field in activeProviderFields" :key="field.key" :label="field.label" :hint="field.hint">
-          <SecretInput v-if="field.secret" v-model.trim="settings[field.key]" autocomplete="off" :placeholder="field.placeholder" />
-          <input v-else v-model.trim="settings[field.key]" :placeholder="field.placeholder">
-        </FormField>
-        <template v-if="settings.default_translate_backend === 'deepseek'">
+      <div class="translate-config-stack">
+        <section class="translate-settings-section">
+          <div class="section-head compact">
+            <strong>{{ activeProvider?.name }} 配置</strong>
+            <span>仅用于当前翻译后端</span>
+          </div>
+          <div class="form-grid">
+            <FormField v-for="field in activeProviderFields" :key="field.key" :label="field.label" :hint="field.hint">
+              <SecretInput v-if="field.secret" v-model.trim="settings[field.key]" autocomplete="off" :placeholder="field.placeholder" />
+              <input v-else v-model.trim="settings[field.key]" :placeholder="field.placeholder">
+            </FormField>
+          </div>
+        </section>
+        <section v-if="llmBackendSelected" class="translate-settings-section llm-settings-section">
+          <div class="section-head compact">
+            <strong>LLM 通用参数</strong>
+            <span>DeepSeek API 与本地 Ollama 共用，切换后端会保留</span>
+          </div>
+          <div class="form-grid">
           <FormField label="翻译风格">
-          <select v-model="settings.openai_translation_style"><option value="faithful">忠实直译</option><option value="adult_natural">成人自然</option><option value="seductive">挑逗润色</option></select>
-        </FormField>
+            <select v-model="settings.openai_translation_style"><option value="faithful">忠实直译</option><option value="adult_natural">成人自然</option><option value="seductive">挑逗润色</option></select>
+          </FormField>
           <FormField label="语气强度">
-          <select v-model="settings.openai_style_intensity"><option value="restrained">克制</option><option value="medium">中等</option><option value="strong">明显</option></select>
-        </FormField>
-          <FormField label="上下文参考">
-          <input v-model.number="settings.openai_context_lines" type="number" min="0" max="6">
-        </FormField>
+            <select v-model="settings.openai_style_intensity" :disabled="settings.openai_translation_style === 'faithful'"><option value="restrained">克制</option><option value="medium">中等</option><option value="strong">明显</option></select>
+          </FormField>
+          <FormField label="上下文参考" hint="翻译当前字幕时，额外参考前后字幕段数；只作语境判断，不会重复输出。">
+            <input v-model.number="settings.openai_context_lines" type="number" min="0" max="4">
+          </FormField>
+          </div>
+        </section>
+        <section v-if="settings.default_translate_backend === 'deepseek'" class="translate-settings-section">
+          <div class="section-head compact">
+            <strong>DeepSeek 调度参数</strong>
+            <span>控制任务数量、API 并发和单次请求大小</span>
+          </div>
+          <div class="form-grid">
           <FormField label="翻译任务并发数" hint="控制同时进入翻译中的字幕任务数量，建议 1-2。">
-          <input v-model.number="settings.translation_max_workers" type="number" min="1" max="4">
-        </FormField>
+            <input v-model.number="settings.translation_max_workers" type="number" min="1" max="4">
+          </FormField>
           <FormField label="单任务 API 并发数" hint="控制单个字幕任务内同时请求 DeepSeek 的批次数，建议 1-2。">
-          <input v-model.number="settings.openai_max_concurrency" type="number" min="1" max="2">
-        </FormField>
+            <input v-model.number="settings.openai_max_concurrency" type="number" min="1" max="2">
+          </FormField>
           <FormField label="每批字幕段数" hint="每次 API 请求包含的字幕段数，建议 8-12。">
-          <input v-model.number="settings.openai_batch_size" type="number" min="1" max="12">
-        </FormField>
-        </template>
+            <input v-model.number="settings.openai_batch_size" type="number" min="1" max="12">
+          </FormField>
+          </div>
+        </section>
       </div>
+      <NoticeBanner v-if="translationConfigError" tone="error">{{ translationConfigError }}</NoticeBanner>
       <template #actions>
         <BaseButton as="RouterLink" to="/subtitles/compare" type="button" @click="translateDialog = false">翻译效果对比</BaseButton>
         <BaseButton  type="button" @click="testTranslate(settings.default_translate_backend)">测试</BaseButton>
-        <BaseButton variant="primary"  type="button" :disabled="savingSettings" @click="saveSettings()">{{ savingSettings ? '保存中' : '保存设置' }}</BaseButton>
+        <BaseButton variant="primary"  type="button" :disabled="savingSettings || !!translationConfigError" @click="saveSettings()">{{ savingSettings ? '保存中' : '保存设置' }}</BaseButton>
       </template>
     </TaskDialog>
 
@@ -268,7 +307,7 @@
       </div>
       <p v-if="qbOptionState" class="hint">{{ qbOptionState }}</p>
       <template #actions>
-        <BaseButton  type="button" @click="runPostprocessQueue">立即执行队列</BaseButton>
+        <BaseButton  type="button" :disabled="busy" @click="runPostprocessQueue">立即执行队列</BaseButton>
         <BaseButton variant="primary"  type="button" :disabled="savingTranscode" @click="saveTranscodeSettings">{{ savingTranscode ? '保存中' : '保存设置' }}</BaseButton>
       </template>
     </TaskDialog>
@@ -280,8 +319,12 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import CompareView from '../components/CompareView.vue'
 import TaskDialog from '../components/TaskDialog.vue'
 import TaskTable from '../components/TaskTable.vue'
+import TaskStorageDialog from '../components/TaskStorageDialog.vue'
 import { api, deleteJson, postJson } from '../lib/api'
+import { submitTasks, taskReport } from '../lib/taskActions.mjs'
+import { standardDisplay } from '../lib/standardProgress.mjs'
 
+const storageDialog = ref(false)
 const isCompareView = window.location.pathname === '/subtitles/compare'
 const PAGE_SIZE = 20
 const ACTIVE_POLL_MS = 4000
@@ -293,8 +336,7 @@ const errorMessage = ref('')
 const taskTab = ref('current')
 const taskStatusTab = ref('all')
 const page = ref(1)
-const jobs = ref([])
-const postprocessTasks = ref([])
+const taskItems = ref([])
 const taskCounts = reactive({ current: 0, history: 0, running: 0, waiting: 0, detached: 0, failed: 0, completed: 0, total: 0 })
 const taskPagination = reactive({ page: 1, page_size: PAGE_SIZE, page_count: 1, total: 0, start: 0, end: 0 })
 const backendStatus = ref({})
@@ -312,13 +354,15 @@ const selectedWorker = ref(null)
 const pairingCode = ref('')
 const loadingQbOptions = ref(false)
 const qbOptionState = ref('')
-const retryingSelected = ref(false)
-const runningSelected = ref(false)
-const deletingSelected = ref(false)
-const retryingJob = reactive({})
+const pendingAction = ref('')
+const pendingId = ref('')
+const busy = computed(() => !!pendingAction.value)
+const report = ref(null)
+const refreshError = ref('')
 const selectedIds = reactive(new Set())
 let refreshTimer = 0
 let refreshGeneration = 0
+let disposed = false
 
 const connection = reactive({ subtitle_backend_url: '', subtitle_backend_token: '' })
 const settings = reactive({
@@ -383,12 +427,21 @@ const providerFields = {
 
 const activeProvider = computed(() => providerCards.find((item) => item.value === settings.default_translate_backend))
 const activeProviderFields = computed(() => providerFields[settings.default_translate_backend] || providerFields.google)
+const llmBackendSelected = computed(() => ['deepseek', 'ollama'].includes(settings.default_translate_backend))
 const backendPairingRequired = computed(() => !!backendStatus.value.pairing_required)
 const backendOnline = computed(() => !!backendStatus.value.online && !backendPairingRequired.value)
-const backendStateLabel = computed(() => backendPairingRequired.value ? '待配对' : backendOnline.value ? '在线' : '离线')
+const backendStateLabel = computed(() => {
+  if (backendStatus.value.protocol_error) return '协议不兼容'
+  if (backendPairingRequired.value) return '待配对'
+  if (!backendOnline.value) return '离线'
+  return backendStatus.value.compute_enabled === false ? '在线 · 已暂停接单' : '在线'
+})
 const workerConnectionTitle = computed(() => {
   if (!computeEnabled.value) return '算力端未启用'
   if (backendPairingRequired.value) return '算力端等待配对'
+  if (backendStatus.value.protocol_error) return '两端协议不兼容'
+  if (backendOnline.value && backendStatus.value.protocol_mode === 'legacy') return '算力端已连接 · 旧版兼容模式'
+  if (backendOnline.value && backendStatus.value.negotiated_version) return '算力端已连接 · 协议 v' + backendStatus.value.negotiated_version
   return backendOnline.value ? '算力端已连接' : '等待连接算力端'
 })
 const computeCallbackWarning = computed(() => {
@@ -411,27 +464,47 @@ const computeCallbackWarning = computed(() => {
 })
 const translationReady = computed(() => {
   if (settings.default_translate_backend === 'google') return true
-  if (settings.default_translate_backend === 'deepl') return !!settings.deepl_api_key
-  if (settings.default_translate_backend === 'deepseek') return !!settings.openai_base_url && !!settings.openai_api_key
-  if (settings.default_translate_backend === 'ollama') return !!settings.ollama_url
+  if (settings.default_translate_backend === 'deepl') return !!settings.deepl_api_url && !!settings.deepl_api_key
+  if (settings.default_translate_backend === 'deepseek') return !!settings.openai_base_url && !!settings.openai_api_key && !!settings.openai_model
+  if (settings.default_translate_backend === 'ollama') return !!settings.ollama_url && !!settings.ollama_model
   return false
 })
+const translationConfigError = computed(() => {
+  if (settings.default_translate_backend === 'google') return ''
+  if (settings.default_translate_backend === 'deepl') {
+    if (!settings.deepl_api_url) return '请填写 DeepL API URL。'
+    if (!settings.deepl_api_key) return '请填写 DeepL API Key；未配置时不能保存为默认翻译后端。'
+  }
+  if (settings.default_translate_backend === 'deepseek') {
+    if (!settings.openai_base_url) return '请填写 DeepSeek API Base URL。'
+    if (!settings.openai_api_key) return '请填写 DeepSeek API Key；未配置时不能保存为默认翻译后端。'
+    if (!settings.openai_model) return '请填写 DeepSeek 模型名。'
+  }
+  if (settings.default_translate_backend === 'ollama') {
+    if (!settings.ollama_url) return '请填写 Ollama URL。'
+    if (!settings.ollama_model) return '请填写本机实际安装的 Ollama 模型名。'
+  }
+  return ''
+})
 
-const adaptedSubtitleJobs = computed(() => coalesceSubtitleJobs(jobs.value).map(adaptSubtitleJob))
 const transcodeJobLookup = computed(() => {
   const lookup = new Map()
   const items = backendStatus.value?.transcode_jobs?.items || []
   items.forEach((item) => {
     if (item?.id) lookup.set(String(item.id), item)
-    if (item?.task_id) lookup.set(String(item.task_id), item)
+    if (item?.task_id && !lookup.has(String(item.task_id))) lookup.set(String(item.task_id), item)
   })
   return lookup
 })
-const adaptedPostprocessJobs = computed(() => postprocessTasks.value.map(adaptPostprocessJob))
-const adaptedJobs = computed(() => [...adaptedPostprocessJobs.value, ...adaptedSubtitleJobs.value].sort((a, b) => Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)))
+const adaptedJobs = computed(() => taskItems.value.map(item => {
+  const job = item.source_type === 'subtitle'
+    ? adaptSubtitleJob(item.raw, item.status_key)
+    : adaptPostprocessJob(item.raw, item.status_key, item.can_retry)
+  return { ...job, canRun: item.can_run, canRetry: item.can_retry,
+    retryRecognition: item.retry_recognition, retryLabel: item.retry_recognition ? '重新识别并翻译' : job.retryLabel,
+    cancelReviewJobId: item.cancel_review_job_id, canCancelTranscode: item.can_cancel_transcode, cancelBeforeDelete: item.cancel_before_delete }
+}))
 const runningStatusKeys = ['running', 'translating']
-const waitingStatusKeys = ['queued', 'translation_queued']
-const cancellableStatusKeys = [...runningStatusKeys, ...waitingStatusKeys]
 const statusTabs = computed(() => [
   { key: 'all', label: '全部', count: taskCounts.current },
   { key: 'running', label: '运行中', count: taskCounts.running },
@@ -444,6 +517,7 @@ const visibleJobs = computed(() => adaptedJobs.value)
 const pageCount = computed(() => Math.max(1, Number(taskPagination.page_count || 1)))
 const visiblePagedJobs = computed(() => visibleJobs.value)
 const selectedJobs = computed(() => adaptedJobs.value.filter((job) => selectedIds.has(job.id)))
+const retryableSelectedJobs = computed(() => selectedJobs.value.filter(job => job.canRetry))
 const runnableSelectedJobs = computed(() => selectedJobs.value.filter((job) => job.canRun))
 const allVisibleSelected = computed(() => visiblePagedJobs.value.length > 0 && visiblePagedJobs.value.every((job) => selectedIds.has(job.id)))
 const memoryLabel = computed(() => {
@@ -508,7 +582,9 @@ async function loadConsole() {
     Object.assign(connection, consolePayload.connection || {})
     computeEnabled.value = !!connection.subtitle_backend_url
     Object.assign(settings, consolePayload.compute_settings || {})
+    settings.console_public_url = preferredConsolePublicUrl()
     applyPostprocessPayload(postprocessPayload)
+    refreshError.value = ''
     backendStatus.value = postprocessPayload.worker_status || consolePayload.backend_status || {}
   } catch (error) {
     errorMessage.value = error.message || '读取任务中心失败'
@@ -523,7 +599,7 @@ const standardEncodingPresets = [
   { key: 'av1-qsv', name: 'AV1 QSV', desc: 'Intel 核显/独显硬件编码。', codec: 'av1', encoder: 'av1_qsv', preset: 'medium', preset_flag: '-preset', quality: 34 },
   { key: 'av1-svt', name: 'SVT-AV1', desc: 'CPU AV1，质量好但速度较慢。', codec: 'av1', encoder: 'libsvtav1', preset: '8', preset_flag: '-preset', quality: 34 },
   { key: 'av1-aom', name: 'libaom-av1', desc: 'CPU AV1，高压缩率，速度最慢。', codec: 'av1', encoder: 'libaom-av1', preset: '6', preset_flag: '-cpu-used', quality: 34 },
-  { key: 'h265-nvenc-balanced', name: 'H.265 NVENC · 均衡', desc: 'NVIDIA 硬件 H.265，兼容性更高。', codec: 'h265', encoder: 'hevc_nvenc', preset: 'p4', preset_flag: '-preset', quality: 28 },
+  { key: 'h265-nvenc-balanced', name: 'H.265 NVENC · 均衡', desc: 'NVIDIA 硬件 H.265，兼容性更高。', codec: 'h265', encoder: 'hevc_nvenc', preset: 'p4', preset_flag: '-preset', quality: 28 }, // gitleaks:allow (encoder preset ID)
   { key: 'h265-nvenc-fast', name: 'H.265 NVENC · 快速', desc: '转码速度优先。', codec: 'h265', encoder: 'hevc_nvenc', preset: 'p1', preset_flag: '-preset', quality: 30 },
   { key: 'h265-qsv', name: 'H.265 QSV', desc: 'Intel Quick Sync H.265。', codec: 'h265', encoder: 'hevc_qsv', preset: 'medium', preset_flag: '-preset', quality: 28 },
   { key: 'h265-x265', name: 'libx265', desc: 'CPU H.265，画质稳定，速度较慢。', codec: 'h265', encoder: 'libx265', preset: 'medium', preset_flag: '-preset', quality: 24 }
@@ -532,10 +608,15 @@ const standardEncodingPresets = [
 async function refreshAll() {
   if (isCompareView) return
   const generation = ++refreshGeneration
-  const postprocessPayload = await api(taskCenterUrl())
-  if (generation !== refreshGeneration) return
-  applyPostprocessPayload(postprocessPayload)
-  backendStatus.value = postprocessPayload.worker_status || backendStatus.value
+  try {
+    const payload = await api(taskCenterUrl())
+    if (generation !== refreshGeneration) return
+    applyPostprocessPayload(payload)
+    backendStatus.value = payload.worker_status || backendStatus.value
+    refreshError.value = ''
+  } catch (error) {
+    if (generation === refreshGeneration) refreshError.value = `列表刷新失败，当前数据可能已过期。${error.message || ''}`
+  }
 }
 
 async function testBackend() {
@@ -565,12 +646,12 @@ async function saveConnection() {
   return result
 }
 
-async function discoverWorkers() {
+async function discoverWorkers(port = 18181) {
   discoveringWorkers.value = true
   errorMessage.value = ''
   try {
     const host = window.location.hostname || ''
-    const payload = await api(`/api/subtitle/discovery?host=${encodeURIComponent(host)}`)
+    const payload = await api(`/api/subtitle/discovery?host=${encodeURIComponent(host)}&port=${port}`)
     discoveredWorkers.value = payload.workers || []
     if (discoveredWorkers.value.length === 1) selectWorker(discoveredWorkers.value[0])
     notice.value = discoveredWorkers.value.length
@@ -590,6 +671,22 @@ function selectWorker(worker) {
   pairingCode.value = ''
 }
 
+function preferredConsolePublicUrl() {
+  const saved = String(settings.console_public_url || '').trim().replace(/\/+$/, '')
+  const current = String(window.location.origin || '').trim().replace(/\/+$/, '')
+  if (!saved) return current
+  try {
+    const savedUrl = new URL(saved)
+    const currentUrl = new URL(current)
+    const staleDockerPort = savedUrl.hostname === currentUrl.hostname
+      && savedUrl.port === '18180'
+      && currentUrl.port !== '18180'
+    return staleDockerPort ? current : saved
+  } catch {
+    return saved
+  }
+}
+
 async function pairSelectedWorker() {
   let workerUrl = String(connection.subtitle_backend_url || '').trim().replace(/\/+$/, '')
   if (!workerUrl) return
@@ -598,10 +695,11 @@ async function pairSelectedWorker() {
   pairingWorker.value = true
   errorMessage.value = ''
   try {
-    if (!settings.console_public_url) settings.console_public_url = window.location.origin
+    settings.console_public_url = preferredConsolePublicUrl()
     const result = await postJson('/api/subtitle/pair', {
       worker_url: workerUrl,
-      pairing_code: pairingCode.value
+      pairing_code: pairingCode.value,
+      controller_url: settings.console_public_url
     })
     Object.assign(connection, result.connection || {})
     backendStatus.value = result.backend_status || backendStatus.value
@@ -620,6 +718,7 @@ async function saveSettings(closeDialog = true) {
   savingSettings.value = true
   errorMessage.value = ''
   try {
+    if (translationConfigError.value) throw new Error(translationConfigError.value)
     refreshGeneration += 1
     const payload = await postJson('/api/subtitle/settings', { ...settings })
     Object.assign(settings, payload.settings || {})
@@ -638,7 +737,7 @@ async function saveComputeAll() {
   savingCompute.value = true
   errorMessage.value = ''
   try {
-    if (!settings.console_public_url) settings.console_public_url = window.location.origin
+    settings.console_public_url = preferredConsolePublicUrl()
     if (computeCallbackWarning.value) {
       throw new Error(computeCallbackWarning.value)
     }
@@ -748,8 +847,11 @@ function transcodeFormatLabel(codec) {
 
 function applyPostprocessPayload(payload = {}) {
   const items = Array.isArray(payload.items) ? payload.items : []
-  postprocessTasks.value = items.filter((item) => item?.source_type === 'postprocess').map((item) => item.raw)
-  jobs.value = items.filter((item) => item?.source_type === 'subtitle').map((item) => item.raw)
+  taskItems.value = items
+  const visibleIds = new Set(items.map(item => `${item.source_type}:${item.raw.id}`))
+  for (const id of selectedIds) {
+    if (!visibleIds.has(id)) selectedIds.delete(id)
+  }
   Object.assign(taskCounts, payload.counts || {})
   Object.assign(taskPagination, payload.pagination || {})
   page.value = Number(taskPagination.page || 1)
@@ -772,18 +874,22 @@ async function changeTaskPage(nextPage) {
   const target = Math.max(1, Math.min(pageCount.value, Number(nextPage || 1)))
   if (target === page.value) return
   page.value = target
+  taskItems.value = []
   selectedIds.clear()
   await refreshAll()
 }
 
-async function runPostprocessQueue() {
-  try {
-    await postJson('/api/subscriptions/tasks/postprocess_qb/run', {})
-    notice.value = '后处理链路已触发。'
-    await refreshAll()
-  } catch (error) {
-    errorMessage.value = error.message || '执行队列失败'
-  }
+function runPostprocessQueue() {
+  return withTaskAction('queue', '', async () => {
+    const payload = await postJson('/api/subscriptions/tasks/postprocess_qb/run', {})
+    const tasks = payload.result?.queue_auto_run?.tasks || []
+    const failures = tasks.filter(task => task.error || ['failed', 'conflict'].includes(task.status))
+    if (failures.length) {
+      errorMessage.value = failures.map(task => task.error || task.message || task.validation?.reason || '后处理执行失败').join('；')
+    } else {
+      notice.value = '后处理链路已触发。'
+    }
+  })
 }
 
 function toggleJob(id) {
@@ -795,183 +901,96 @@ function toggleSelectVisible() {
   else visiblePagedJobs.value.forEach((job) => selectedIds.add(job.id))
 }
 
-async function retryJob(job) {
-  retryingJob[job.id] = true
-  try {
-    if (job.sourceType === 'postprocess') await postJson(`/api/postprocess/tasks/${job.rawId}/retry`, {})
-    else await postJson(`/api/subtitle/jobs/${job.fileId}/retry`, {})
-    await refreshAll()
-  } finally {
-    retryingJob[job.id] = false
-  }
+function performAction(action, jobs, bulk = false) {
+  if (!jobs.length) return
+  return withTaskAction(action, bulk ? '' : jobs[0].id, async () => {
+    const results = await submitTasks(action, jobs, { postJson, deleteJson }, { bulk })
+    report.value = taskReport(action, results, selectedIds)
+  })
 }
 
-async function retrySelected() {
-  const retryable = selectedJobs.value.filter((job) => job.canRetry)
-  if (!retryable.length) {
-    notice.value = '选中的任务里没有可重试任务。'
-    return
-  }
-  retryingSelected.value = true
-  try {
-    for (const job of retryable) await retryJob(job)
-    notice.value = `已提交 ${retryable.length} 个重试任务。`
-  } finally {
-    retryingSelected.value = false
-  }
-}
-
-async function runSelected() {
-  const runnable = runnableSelectedJobs.value
-  if (!runnable.length) {
-    notice.value = '选中的任务里没有可运行的等待任务。'
-    return
-  }
-  runningSelected.value = true
-  try {
-    const payload = await postJson('/api/postprocess/tasks/run-selected', {
-      task_ids: runnable.map((job) => job.rawId)
-    })
-    const updated = Number(payload.updated || 0)
-    const deferred = Number(payload.deferred || payload.queued || payload.waiting || 0)
-    notice.value = `已处理 ${runnable.length} 个选中任务：派发 ${updated}，留队 ${deferred}。`
-    selectedIds.clear()
-    await refreshAll()
-  } catch (error) {
-    errorMessage.value = error.message || '批量运行失败'
-  } finally {
-    runningSelected.value = false
-  }
-}
-
-async function deleteSelected() {
-  const targets = selectedJobs.value
-  if (!targets.length) {
-    notice.value = '请先选择要删除的任务。'
-    return
-  }
-  const activeCount = targets.filter((job) => cancellableStatusKeys.includes(job.statusKey)).length
-  const names = targets.slice(0, 5).map((job) => job.title).join('、')
-  const activeLabel = activeCount > 0 ? `\n其中 ${activeCount} 个运行中/等待中的任务会先终止，再删除记录。` : ''
-  const ok = window.confirm(`将删除 ${targets.length} 个任务记录${names ? `：${names}` : ''}。不会删除媒体文件或字幕结果。${activeLabel}\n继续吗？`)
-  if (!ok) return
-  deletingSelected.value = true
+async function withTaskAction(action, jobId, submit) {
+  if (busy.value) return
+  clearRefreshTimer()
+  pendingAction.value = action
+  pendingId.value = jobId
+  refreshGeneration += 1
   errorMessage.value = ''
+  notice.value = ''
+  report.value = null
   try {
-    let deleted = 0
-    for (const job of targets) {
-      if (job.sourceType === 'postprocess') {
-        if (cancellableStatusKeys.includes(job.statusKey)) {
-          await postJson(`/api/postprocess/tasks/${job.rawId}/cancel`, {})
-        }
-        await deleteJson(`/api/postprocess/tasks/${job.rawId}`)
-      } else {
-        if (cancellableStatusKeys.includes(job.statusKey)) {
-          await postJson(`/api/subtitle/jobs/${job.fileId}/cancel`, {})
-        }
-        await deleteJson(`/api/subtitle/jobs/${job.fileId}`)
-      }
-      selectedIds.delete(job.id)
-      deleted += 1
-    }
-    notice.value = `已删除 ${deleted} 个任务记录。`
-    await refreshAll()
+    await submit()
   } catch (error) {
-    errorMessage.value = error.message || '批量删除失败'
+    errorMessage.value = error.message || '操作未确认，请刷新核对'
   } finally {
-    deletingSelected.value = false
+    if (!disposed) await refreshAll()
+    pendingId.value = ''
+    pendingAction.value = ''
+    scheduleRefresh()
   }
 }
 
-async function cancelJob(job) {
-  if (job.sourceType !== 'postprocess') return
-  await postJson(`/api/postprocess/tasks/${job.rawId}/cancel`, {})
-  notice.value = '任务已取消。'
-  await refreshAll()
+function confirmStopped(job) {
+  const message = `请先在接收端核对「${job.title}」的 FFmpeg 进程。\n执行 ID  ${job.cancelReviewJobId}\n\n确认本次转码已经停止？此操作将结束取消等待，保留任务记录和文件，不会终止进程。`
+  if (job.cancelReviewJobId && window.confirm(message)) return performAction('confirmStopped', [job])
 }
 
-function adaptSubtitleJob(job) {
+function cancelTask(job) {
+  if (job.canCancelTranscode && !window.confirm(`确认停止「${job.title}」的转码？将终止本次 FFmpeg 进程，保留任务记录和已有文件。`)) return
+  return performAction('cancel', [job])
+}
+
+function deleteSelected() {
+  const targets = selectedJobs.value
+  if (busy.value || !targets.length || targets.some(job => !job.canDelete)) return
+  const activeCount = targets.filter(job => job.cancelBeforeDelete).length
+  const names = targets.slice(0, 5).map((job) => job.title).join('、')
+  const activeLabel = activeCount > 0 ? `\n其中 ${activeCount} 个运行中或等待中的任务将先请求取消。转码停止未确认时会保留记录。` : ''
+  const ok = window.confirm(`将删除 ${targets.length} 个任务记录${names ? `：${names}` : ''}。不会删除媒体文件或字幕结果。${activeLabel}\n继续吗？`)
+  if (ok) return performAction('delete', targets, true)
+}
+
+function adaptSubtitleJob(job, statusKey) {
   const path = String(job.video_path || '')
   const title = path.replaceAll('\\', '/').split('/').filter(Boolean).pop() || path || '未命名任务'
-  const statusKey = subtitleStatusKey(job)
+  const percent = statusKey === 'completed' ? 100 : Math.round(clampPercent(Number(job.progress) || 0) * 100)
   return {
     raw: job,
     id: `subtitle:${job.id}`,
     fileId: job.id,
     sourceType: 'subtitle',
     phase: 'subtitle',
-    phaseLabel: statusKey === 'translating' ? '翻译' : '字幕',
+    phaseLabel: job.failure_stage === 'translation' || statusKey === 'translating' ? '翻译' : '字幕',
     title,
     path,
     statusKey,
-    statusLabel: statusLabel(statusKey),
+    statusLabel: job.partial_success ? '识别完成 · 翻译失败' : statusLabel(statusKey),
     progressTone: progressTone(statusKey),
     createdLabel: formatTime(job.created_at),
     createdAt: job.created_at,
     updatedAt: job.updated_at,
     finishedAt: job.finished_at,
     modelLabel: `${job.model || 'large-v3'} / ${job.source_language || 'auto'} => ${job.target_language || 'zh'}`,
-    canRetry: ['failed', 'completed'].includes(statusKey),
+    showProgress: runningStatusKeys.includes(statusKey) || percent > 0,
+    progressPercent: percent,
+    progressDetail: job.error || job.message || '',
+    retryLabel: job.partial_success ? '仅重试翻译' : '重试',
     canDelete: true,
     canCancel: false,
     resultSrt: job.translated_srt || job.bilingual_srt
   }
 }
 
-function subtitleStatusKey(job) {
-  const status = String(job?.status || 'queued')
-  if (status === 'translating' && String(job?.message || '').includes('等待翻译字幕')) {
-    return 'translation_queued'
-  }
-  return status
-}
-
-function coalesceSubtitleJobs(items) {
-  const groups = new Map()
-  for (const job of items || []) {
-    if (!job || typeof job !== 'object') continue
-    const key = subtitleJobGroupKey(job)
-    const group = groups.get(key) || []
-    group.push(job)
-    groups.set(key, group)
-  }
-  return Array.from(groups.values()).map((group) => group.reduce((best, job) => (
-    compareSubtitleJobState(job, best) > 0 ? job : best
-  )))
-}
-
-function subtitleJobGroupKey(job) {
-  const path = String(job.video_path || '').trim().replaceAll('\\', '/').toLowerCase()
-  return path || `id:${job.id || ''}`
-}
-
-function compareSubtitleJobState(left, right) {
-  const rankDelta = subtitleStatusRank(left?.status) - subtitleStatusRank(right?.status)
-  if (rankDelta) return rankDelta
-  return subtitleJobTime(left) - subtitleJobTime(right)
-}
-
-function subtitleStatusRank(status) {
-  const value = String(status || 'queued')
-  if (['queued', 'running', 'translating'].includes(value)) return 3
-  if (value === 'completed') return 2
-  if (value === 'failed') return 1
-  return 0
-}
-
-function subtitleJobTime(job) {
-  return Number(job?.updated_at || job?.finished_at || job?.created_at || 0)
-}
-
-function adaptPostprocessJob(task) {
+function adaptPostprocessJob(task, statusKey, canRetry) {
   const phase = postprocessPhase(task.status)
-  const qbIssue = postprocessQbIssue(task)
-  const statusKey = qbIssue ? qbIssue.statusKey : postprocessStatusKey(task.status)
+  const repairingSubtitle = task.status === 'subtitle_processing' && !!task.data?.subtitle_repair_only
+  const qbIssue = postprocessQbIssue(task, statusKey)
   const avId = task.av_id || task.id || '后处理任务'
-  const workerJob = findTranscodeJob(task)
+  const workerJob = phase === 'transcode' ? findTranscodeJob(task) : null
   const progressInfo = postprocessProgressInfo(task, phase, statusKey, workerJob, qbIssue)
   const waitingDetail = postprocessWaitingDetail(task, statusKey, qbIssue)
   const displayPath = postprocessDisplayPath(task, waitingDetail, qbIssue)
+  const subtitleRepairable = task.status === 'completed' && canRetry
   return {
     raw: task,
     id: `postprocess:${task.id}`,
@@ -982,7 +1001,7 @@ function adaptPostprocessJob(task) {
     title: phase === 'subtitle' ? `${avId} · 生成字幕` : phase === 'transcode' ? `${avId} · 转码` : avId,
     path: displayPath,
     statusKey,
-    statusLabel: postprocessStatusLabel(task.status, phase, statusKey, qbIssue),
+    statusLabel: task.dispatch_blocked ? '同番号待核对' : task.error_code === 'worker_cancel_review' ? '待核对停止' : postprocessStatusLabel(task.status, phase, statusKey, qbIssue),
     progressTone: postprocessProgressTone(task.status, statusKey, qbIssue),
     createdLabel: formatTime(task.created_at),
     createdAt: task.created_at,
@@ -990,25 +1009,32 @@ function adaptPostprocessJob(task) {
     finishedAt: task.finished_at,
     modelLabel: `${task.target_codec || postprocessSettings.target_codec || 'av1'} / ${task.task_type || '后处理'}`,
     ...progressInfo,
-    progressDetail: progressInfo.progressDetail || waitingDetail,
-    canRun: ['waiting_worker', 'ready_to_run'].includes(String(task.status || '')),
-    canRetry: ['failed', 'ignored', 'conflict', 'expired'].includes(String(task.status || '')),
+    repairingSubtitle,
+    progressDetail: (task.dispatch_blocked && '同番号有多条任务，已暂停派发。请核对来源和文件路径。')
+      || (task.retry_blocked && '同番号已有待处理任务，暂时无法重试。请先核对任务来源和文件路径。')
+      || (['sent_to_worker', 'transcoding', 'subtitle_processing'].includes(task.status) && task.data?.worker_sync?.message)
+      || (task.status === 'completed' && task.data?.subtitle_failure?.message)
+      || task.error_message || progressInfo.progressDetail || waitingDetail,
+    retryLabel: subtitleRepairable ? '仅重试翻译' : '重试',
     canDelete: true,
     canCancel: !['completed', 'ignored'].includes(String(task.status || '')),
-    resultSrt: ''
+    resultSrt: '',
+    ...standardDisplay(task, workerJob)
   }
 }
 
 function findTranscodeJob(task) {
   const data = task?.data || {}
   const workerJobId = data.worker_job_id || data.worker_result?.job_id || data.worker_result?.id
-  return transcodeJobLookup.value.get(String(workerJobId || '')) || transcodeJobLookup.value.get(String(task?.id || '')) || null
+  const live = transcodeJobLookup.value.get(String(workerJobId || task.id))
+  if (live && (!data.worker_id || live.worker_id === data.worker_id) && (!live.task_id || live.task_id === task.id)) return live
+  return data.worker_sync?.progress || null
 }
 
-function postprocessQbIssue(task) {
+function postprocessQbIssue(task, statusKey) {
   const state = String(task?.data?.qb_state || '').trim()
-  if (state === 'missingFiles') {
-    if (postprocessQbMissingIsExpected(task)) {
+  if (state === 'missingFiles' && ['failed', 'detached'].includes(statusKey)) {
+    if (statusKey === 'detached') {
       return {
         type: 'qb_source_trashed',
         statusKey: 'detached',
@@ -1026,18 +1052,6 @@ function postprocessQbIssue(task) {
     }
   }
   return null
-}
-
-function postprocessQbMissingIsExpected(task) {
-  const data = task?.data || {}
-  const sourceTrash = data.source_trash || {}
-  const status = String(task?.status || '')
-  return status === 'completed'
-    || sourceTrash.status === 'moved'
-    || sourceTrash.status === 'skipped'
-    || !!sourceTrash.target
-    || !!data.version_id
-    || !!data.activation
 }
 
 function postprocessProgressInfo(task, phase, statusKey, workerJob, qbIssue = null) {
@@ -1070,8 +1084,9 @@ function postprocessProgressInfo(task, phase, statusKey, workerJob, qbIssue = nu
       progressDetail: ''
     }
   }
-  const subtitleStatus = task?.data?.subtitle_status || {}
-  const rawProgress = Number(workerJob?.progress ?? subtitleStatus.progress ?? task?.data?.worker_result?.progress ?? task?.data?.transcode_progress)
+  const subtitleStatus = phase === 'subtitle' ? task?.data?.subtitle_status || {} : {}
+  const rawProgress = Number(phase === 'subtitle' ? subtitleStatus.progress
+    : workerJob?.progress ?? task?.data?.worker_result?.progress ?? task?.data?.transcode_progress)
   const fallbackProgress = statusKey === 'completed'
     ? 1
     : String(task?.status || '') === 'worker_done' || String(task?.status || '') === 'transcode_validating'
@@ -1129,20 +1144,13 @@ function postprocessPhase(status) {
   return 'postprocess'
 }
 
-function postprocessStatusKey(status) {
-  const value = String(status || '')
-  if (['waiting_worker', 'waiting_input', 'ready_to_run', 'created'].includes(value)) return 'queued'
-  if (['dispatching', 'sent_to_worker', 'transcoding', 'worker_done', 'transcode_validating'].includes(value)) return 'running'
-  if (['subtitle_processing', 'subtitle_validating', 'transcode_done'].includes(value)) return 'translating'
-  if (value === 'completed') return 'completed'
-  if (['failed', 'ignored', 'conflict', 'expired'].includes(value)) return 'failed'
-  return 'queued'
-}
-
 function postprocessStatusLabel(status, phase, statusKey, qbIssue = null) {
+  if (status === 'cancel_pending') return '等待取消确认'
   if (qbIssue) return qbIssue.label
   if (String(status || '') === 'dispatching') return '派发中'
   if (statusKey === 'running' && phase === 'transcode') return '转码中'
+  if (statusKey === 'running') return { version_validating: '校验成品', jellyfin_refreshing: '刷新媒体库', mteam_searching: '搜索资源' }[status] || '运行中'
+  if (statusKey === 'cancelled') return '已取消'
   if (statusKey === 'translating' && phase === 'subtitle') return '生成字幕中'
   if (statusKey === 'queued') {
     const value = String(status || '')
@@ -1203,7 +1211,7 @@ function postprocessProgressTone(status, statusKey, qbIssue = null) {
 }
 
 function statusLabel(status) {
-  return { queued: '等待中', translation_queued: '等待翻译', running: '运行中', translating: '翻译中', failed: '失败', completed: '已完成', detached: '源文件已清理' }[status] || status
+  return { queued: '等待中', translation_queued: '等待翻译', cancelled: '已取消', running: '运行中', translating: '翻译中', failed: '失败', completed: '已完成', detached: '源文件已清理' }[status] || status
 }
 
 function normalizePostprocessSettings(payload = {}) {
@@ -1259,16 +1267,11 @@ function nextRefreshDelay() {
 }
 
 function scheduleRefresh() {
-  if (isCompareView) return
+  if (isCompareView || disposed || busy.value) return
   clearRefreshTimer()
   refreshTimer = window.setTimeout(async () => {
-    try {
-      await refreshAll()
-    } catch {
-      // Polling stays quiet; explicit refresh/load still surfaces errors.
-    } finally {
-      scheduleRefresh()
-    }
+    if (!busy.value && !loading.value) await refreshAll()
+    scheduleRefresh()
   }, nextRefreshDelay())
 }
 
@@ -1278,22 +1281,22 @@ function handleVisibilityChange() {
 
 watch([taskTab, taskStatusTab], async () => {
   page.value = 1
+  taskItems.value = []
   selectedIds.clear()
-  try {
-    await refreshAll()
-  } catch (error) {
-    errorMessage.value = error.message || '读取任务列表失败'
-  }
+  await refreshAll()
 })
 
 onMounted(async () => {
   if (isCompareView) return
   await loadConsole()
+  if (disposed) return
   document.addEventListener('visibilitychange', handleVisibilityChange)
   scheduleRefresh()
 })
 
 onUnmounted(() => {
+  disposed = true
+  refreshGeneration += 1
   clearRefreshTimer()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
@@ -1303,6 +1306,17 @@ onUnmounted(() => {
 .task-center {
   display: grid;
   gap: 24px;
+}
+
+.task-results summary {
+  cursor: pointer;
+}
+
+.task-results ul {
+  max-height: 12rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding-inline-start: 1.25rem;
 }
 
 .panel-head,
@@ -1532,6 +1546,31 @@ h1 {
   color: var(--mm-primary);
   font-weight: 600;
   line-height: 1.6;
+}
+
+.translate-config-stack {
+  display: grid;
+  gap: 16px;
+}
+
+.translate-settings-section {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--mm-border);
+  border-radius: 10px;
+  background: var(--mm-surface);
+}
+
+.translate-settings-section.llm-settings-section {
+  border-color: color-mix(in srgb, var(--mm-primary) 34%, var(--mm-border));
+  background: color-mix(in srgb, var(--mm-primary-soft) 42%, var(--mm-surface));
+}
+
+.translate-settings-section .section-head span {
+  color: var(--mm-muted);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .compute-settings {

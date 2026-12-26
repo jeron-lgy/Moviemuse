@@ -81,7 +81,7 @@
           </select>
         </FormField>
         <FormField label="RSS 地址" wide>
-          <input v-model.trim="system.mteam.rss_url">
+          <SecretInput v-model.trim="system.mteam.rss_url" autocomplete="off" />
         </FormField>
         <FormField label="API 地址">
           <input v-model.trim="system.mteam.api_url">
@@ -103,11 +103,11 @@
       <div class="panel-head">
         <div>
           <h2>qBittorrent</h2>
-          <p>订阅下载会把 MTeam 种子推送到这里。</p>
+          <p>{{ qbLocked ? '开发副本沿用已配置的下载器。单片实测使用独立子目录和标签，不接管已有任务。' : '订阅下载会把 MTeam 种子推送到这里。' }}</p>
         </div>
         <BaseButton type="button" @click="testIntegration('qbittorrent')">测试连接</BaseButton>
       </div>
-      <div class="form-grid">
+      <fieldset class="form-grid qb-fields" :disabled="qbLocked">
         <FormField label="地址">
           <input v-model.trim="system.qbittorrent.url" placeholder="http://host:8080">
         </FormField>
@@ -131,10 +131,10 @@
         <FormField label="标签">
           <input v-model.trim="system.qbittorrent.tags">
         </FormField>
-      </div>
+      </fieldset>
       <div class="panel-footer">
         <BaseButton type="button" :disabled="loading" @click="loadAll">刷新</BaseButton>
-        <BaseButton variant="primary" type="button" :disabled="saving" @click="saveAll">
+        <BaseButton v-if="!qbLocked" variant="primary" type="button" :disabled="saving" @click="saveAll">
           {{ saving ? '保存中' : '保存' }}
         </BaseButton>
       </div>
@@ -277,11 +277,14 @@
       <div class="panel-head">
         <div>
           <h2>订阅与洗版</h2>
-          <p>订阅策略和洗版策略合并到系统维护；定时任务仍在任务页统一执行。</p>
+          <p>在这里设置订阅条件和版本优先级，定时任务在自动任务页管理。</p>
         </div>
       </div>
       <div class="form-grid">
-        <FormField as="div" label="启用订阅轮询">
+        <FormField v-if="typeof standardAutomatic === 'boolean'" as="div" label="标准库自动订阅">
+          <BaseButton type="button" @click="router.push('/subscriptions')">{{ standardAutomatic ? '已开启' : '已暂停' }} · 前往订阅页管理</BaseButton>
+        </FormField>
+        <FormField v-else as="div" label="启用订阅轮询">
           <BaseSwitch v-model="subscription.poll_enabled" aria-label="启用订阅轮询" />
         </FormField>
         <FormField label="最大共演人数">
@@ -290,6 +293,7 @@
         <FormField as="div" label="启用 JavDB 实时抓取">
           <BaseSwitch v-model="subscription.javdb_source_enabled" aria-label="启用 JavDB 实时抓取" />
         </FormField>
+        <template v-if="typeof standardAutomatic !== 'boolean'">
         <FormField as="div" label="洗版启用">
           <BaseSwitch v-model="subscription.wash.enabled" aria-label="洗版启用" />
         </FormField>
@@ -302,6 +306,7 @@
         <FormField as="div" label="洗版检查 4K">
           <BaseSwitch v-model="subscription.wash.check_4k" aria-label="洗版检查 4K" />
         </FormField>
+        </template>
       </div>
       <div class="panel-footer">
         <BaseButton type="button" :disabled="loading" @click="loadAll">刷新</BaseButton>
@@ -309,6 +314,7 @@
           {{ saving ? '保存中' : '保存' }}
         </BaseButton>
       </div>
+      <ReleasePolicyPanel v-if="typeof standardAutomatic === 'boolean'" :initial-code="String(route.query.av || '')" />
     </BaseCard>
 
     <BaseCard v-else-if="activeTab === 'makers'" class="setting-panel">
@@ -577,6 +583,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api, postJson } from '../lib/api'
 import { useDemoStore } from '../stores/demo'
 import NotificationsView from './NotificationsView.vue'
+import ReleasePolicyPanel from '../components/ReleasePolicyPanel.vue'
 import { BaseButton, BaseCard, BaseSwitch, FormField, NoticeBanner, PageHeader, SecretInput } from '../components/ui'
 
 const tabs = [
@@ -666,6 +673,7 @@ const emptyIdentityForm = () => ({
 })
 const identityForm = reactive(emptyIdentityForm())
 
+const qbLocked = ref(false)
 const system = reactive({
   mteam: { site_url: '', mode: 'rss', rss_url: '', api_url: '', api_key: '', enabled: false },
   qbittorrent: { url: '', api_key: '', username: '', password: '', save_path: '', category: '', tags: '' },
@@ -715,6 +723,8 @@ function syncTabQuery(key) {
   router.replace({ path: route.path, query: { ...route.query, tab: key } })
 }
 
+const standardAutomatic = ref(null)
+
 async function loadAll() {
   loading.value = true
   message.value = ''
@@ -725,7 +735,9 @@ async function loadAll() {
       api('/api/subscriptions/settings')
     ])
     demo.applySettings(systemPayload.settings?.demo || {})
+    standardAutomatic.value = subPayload.standard_automatic ?? null
     Object.assign(system.mteam, systemPayload.settings?.mteam || {})
+    qbLocked.value = !!systemPayload.qb_locked
     Object.assign(system.qbittorrent, systemPayload.settings?.qbittorrent || {})
     Object.assign(system.jellyfin, systemPayload.settings?.jellyfin || {})
     Object.assign(system.network, systemPayload.settings?.network || {})
@@ -835,7 +847,11 @@ async function testIntegration(name) {
     syncJellyfinLibrary()
     await saveSystemSettings()
     const result = await postJson(`/api/integrations/test/${name}`)
-    message.value = result.message || result.detail?.message || `${name} 测试完成`
+    if (result.status === 'error') {
+      errorMessage.value = result.message || result.detail?.message || '测试连接失败'
+    } else {
+      message.value = result.message || result.detail?.message || `${name} 测试完成`
+    }
   } catch (err) {
     errorMessage.value = err.message || `${name} 测试失败`
   }
@@ -1208,6 +1224,12 @@ async function deleteActorIdentity() {
 </script>
 
 <style scoped>
+.qb-fields {
+  border: 0;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+}
 .settings-view {
   display: grid;
   gap: 18px;

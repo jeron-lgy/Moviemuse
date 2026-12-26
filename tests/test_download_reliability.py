@@ -9,8 +9,8 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 
-from app.log_service import AppLogService
-from app.mteam_service import download_mteam_torrent
+from app.shared.log_service import AppLogService
+from app.controller.mteam_service import download_mteam_torrent
 
 
 class DownloadReliabilityTest(unittest.TestCase):
@@ -31,8 +31,8 @@ class DownloadReliabilityTest(unittest.TestCase):
         client.get.return_value = torrent_ok
         settings = {"mteam": {"api_url": "https://api.example/api/torrent/search", "api_key": "secret"}}
 
-        with patch("app.mteam_service.httpx.Client", return_value=client), \
-            patch("app.mteam_service.time.sleep") as sleep:
+        with patch("app.controller.mteam_service.httpx.Client", return_value=client), \
+            patch("app.controller.mteam_service.time.sleep") as sleep:
             content, filename = download_mteam_torrent("123", settings)
 
         self.assertEqual(content, b"torrent-bytes")
@@ -49,7 +49,7 @@ class DownloadReliabilityTest(unittest.TestCase):
         client.post.side_effect = forbidden
         settings = {"mteam": {"site_url": "https://zp.example/", "api_key": "secret"}}
 
-        with patch("app.mteam_service.httpx.Client", return_value=client):
+        with patch("app.controller.mteam_service.httpx.Client", return_value=client):
             with self.assertRaisesRegex(RuntimeError, "API Key 无下载令牌权限"):
                 download_mteam_torrent("123", settings)
 

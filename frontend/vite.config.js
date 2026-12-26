@@ -2,9 +2,11 @@ import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 
-export default defineConfig({
+const api = 'http://127.0.0.1:' + (process.env.MOVIEMUSE_DEV_CONSOLE_PORT || '18180')
+
+export default defineConfig(({ command }) => ({
   plugins: [vue(), tailwindcss()],
-  base: '/assets/',
+  base: command === 'serve' ? '/' : '/assets/',
   build: {
     outDir: 'dist',
     emptyOutDir: true,
@@ -15,8 +17,10 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/api': 'http://127.0.0.1:18180',
-      '/subtitles/jobs': 'http://127.0.0.1:18180'
+      '/api': api,
+      '/static': api,
+      '/health': api,
+      '/subtitles/jobs': api
     }
   }
-})
+}))

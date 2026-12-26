@@ -26,10 +26,18 @@
         <label><input v-model="filters.subscription_mode" type="radio" value="strict"> 严格模式</label>
         <label><input v-model="filters.subscription_mode" type="radio" value="predownload"> 预下载模式</label>
       </div>
+      <p v-if="trialAvailable && trialNote" class="trial-note" role="status">{{ trialNote }}</p>
+      <label v-else-if="trialAvailable" class="check-row trial-check">
+        <span>下载并入库 · 自动转码和生成字幕，保留原片做种。</span>
+        <input v-model="live" type="checkbox">
+      </label>
+      <p v-if="trialAvailable && live && strategy && !trialNote" class="strategy-note">
+        <strong>{{ strategy }}</strong> · {{ strategyHint }}
+      </p>
       <div class="modal-actions">
         <BaseButton type="button" @click="$emit('close')">取消</BaseButton>
-        <BaseButton variant="primary" type="submit" :disabled="submitting">
-          {{ submitting ? '处理中' : '确认' }}
+        <BaseButton variant="primary" type="submit" :disabled="submitting || checking">
+          {{ submitting ? '处理中' : checking ? '查重中' : live && trialAvailable ? '确认下载并入库' : preview ? '仅订阅，不下载' : '确认' }}
         </BaseButton>
       </div>
     </BaseCard>
@@ -37,9 +45,12 @@
 </template>
 
 <script setup>
-import { reactive, watch } from 'vue'
+import { reactive, ref, watch } from 'vue'
+import { api } from '../lib/api'
 
 const props = defineProps({
+  trialAvailable: Boolean,
+  preview: Boolean,
   item: {
     type: Object,
     required: true
@@ -66,10 +77,49 @@ const filterFields = [
 ]
 
 const filters = reactive(defaultFilters())
+const live = ref(false)
+const checking = ref(false)
+const trialNote = ref('')
+const strategy = ref('')
+const strategyHint = ref('')
+
+watch(
+  () => [props.trialAvailable, props.item.id || props.item.code],
+  async ([available, id], _, onCleanup) => {
+    live.value = false
+    checking.value = Boolean(available)
+    trialNote.value = ''
+    strategy.value = ''
+    if (!available) return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    trialNote.value = '正在向 Jellyfin 核对入库状态…'
+    try {
+      const result = await api(`/api/subscriptions/av/trial-preflight?av_id=${encodeURIComponent(id || '')}`, {
+        signal: controller.signal
+      })
+      if (controller.signal.aborted) return
+      trialNote.value = result.in_library ? 'Jellyfin 已有这部影片，将跳过下载。' : ''
+      live.value = Boolean(result.resident && !result.in_library)
+      strategy.value = result.release_strategy || ''
+      const order = (result.release_order || []).join(' → ')
+      strategyHint.value = (result.resolution_first ? '先比较清晰度，再比较版本。' : '') + order
+        + (result.watch_future ? '。此新订阅将自动追踪更优版本，验收通过后切换播放文件。' : '')
+    } catch (error) {
+      if (!controller.signal.aborted) trialNote.value = error.message || '暂时无法查重，暂停实测。'
+    } finally {
+      if (!controller.signal.aborted) checking.value = false
+    }
+  },
+  { immediate: true }
+)
 
 watch(
   () => props.item,
-  () => Object.assign(filters, defaultFilters()),
+  () => {
+    live.value = false
+    Object.assign(filters, defaultFilters())
+  },
   { immediate: true }
 )
 
@@ -88,7 +138,8 @@ function defaultFilters() {
 }
 
 function submit() {
-  emit('confirm', { ...filters })
+  if (checking.value || props.submitting) return
+  emit('confirm', { ...filters }, props.trialAvailable && !trialNote.value && live.value)
 }
 </script>
 
@@ -105,8 +156,21 @@ function submit() {
 
 .subscribe-modal {
   position: relative;
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
   width: min(760px, 100%);
   padding: 28px;
+}
+
+.trial-note,
+.trial-check {
+  color: var(--mm-primary);
+  line-height: 1.5;
+  gap: 16px;
+}
+
+.trial-check input {
+  flex-shrink: 0;
 }
 
 .modal-close {
@@ -189,6 +253,16 @@ function submit() {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.strategy-note {
+  margin: 4px 0 0;
+  color: var(--mm-muted);
+  line-height: 1.6;
+}
+
+.strategy-note strong {
+  color: var(--mm-primary);
 }
 
 .modal-actions {

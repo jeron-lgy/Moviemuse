@@ -32,7 +32,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
         with patch.object(self.main, "get_subscription_service", return_value=Service()), \
             patch.object(self.main, "download_av_from_mteam", side_effect=AssertionError("download should be background only")), \
             patch.object(self.main, "send_notification_event", return_value=None), \
-            patch.object(self.main, "cached_av_detail", return_value={}):
+            patch.object(self.main.details, "cached_av_detail", return_value={}):
             result = asyncio.run(self.main.api_subscribe_av(Request(), background))
 
         self.assertEqual(result["download"]["status"], "queued")
@@ -70,7 +70,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
     def test_subscription_lists_are_newest_first(self) -> None:
         import tempfile
         from pathlib import Path
-        from app.subscription_service import SubscriptionService
+        from app.controller.subscription_service import SubscriptionService
 
         with tempfile.TemporaryDirectory() as tmp:
             service = SubscriptionService(Path(tmp))
@@ -80,7 +80,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
                 clock["value"] += 100.0
                 return clock["value"]
 
-            with patch("app.subscription_service.time.time", side_effect=tick):
+            with patch("app.controller.subscription_service.time.time", side_effect=tick):
                 service.subscribe_av({"id": "OLD-001", "title": "old"})
                 service.subscribe_av({"id": "NEW-001", "title": "new"})
                 service.subscribe_actress({"id": "old", "name": "old"})
@@ -108,7 +108,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
         self.assertEqual(self.main.canonical_av_id("FWAY085"), "FWAY-085")
 
     def test_detect_catalog_number_preserves_three_digit_number(self) -> None:
-        from app.scanner import detect_catalog_number
+        from app.controller.scanner import detect_catalog_number
 
         self.assertEqual(detect_catalog_number("SNOS-071-4K.mkv"), "SNOS-071")
         self.assertEqual(detect_catalog_number("SNOS-71.mp4"), "SNOS-071")
@@ -160,7 +160,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
             "actresses": [{"name": "A"}, {"name": "B"}, {"name": "C"}],
         }
 
-        with patch.object(self.main, "cached_av_detail", return_value=detail):
+        with patch.object(self.main.details, "cached_av_detail", return_value=detail):
             result = self.main.actor_limit_verification({"id": "TEST-001", "title": "summary"}, max_coactors=2, context="unit")
 
         self.assertFalse(result["ok"])
@@ -175,7 +175,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
             "actresses": [{"name": "A"}, {"name": "B"}],
         }
 
-        with patch.object(self.main, "cached_av_detail", return_value=detail):
+        with patch.object(self.main.details, "cached_av_detail", return_value=detail):
             result = self.main.actor_limit_verification({"id": "TEST-002"}, max_coactors=2, context="unit")
 
         self.assertTrue(result["ok"])
@@ -196,7 +196,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
     def test_remember_maker_identity_uses_configured_label_sources(self) -> None:
         writes: list[tuple[str, str, dict[str, object]]] = []
 
-        with patch.object(self.main, "cache_set", side_effect=lambda ns, key, value, ttl: writes.append((ns, key, value))):
+        with patch.object(self.main.metadata_cache, "cache_set", side_effect=lambda ns, key, value, ttl: writes.append((ns, key, value))):
             payload = self.main.remember_maker_identity("PRESTIGE")
 
         self.assertEqual(payload["confidence"], "high")
@@ -274,8 +274,8 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
             ]
 
         with patch.dict(self.main.JAVLIBRARY_MAKER_URLS, {"unit maker": urls}, clear=False), \
-            patch.object(self.main, "cache_get", return_value=None), \
-            patch.object(self.main, "cache_set"), \
+            patch.object(self.main.metadata_cache, "cache_get", return_value=None), \
+            patch.object(self.main.metadata_cache, "cache_set"), \
             patch.object(self.main.javlibrary, "get_listing_avs", side_effect=fake_listing):
             results = self.main.javlibrary_maker_avs("unit maker", 10)
 
@@ -306,9 +306,9 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
         ]
         cached_names: list[tuple[str, str]] = []
 
-        with patch.object(self.main, "cache_get", return_value=None), \
-            patch.object(self.main, "cache_javlibrary_actor_map", side_effect=lambda name, star_id: cached_names.append((name, star_id))), \
-            patch.object(self.main, "javlibrary_video_actresses", return_value=actors):
+        with patch.object(self.main.metadata_cache, "cache_get", return_value=None), \
+            patch.object(self.main.library_catalog, "cache_javlibrary_actor_map", side_effect=lambda name, star_id: cached_names.append((name, star_id))), \
+            patch.object(self.main.library_catalog, "javlibrary_video_actresses", return_value=actors):
             star_id = self.main.javlibrary_actor_star_id({"name": "Alice"}, seed_avs=[{"id": "TEST-001", "title": "single work"}])
 
         self.assertEqual(star_id, "alice-star")
@@ -325,10 +325,10 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
 
         with patch.object(self.main.dmm, "get_listing_avs", side_effect=[dmm_items, []]), \
             patch.object(self.main.dmm, "get_maker_avs", return_value=[]), \
-            patch.object(self.main, "javlibrary_maker_avs", return_value=javlibrary_items), \
+            patch.object(self.main.library_catalog, "javlibrary_maker_avs", return_value=javlibrary_items), \
             patch.object(self.main.javdb, "get_listing", return_value=[]), \
-            patch.object(self.main, "cache_set"), \
-            patch.object(self.main, "cached_av_summary", return_value=None):
+            patch.object(self.main.metadata_cache, "cache_set"), \
+            patch.object(self.main.metadata_cache, "cached_av_summary", return_value=None):
             results = self.main.fetch_listing_sources("https://example.invalid/list", "PRESTIGE", 3, force_refresh=True)
 
         self.assertEqual([item["id"] for item in results], ["ABF-358", "ABF-356"])
@@ -339,8 +339,8 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
     def test_listing_cache_fourteen_items_satisfies_first_screen_probe(self) -> None:
         cached = [{"id": f"TEST-{index:03d}", "title": f"cached {index}"} for index in range(14)]
 
-        with patch.object(self.main, "cache_get", return_value=cached), \
-            patch.object(self.main, "fetch_listing_sources", side_effect=AssertionError("should not fetch external")):
+        with patch.object(self.main.metadata_cache, "cache_get", return_value=cached), \
+            patch.object(self.main.listings, "fetch_listing_sources", side_effect=AssertionError("should not fetch external")):
             results = self.main.cached_listing("https://javdb.com/makers/7R?f=download", limit=15, maker_name="S1 NO.1 STYLE")
 
         self.assertEqual(len(results), 14)
@@ -349,8 +349,8 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
     def test_listing_cache_twenty_eight_items_satisfies_load_more_probe(self) -> None:
         cached = [{"id": f"TEST-{index:03d}", "title": f"cached {index}"} for index in range(28)]
 
-        with patch.object(self.main, "cache_get", return_value=cached), \
-            patch.object(self.main, "fetch_listing_sources", side_effect=AssertionError("should not fetch external")):
+        with patch.object(self.main.metadata_cache, "cache_get", return_value=cached), \
+            patch.object(self.main.listings, "fetch_listing_sources", side_effect=AssertionError("should not fetch external")):
             results = self.main.cached_listing("https://javdb.com/makers/7R?f=download", limit=29, maker_name="S1 NO.1 STYLE")
 
         self.assertEqual(len(results), 28)
@@ -359,8 +359,8 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
     def test_listing_cache_partial_items_still_return_without_external_fetch(self) -> None:
         cached = [{"id": f"TEST-{index:03d}", "title": f"cached {index}"} for index in range(5)]
 
-        with patch.object(self.main, "cache_get", return_value=cached), \
-            patch.object(self.main, "fetch_listing_sources", side_effect=AssertionError("should not fetch external")):
+        with patch.object(self.main.metadata_cache, "cache_get", return_value=cached), \
+            patch.object(self.main.listings, "fetch_listing_sources", side_effect=AssertionError("should not fetch external")):
             results = self.main.cached_listing("https://javdb.com/makers/7R?f=download", limit=15, maker_name="S1 NO.1 STYLE")
 
         self.assertEqual(len(results), 5)
@@ -372,8 +372,8 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
             for index in range(1, 4)
         ]
 
-        with patch.object(self.main, "maker_listing_source_strategy", return_value="javlibrary"), \
-            patch.object(self.main, "javlibrary_maker_avs", return_value=javlibrary_items), \
+        with patch.object(self.main.listings, "maker_listing_source_strategy", return_value="javlibrary"), \
+            patch.object(self.main.library_catalog, "javlibrary_maker_avs", return_value=javlibrary_items), \
             patch.object(self.main.dmm, "get_listing_avs", side_effect=AssertionError("DMM should not be called")), \
             patch.object(self.main.dmm, "get_maker_avs", side_effect=AssertionError("DMM should not be called")), \
             patch.object(self.main.javdb, "get_listing", side_effect=AssertionError("JavDB should not be called")):
@@ -382,19 +382,19 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in results], ["ABF-003", "ABF-002", "ABF-001"])
 
     def test_disabled_javdb_source_skips_subscription_search_fallback(self) -> None:
-        with patch.object(self.main, "javdb_source_enabled", return_value=False), \
+        with patch.object(self.main.details, "javdb_source_enabled", return_value=False), \
             patch.object(self.main.dmm, "get_actress_avs", return_value=[]), \
-            patch.object(self.main, "javlibrary_actor_avs", return_value=[]), \
+            patch.object(self.main.library_catalog, "javlibrary_actor_avs", return_value=[]), \
             patch.object(self.main.javdb, "search_actress", side_effect=AssertionError("JavDB should not be called")):
             results = self.main.fetch_subscription_search("Alice", "actress")
 
         self.assertEqual(results, [])
 
     def test_disabled_javdb_source_skips_maker_javdb_strategy(self) -> None:
-        with patch.object(self.main, "javdb_source_enabled", return_value=False), \
-            patch.object(self.main, "maker_listing_source_strategy", return_value="javdb"), \
+        with patch.object(self.main.details, "javdb_source_enabled", return_value=False), \
+            patch.object(self.main.listings, "maker_listing_source_strategy", return_value="javdb"), \
             patch.object(self.main.javdb, "get_listing", side_effect=AssertionError("JavDB should not be called")), \
-            patch.object(self.main, "javlibrary_maker_avs", return_value=[]), \
+            patch.object(self.main.library_catalog, "javlibrary_maker_avs", return_value=[]), \
             patch.object(self.main.dmm, "get_listing_avs", return_value=[]), \
             patch.object(self.main.dmm, "get_maker_avs", return_value=[]):
             results = self.main.fetch_listing_sources("https://javdb.com/makers/7R?f=download", "S1 NO.1 STYLE", 3, force_refresh=False)
@@ -402,7 +402,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
         self.assertEqual(results, [])
 
     def test_dmm_movie_ranking_html_parser_extracts_rows(self) -> None:
-        from app.dmm_service import DMMService
+        from app.controller.dmm_service import DMMService
 
         html = """
         <table>
@@ -427,7 +427,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
         self.assertEqual(rows[0]["actresses"][0]["name"], "河北彩花（河北彩伽）")
 
     def test_dmm_ranking_normalizes_prefixed_limited_cids(self) -> None:
-        from app.dmm_service import DMMService
+        from app.controller.dmm_service import DMMService
 
         cases = {
             "h_346rebd1046tk1": "REBD-1046",
@@ -443,7 +443,7 @@ class MetadataSourceAlgorithmTest(unittest.TestCase):
                 self.assertEqual(DMMService.normalize_av_id_from_cid(cid), expected)
 
     def test_dmm_actress_ranking_html_parser_extracts_latest_work(self) -> None:
-        from app.dmm_service import DMMService
+        from app.controller.dmm_service import DMMService
 
         html = """
         <table>

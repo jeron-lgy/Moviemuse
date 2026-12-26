@@ -1,13 +1,13 @@
 <template>
   <BaseCard as="article" :class="cardClasses" padding="none">
-    <div v-if="$slots.menu" class="card-menu">
-      <slot name="menu" />
-    </div>
-
-    <button :class="posterClasses" type="button" @click="emitDetail">
-      <img v-if="coverUrl && !imageFailed" :src="coverUrl" alt="" loading="lazy" @error="imageFailed = true">
-      <span v-else>{{ coverPlaceholder }}</span>
-    </button>
+    <CoverActions @dismiss="$emit('dismiss')">
+      <button :class="posterClasses" type="button" :aria-label="'查看详情 ' + code" @click="emitDetail">
+        <img v-if="coverUrl && !imageFailed" :src="coverUrl" alt="" loading="lazy" @error="imageFailed = true">
+        <span v-else>{{ coverPlaceholder }}</span>
+      </button>
+      <template v-if="$slots.menu" #menu><slot name="menu" /></template>
+      <template #actions><slot name="actions" /></template>
+    </CoverActions>
 
     <div class="movie-body">
       <div class="code-line">
@@ -30,15 +30,14 @@
 
       <p v-if="displayNote" class="status-note">{{ displayNote }}</p>
 
-      <div class="card-actions">
-        <slot name="actions" />
-      </div>
+      <slot name="status" />
     </div>
   </BaseCard>
 </template>
 
 <script setup>
 import { computed, ref, watch } from 'vue'
+import CoverActions from './CoverActions.vue'
 import { BaseCard } from './ui'
 
 const props = defineProps({
@@ -76,7 +75,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['detail', 'poster', 'actor'])
+const emit = defineEmits(['detail', 'poster', 'actor', 'dismiss'])
 const imageFailed = ref(false)
 
 const code = computed(() => props.item.id || props.item.code || props.item.name || '未知')
@@ -85,7 +84,7 @@ const title = computed(() => props.item.title || props.item.name || props.item.i
 
 const cardClasses = computed(() => ['subscription-movie-card', props.variant ? `is-${props.variant}` : ''])
 const posterClasses = computed(() => ['poster', props.posterFit === 'cover' ? 'is-cover' : 'is-contain'])
-const displayNote = computed(() => props.statusNote || sourceNote(props.item))
+const displayNote = computed(() => props.statusNote || (props.item.presentation ? '' : sourceNote(props.item)))
 
 watch(() => props.coverUrl, () => {
   imageFailed.value = false
@@ -123,12 +122,11 @@ function emitDetail() {
   grid-template-rows: auto 1fr;
   width: 100%;
   min-width: 0;
-  min-height: 338px;
-  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+  min-height: 0;
+  transition: box-shadow .18s ease, border-color .18s ease;
 }
 
 .subscription-movie-card:hover {
-  transform: translateY(-2px);
   border-color: rgba(255, 56, 92, .34);
   box-shadow: 0 10px 30px rgba(0, 0, 0, .10);
 }
@@ -137,12 +135,6 @@ function emitDetail() {
   min-height: 0;
 }
 
-.card-menu {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 3;
-}
 
 .poster {
   display: grid;
@@ -178,16 +170,16 @@ function emitDetail() {
 
 .movie-body {
   display: grid;
-  grid-template-rows: auto minmax(44px, auto) minmax(0, auto) minmax(0, 1fr) auto;
-  gap: 10px;
+  grid-template-rows: auto minmax(44px, auto) minmax(0, auto) auto;
+  gap: 8px;
   max-width: 100%;
   min-width: 0;
-  min-height: 178px;
+  min-height: 132px;
   padding: 14px;
 }
 
 .subscription-movie-card.is-compact .movie-body {
-  min-height: 166px;
+  min-height: 118px;
   padding: 12px;
 }
 
@@ -197,9 +189,6 @@ function emitDetail() {
   line-height: 1.5;
 }
 
-.subscription-movie-card.is-compact .card-actions {
-  gap: 8px;
-}
 
 .code-line {
   display: flex;
@@ -210,11 +199,11 @@ function emitDetail() {
 }
 
 .code-line strong {
-  flex: none;
-  overflow: visible;
+  min-width: 0;
+  overflow: hidden;
   color: var(--mm-primary);
   font-weight: var(--mm-font-weight-semibold);
-  text-overflow: clip;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -267,17 +256,4 @@ h3 {
   -webkit-box-orient: vertical;
 }
 
-.card-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  padding-top: 4px;
-  margin-top: auto;
-}
-
-.card-actions:deep(.mm-button) {
-  width: 100%;
-  min-height: 34px;
-  padding-inline: 10px;
-}
 </style>

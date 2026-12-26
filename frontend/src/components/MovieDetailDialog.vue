@@ -1,4 +1,4 @@
-﻿<template>
+﻿﻿<template>
   <Teleport to="body">
     <div class="movie-detail-mask" @click.self="emit('close')">
       <section class="movie-detail-panel" role="dialog" aria-modal="true" :aria-label="dialogTitle">
@@ -787,7 +787,7 @@ video {
 
 .recommend-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 180px), 1fr));
   gap: 16px;
 }
 

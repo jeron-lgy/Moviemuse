@@ -8,8 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from app.scanner import IMAGE_EXTS, MovieFile, MovieGroup, scan_libraries
-from app.storage import MoveRequest, Storage
+from app.controller.scanner import IMAGE_EXTS, MovieFile, MovieGroup, scan_libraries
+from app.controller.storage import MoveRequest, Storage
 
 
 HOST = os.getenv("HOST", "127.0.0.1")

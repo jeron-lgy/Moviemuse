@@ -3,8 +3,15 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase, mock
+
+from app.controller.subtitles import settings as settings_module
+from app.controller.subtitles import status as status_module
+from app.shared import subtitle_runtime as runtime_module
+from app.shared.subtitle_service import SubtitleSettings
 
 
 class WorkerSystemMetricsTests(TestCase):
@@ -25,21 +32,21 @@ class WorkerSystemMetricsTests(TestCase):
         self.assertEqual([str(address) for address in network.hosts()], ["127.0.0.1"])
 
     def test_worker_discovery_resolves_local_hostname(self) -> None:
-        with mock.patch.object(self.main.socket, "gethostbyname", return_value="192.168.2.9"):
+        with mock.patch.object(self.main.socket, "gethostbyname", return_value="192.168.1.9"):
             network = self.main.worker_discovery_network("moviemuse.local")
 
-        self.assertEqual(str(network), "192.168.2.0/24")
+        self.assertEqual(str(network), "192.168.1.0/24")
 
     def test_controller_reports_reachable_worker_as_waiting_for_pairing(self) -> None:
         with (
-            mock.patch.object(self.main, "backend_url", return_value="http://192.168.2.46:18181"),
+            mock.patch.object(self.main.remote, "backend_url", return_value="http://192.168.1.46:18181"),
             mock.patch.object(
-                self.main,
+                self.main.remote,
                 "remote_get_with_timeout",
                 side_effect=self.main.HTTPException(status_code=401, detail="字幕 API token 不正确"),
             ),
-            mock.patch.object(self.main, "load_subtitle_jobs_cache", return_value={}),
-            mock.patch.object(self.main, "console_settings_payload", return_value={}),
+            mock.patch.object(status_module, "load_subtitle_jobs_cache", return_value={}),
+            mock.patch.object(status_module, "console_settings_payload", return_value={}),
         ):
             status = self.main.subtitle_backend_status()
 
@@ -58,20 +65,20 @@ class WorkerSystemMetricsTests(TestCase):
 
         with (
             mock.patch.object(
-                self.main,
+                settings_module,
                 "load_compute_config",
                 return_value={"subtitle_backend_token": "paired-token"},
             ),
-            mock.patch.object(self.main, "remote_http_client", return_value=context),
+            mock.patch.object(self.main.remote, "remote_http_client", return_value=context),
         ):
             result = self.main.test_subtitle_backend(
-                subtitle_backend_url="http://192.168.2.46:18181",
+                subtitle_backend_url="http://192.168.1.46:18181",
                 subtitle_backend_token=self.main.SECRET_PLACEHOLDER,
             )
 
         self.assertTrue(result["online"])
         client.get.assert_called_once_with(
-            "http://192.168.2.46:18181/api/subtitle/node/status",
+            "http://192.168.1.46:18181/api/subtitle/node/status",
             headers={"X-API-Key": "paired-token"},
         )
 
@@ -145,6 +152,68 @@ class WorkerSystemMetricsTests(TestCase):
             items = self.main.worker_activity_items()
 
         self.assertEqual(items[0]["error"], failure_line)
+
+    def test_translation_failure_is_reported_as_partial_success(self) -> None:
+        failed_job = SimpleNamespace(
+            id="subtitle-translation-failed",
+            status="failed",
+            progress=1.0,
+            message="翻译失败",
+            video_path="C:/Media/movie.mkv",
+            output_dir="C:/Media",
+            source_language=None,
+            target_language="zh",
+            detected_language="ja",
+            model="large-v3-turbo",
+            translate=True,
+            translate_backend="deepseek",
+            duration=60.0,
+            created_at=1.0,
+            updated_at=2.0,
+            started_at=1.0,
+            finished_at=2.0,
+            original_srt="C:/Media/movie.ja.srt",
+            translated_srt=None,
+            bilingual_srt=None,
+            original_vtt="C:/Media/movie.ja.vtt",
+            translated_vtt=None,
+            error="DeepSeek/OpenAI 兼容 API 未配置",
+        )
+        with (
+            mock.patch.object(self.main, "transcode_jobs_payload", return_value=[]),
+            mock.patch.object(self.main, "get_subtitle_service") as subtitle_service,
+        ):
+            subtitle_service.return_value.list_jobs.return_value = [failed_job]
+            items = self.main.worker_activity_items()
+
+        self.assertEqual(items[0]["type"], "translation")
+        self.assertEqual(items[0]["type_label"], "DeepSeek 翻译")
+        self.assertEqual(items[0]["status_label"], "识别完成 · 翻译失败")
+        self.assertEqual(items[0]["progress"], 86.0)
+        self.assertTrue(items[0]["partial_success"])
+
+    def test_translation_credentials_refresh_while_whisper_job_is_active(self) -> None:
+        current = SubtitleSettings(data_dir=Path(self.temporary.name), openai_api_key="")
+        refreshed = SubtitleSettings(
+            data_dir=Path(self.temporary.name),
+            default_translate_backend="deepseek",
+            openai_base_url="https://api.deepseek.com",
+            openai_api_key="new-key",
+            openai_model="deepseek-chat",
+        )
+        service = SimpleNamespace(settings=current, lock=threading.RLock())
+        previous_service = self.main.subtitle_runtime.subtitle_service
+        self.main.subtitle_runtime.subtitle_service = service
+        try:
+            with mock.patch.object(runtime_module, "load_subtitle_settings", return_value=refreshed):
+                changed = self.main.refresh_active_translation_settings(Path(self.temporary.name))
+        finally:
+            self.main.subtitle_runtime.subtitle_service = previous_service
+
+        self.assertTrue(changed)
+        self.assertEqual(current.default_translate_backend, "deepseek")
+        self.assertEqual(current.openai_api_key, "new-key")
+        self.assertEqual(current.openai_model, "deepseek-chat")
 
     def test_controller_payload_does_not_override_worker_local_settings(self) -> None:
         payload = self.main.remote_compute_settings_payload({

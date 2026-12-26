@@ -2,16 +2,32 @@ __pycache__/
 *.pyc
 .venv/
 data/
+docker-data/
+monitoring-data/
 trash/
 sample-media/
+whisper-models/
+gpu-runtime/
+model.bin
+*.safetensors
+*.ckpt
+initial_admin_password.txt
+compute_settings.json
+system_settings.json
+worker-id
+subtitle_jobs.json
 *.sqlite3
 *.sqlite3-*
+*.sqlite
+*.sqlite-*
 *.db
+*.db-*
 *.env
 .env
 .env.*
 !.env.example
 local.*
+/devtools/peers.json
 *.local
 secrets.*
 
@@ -21,6 +37,7 @@ secrets.*
 *.log
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
 
 # Frontend dependencies and generated build output.
 frontend/node_modules/
@@ -31,6 +48,8 @@ frontend/.vite/
 
 # Generated packages / temporary work dirs
 /dist/
+/deploy/unraid-frontend/*.tar
+/deploy/unraid-frontend/wheelhouse/*.whl
 /moviemuse-move-*/
 .tmp-*/
 tmp-tests/

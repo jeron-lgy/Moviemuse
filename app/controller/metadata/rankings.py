@@ -1,0 +1,106 @@
+"""DMM ranking retrieval, cache and public presentation."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from ..catalog import append_source_chain, canonical_av_id, explain_match, normalize_image_fields
+from ..dependencies import ControllerServices
+from ..dmm_service import dmm
+from .assets import MetadataAssets, public_metadata_item
+from .cache import MetadataCache, metadata_cache_key
+from .details import MetadataDetails
+from .sources import METADATA_DMM_RANKING_TTL
+
+
+def normalize_dmm_ranking_kind(value: object) -> str:
+    return "actress" if str(value or "").strip().lower() == "actress" else "movie"
+
+
+def normalize_dmm_ranking_term(kind: str, value: object) -> str:
+    if kind == "actress":
+        return "monthly"
+    term = str(value or "").strip().lower()
+    aliases = {
+        "day": "daily",
+        "daily": "daily",
+        "week": "week",
+        "weekly": "week",
+        "month": "monthly",
+        "monthly": "monthly",
+    }
+    return aliases.get(term, "daily")
+
+
+@dataclass
+class DmmRankings:
+    filter_avs_by_actor_limit: Callable[..., list[dict[str, Any]]]
+    metadata_assets: MetadataAssets
+    metadata_cache: MetadataCache
+    services: ControllerServices
+    details: MetadataDetails
+
+    def public_dmm_ranking(self, payload: dict[str, Any], *, cached: bool = False) -> dict[str, Any]:
+        kind = normalize_dmm_ranking_kind(payload.get("kind"))
+        term = normalize_dmm_ranking_term(kind, payload.get("term"))
+        raw_items = payload.get("items") if isinstance(payload.get("items"), list) else []
+        items: list[dict[str, Any]] = []
+        if kind == "actress":
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                row = normalize_image_fields({key: value for key, value in item.items() if not str(key).startswith("_")})
+                row["source"] = str(row.get("source") or "dmm")
+                row["source_scope"] = str(row.get("source_scope") or "ranking")
+                row = explain_match(row, default_reason="dmm_actress_ranking", default_confidence="medium")
+                items.append(row)
+        else:
+            rows = [
+                self.metadata_assets.annotate_unavailable_cover(public_metadata_item(explain_match(append_source_chain(item, "dmm"), default_reason="dmm_ranking", default_confidence="medium")))
+                for item in raw_items
+                if isinstance(item, dict) and canonical_av_id(item.get("id")) and re.fullmatch(r"[A-Z]{2,10}-\d{2,5}", canonical_av_id(item.get("id")))
+            ]
+            items = self.filter_avs_by_actor_limit(rows, context="dmm_ranking")
+        return {
+            "kind": kind,
+            "term": term,
+            "source": "dmm",
+            "cached": cached,
+            "fetched_at": payload.get("fetched_at", 0),
+            "items": items,
+        }
+
+    def cached_dmm_ranking(self, kind: str = "movie", term: str = "daily", limit: int = 100, *, force_refresh: bool = False) -> dict[str, Any]:
+        safe_kind = normalize_dmm_ranking_kind(kind)
+        safe_term = normalize_dmm_ranking_term(safe_kind, term)
+        safe_limit = max(1, min(100, int(limit or 100)))
+        key = metadata_cache_key("v2", safe_kind, safe_term, safe_limit)
+        if force_refresh:
+            payload = dmm.get_ranking(safe_kind, safe_term, safe_limit, force_refresh=True)
+            if payload.get("items"):
+                self.metadata_cache.cache_set("dmm_ranking", key, payload, METADATA_DMM_RANKING_TTL)
+                if safe_kind == "movie":
+                    self.details.remember_av_summaries([item for item in payload.get("items", []) if isinstance(item, dict)])
+            return self.public_dmm_ranking(payload, cached=False)
+        cached = self.metadata_cache.cache_get("dmm_ranking", key)
+        if isinstance(cached, dict) and cached.get("items"):
+            self.services.log("info", "metadata-cache", "DMM 榜单命中 SQLite 缓存", {
+                "stage": "dmm_ranking_cache_hit",
+                "kind": safe_kind,
+                "term": safe_term,
+                "limit": safe_limit,
+            })
+            return self.public_dmm_ranking(cached, cached=True)
+        payload = self.metadata_cache.cached_metadata(
+            "dmm_ranking",
+            key,
+            METADATA_DMM_RANKING_TTL,
+            lambda: dmm.get_ranking(safe_kind, safe_term, safe_limit, force_refresh=False),
+        )
+        if isinstance(payload, dict):
+            if safe_kind == "movie":
+                self.details.remember_av_summaries([item for item in payload.get("items", []) if isinstance(item, dict)])
+            return self.public_dmm_ranking(payload, cached=False)
+        return {"kind": safe_kind, "term": safe_term, "source": "dmm", "cached": False, "fetched_at": 0, "items": []}

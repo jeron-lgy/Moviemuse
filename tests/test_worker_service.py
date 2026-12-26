@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.worker_service import (
+from app.worker.worker_service import (
     DownloadControl,
     MODEL_BY_ID,
     WorkerModelService,
@@ -321,7 +321,7 @@ class WorkerModelServiceTests(unittest.TestCase):
                 job = service.start_download("base")
 
             with patch.dict("sys.modules", {"huggingface_hub": module}), patch(
-                "app.worker_service.httpx.Client", return_value=FakeClient()
+                "app.worker.worker_service.httpx.Client", return_value=FakeClient()
             ):
                 service._download(job["id"])
 

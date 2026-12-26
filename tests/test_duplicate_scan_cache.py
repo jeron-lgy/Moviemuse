@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.scan_state import SCAN_STALE_SECONDS, ScanCache, ScanSnapshot
-from app.scanner import ScanResult
+from app.controller.scan_state import SCAN_STALE_SECONDS, ScanCache, ScanSnapshot
+from app.controller.scanner import ScanResult
 
 
 class DuplicateScanCacheTest(unittest.TestCase):

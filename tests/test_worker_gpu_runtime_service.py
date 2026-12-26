@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from unittest import TestCase, mock
 
-from app.worker_gpu_runtime_service import REQUIRED_DLLS, WorkerGpuRuntimeService, gpu_runtime_bin_dirs
+from app.worker.worker_gpu_runtime_service import REQUIRED_DLLS, WorkerGpuRuntimeService, gpu_runtime_bin_dirs
 
 
 def create_runtime_files(root: Path) -> None:
@@ -65,7 +65,7 @@ class WorkerGpuRuntimeServiceTests(TestCase):
 
             with (
                 mock.patch.dict(os.environ, {"PATH": ""}, clear=False),
-                mock.patch("app.worker_gpu_runtime_service.subprocess.run", side_effect=fake_run),
+                mock.patch("app.worker.worker_gpu_runtime_service.subprocess.run", side_effect=fake_run),
             ):
                 started = service.start_install()
                 self.assertIn(started["status"], {"installing", "installed_restart_required"})

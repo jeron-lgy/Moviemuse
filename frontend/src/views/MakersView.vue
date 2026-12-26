@@ -48,6 +48,7 @@
       <BaseCard as="div" class="empty" v-else-if="!movies.length">该厂牌暂时没有作品数据。</BaseCard>
       <div v-else class="card-grid">
         <SubscriptionMovieCard
+          @dismiss="closeMenus"
           v-for="item in movies"
           :key="item.url || item.id"
           :item="item"
@@ -89,6 +90,8 @@
 
     <SubscribeAvDialog
       v-if="subscribeItem"
+      :preview="avQuery.data.value?.subscription_preview === true"
+      :trial-available="avQuery.data.value?.single_trial?.phase === 'armed' && !isMovieSubscribed(subscribeItem)"
       :item="subscribeItem"
       :cover-url="proxyImage(subscribeItem.cover, subscribeItem)"
       :submitting="submitting"
@@ -391,7 +394,7 @@ function closeMenus() {
   movieMenuId.value = ''
 }
 
-async function confirmSubscribe(filters) {
+async function confirmSubscribe(filters, live = false) {
   if (!subscribeItem.value) return
   submitting.value = true
   errorMessage.value = ''
@@ -399,12 +402,14 @@ async function confirmSubscribe(filters) {
   try {
     const payload = await postJson('/api/subscriptions/av', {
       ...subscribeItem.value,
+      single_trial: live,
       filters: { ...filters },
       subscription_mode: filters.subscription_mode
     })
     updateSubscriptionCache(payload.subscription)
     await avQuery.refetch()
-    successMessage.value = `${subscribeItem.value.id} 已加入订阅`
+    successMessage.value = live ? '已提交下载，可在订阅页查看进度。' :
+      `${subscribeItem.value.id} 已加入订阅${avQuery.data.value?.subscription_preview ? '，仅预览，未发起下载' : ''}`
     subscribeItem.value = null
   } catch (error) {
     errorMessage.value = error.message || '订阅失败'

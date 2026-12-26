@@ -48,18 +48,12 @@
 
       <div v-else-if="activeKind === 'actress'" class="actress-grid">
         <BaseCard v-for="item in items" :key="`${item.rank}-${item.name}`" as="article" class="actress-card" padding="none">
-          <button class="actress-cover" type="button" @click="openActress(item)">
-            <img v-if="item.cover" :src="actressCoverUrl(item)" alt="" loading="lazy">
-            <span v-else>暂无头像</span>
-          </button>
-          <div class="actress-body">
-            <div class="actress-title-row">
-              <h3>{{ item.name }}</h3>
-              <span>{{ item.product_count || 0 }} 部</span>
-            </div>
-            <p class="latest-title">{{ item.latest_title || '暂无最新作标题' }}</p>
-            <p class="latest-date">{{ item.latest_release_date || item.latest_date || '未知日期' }}</p>
-            <div class="card-actions">
+          <CoverActions>
+            <button class="actress-cover" :aria-label="'查看作品 ' + item.name" type="button" @click="openActress(item)">
+              <img v-if="item.cover" :src="actressCoverUrl(item)" alt="" loading="lazy">
+              <span v-else>暂无头像</span>
+            </button>
+            <template #actions>
               <BaseButton type="button" @click="openActress(item)">查看作品</BaseButton>
               <SubscriptionHoverButton
                 v-if="isActressSubscribed(item)"
@@ -69,13 +63,22 @@
               <BaseButton v-else variant="primary" type="button" :disabled="busyActress === item.name" @click="subscribeActress(item)">
                 {{ actressSubscribeLabel(item) }}
               </BaseButton>
+            </template>
+          </CoverActions>
+          <div class="actress-body">
+            <div class="actress-title-row">
+              <h3>{{ item.name }}</h3>
+              <span>{{ item.product_count || 0 }} 部</span>
             </div>
+            <p class="latest-title">{{ item.latest_title || '暂无最新作标题' }}</p>
+            <p class="latest-date">{{ item.latest_release_date || item.latest_date || '未知日期' }}</p>
           </div>
         </BaseCard>
       </div>
 
       <div v-else class="movie-grid">
         <SubscriptionMovieCard
+          @dismiss="closeMenus"
           v-for="item in items"
           :key="item.url || item.id"
           :item="item"
@@ -114,6 +117,8 @@
 
     <SubscribeAvDialog
       v-if="subscribeItem"
+      :preview="avQuery.data.value?.subscription_preview === true"
+      :trial-available="avQuery.data.value?.single_trial?.phase === 'armed' && !isMovieSubscribed(subscribeItem)"
       :item="subscribeItem"
       :cover-url="proxyImage(subscribeItem.cover, subscribeItem)"
       :submitting="submitting"
@@ -140,6 +145,7 @@ import { useRoute, useRouter } from 'vue-router'
 import MovieDetailDialog from '../components/MovieDetailDialog.vue'
 import SubscribeAvDialog from '../components/SubscribeAvDialog.vue'
 import SubscriptionHoverButton from '../components/SubscriptionHoverButton.vue'
+import CoverActions from '../components/CoverActions.vue'
 import SubscriptionMovieCard from '../components/SubscriptionMovieCard.vue'
 import { api, postJson } from '../lib/api'
 import { imageProxyUrl } from '../lib/images'
@@ -379,7 +385,7 @@ function openMaker(link) {
   router.push({ path: '/makers', query: { url: link.url, name: link.name || '' } })
 }
 
-async function confirmSubscribe(filters) {
+async function confirmSubscribe(filters, live = false) {
   if (!subscribeItem.value) return
   submitting.value = true
   errorMessage.value = ''
@@ -387,12 +393,14 @@ async function confirmSubscribe(filters) {
   try {
     const payload = await postJson('/api/subscriptions/av', {
       ...subscribeItem.value,
+      single_trial: live,
       filters: { ...filters },
       subscription_mode: filters.subscription_mode
     })
     updateSubscriptionCache('av', payload.subscription)
     await avQuery.refetch()
-    successMessage.value = `${subscribeItem.value.id} 已加入订阅`
+    successMessage.value = live ? '已提交下载，可在订阅页查看进度。' :
+      `${subscribeItem.value.id} 已加入订阅${avQuery.data.value?.subscription_preview ? '，仅预览，未发起下载' : ''}`
     subscribeItem.value = null
   } catch (error) {
     errorMessage.value = error.message || '订阅失败'
@@ -601,12 +609,6 @@ function formatTime(value) {
   -webkit-box-orient: vertical;
 }
 
-.card-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 4px;
-}
 
 .more-menu {
   position: relative;
@@ -690,8 +692,6 @@ function formatTime(value) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .card-actions {
-    grid-template-columns: 1fr;
-  }
+
 }
 </style>

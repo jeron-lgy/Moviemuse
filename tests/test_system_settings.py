@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.system_settings import SystemSettingsService
+from app.controller.system_settings import SystemSettingsService
 
 
 class SystemSettingsTest(unittest.TestCase):

@@ -11,17 +11,21 @@
       <BaseButton variant="primary"  type="submit" :disabled="loading || !keyword">{{ loading ? '搜索中' : '搜索' }}</BaseButton>
     </BaseCard>
 
+    <NoticeBanner v-if="trial">{{ trial.av }} {{ trial.message }}{{ trial.resident ? ' · 新订阅默认下载到标准库，可在确认前取消勾选。' : trial.phase === 'armed' ? ' · 勾选下载并入库后将真实下载。' : '' }}</NoticeBanner>
+    <NoticeBanner v-else-if="preview">订阅预览 · 使用真实数据搜索，订阅只写入开发副本，不会推送下载。</NoticeBanner>
     <NoticeBanner v-if="errorMessage" tone="error">{{ errorMessage }}</NoticeBanner>
+    <NoticeBanner v-else-if="notice">{{ notice }}</NoticeBanner>
 
     <section class="result-section">
       <div class="section-head">
         <h2>{{ resultTitle }}</h2>
         <span>{{ javdbResults.length }} 条</span>
       </div>
-      <BaseCard as="div" class="empty" v-if="loading" >正在读取 JavDB...</BaseCard>
-      <BaseCard as="div" class="empty" v-else-if="!javdbResults.length">暂无 JavDB 结果。</BaseCard>
+      <BaseCard as="div" class="empty" v-if="loading">正在查询影片和演员资料…</BaseCard>
+      <BaseCard as="div" class="empty" v-else-if="!javdbResults.length">{{ keyword ? '暂无匹配资料。' : '输入番号或演员名开始搜索。' }}</BaseCard>
       <div v-else class="card-grid">
         <SubscriptionMovieCard
+          @dismiss="closeMenus"
           v-for="item in javdbResults"
           :key="item.url || item.id"
           :item="item"
@@ -78,14 +82,16 @@
             <strong>{{ item.title }}</strong>
             <p>{{ item.pubDate || item.created_at || item.size || '' }}</p>
           </div>
-          <BaseButton as="a"  :href="item.url" target="_blank" rel="noreferrer">打开</BaseButton>
-          <BaseButton variant="primary"  type="button" @click="downloadMteam(item)">下载</BaseButton>
+          <BaseButton v-if="/^https?:\/\//i.test(item.link || item.url)" as="a" :href="item.link || item.url" target="_blank" rel="noreferrer">打开</BaseButton>
+          <BaseButton v-if="!preview" variant="primary" type="button" @click="downloadMteam(item)">下载</BaseButton>
         </div>
       </BaseCard>
     </section>
 
     <SubscribeAvDialog
       v-if="subscribeItem"
+      :trial-available="trial?.phase === 'armed' && !isMovieSubscribed(subscribeItem)"
+      :preview="preview"
       :item="subscribeItem"
       :cover-url="proxyImage(subscribeItem.cover, subscribeItem)"
       :submitting="submitting"
@@ -149,6 +155,7 @@ const keyword = ref(String(route.query.q || ''))
 const searchType = ref(String(route.query.type || 'av'))
 const loading = ref(false)
 const errorMessage = ref('')
+const notice = ref('')
 const results = ref([])
 const mteam = ref(null)
 const subscribeItem = ref(null)
@@ -164,7 +171,8 @@ const avQuery = useQuery({
   queryKey: ['subscriptions', 'av'],
   queryFn: () => api('/api/subscriptions/av'),
   staleTime: 300_000,
-  refetchInterval: false
+  refetchInterval: query => ['checking', 'adding', 'downloading', 'stage', 'processing', 'publish', 'indexing']
+    .includes(query.state.data?.single_trial?.phase) ? 15000 : false
 })
 
 const actressQuery = useQuery({
@@ -175,12 +183,14 @@ const actressQuery = useQuery({
 })
 
 const javdbResults = computed(() => Array.isArray(results.value) ? results.value : [])
+const preview = computed(() => avQuery.data.value?.subscription_preview === true)
+const trial = computed(() => avQuery.data.value?.single_trial)
 const mteamResults = computed(() => Array.isArray(mteam.value?.results) ? mteam.value.results : [])
 const avSubscriptions = computed(() => Array.isArray(avQuery.data.value?.subscriptions) ? avQuery.data.value.subscriptions : [])
 const actressSubscriptions = computed(() => Array.isArray(actressQuery.data.value?.subscriptions) ? actressQuery.data.value.subscriptions : [])
 const actressMode = computed(() => !!route.query.actress_id)
 const pageTitle = computed(() => actressMode.value ? `${String(route.query.actress_name || keyword.value || '女优')} 的番号` : '搜索')
-const pageDescription = computed(() => actressMode.value ? '查看该女优的 JavDB 番号列表，可继续订阅单个番号。' : '搜索番号和女优，JavDB 与 MTeam 结果会在同一页分区显示。')
+const pageDescription = computed(() => actressMode.value ? '查看该演员的作品，可继续订阅单个番号。' : '搜索番号或演员名，影片资料和 MTeam 资源会分区显示。')
 const resultTitle = computed(() => actressMode.value ? '番号列表' : '搜索结果')
 const mteamMessage = computed(() => {
   if (!mteam.value) return ''
@@ -188,6 +198,7 @@ const mteamMessage = computed(() => {
   return mteam.value.message || ''
 })
 
+let requestId = 0
 watch(
   () => route.query,
   () => loadRouteQuery(),
@@ -208,34 +219,46 @@ function loadRouteQuery() {
 
 async function runSearch(updateRoute = true) {
   if (!keyword.value) return
+  if (updateRoute && (actressMode.value || route.query.q !== keyword.value || route.query.type !== searchType.value)) {
+    // The route watcher owns the request for a new URL. A repeated search refreshes in place.
+    return router.replace({ path: '/subscription-search', query: { q: keyword.value, type: searchType.value } })
+  }
+  const id = ++requestId
   loading.value = true
+  notice.value = ''
   errorMessage.value = ''
   try {
-    if (updateRoute) router.replace({ path: '/subscription-search', query: { q: keyword.value, type: searchType.value } })
     const payload = await api(`/api/subscriptions/search?q=${encodeURIComponent(keyword.value)}&type=${encodeURIComponent(searchType.value)}&include_mteam=true`)
+    if (id !== requestId) return
+    if (payload.local_fallback) notice.value = '在线资料源未返回匹配资料，已显示本地保存的记录。'
     if (payload.status === 'error') {
-      errorMessage.value = payload.message || 'JavDB 当前不可用'
+      errorMessage.value = payload.message || '资料源当前不可用'
     }
     results.value = payload.results || []
     mteam.value = payload.mteam || null
   } catch (error) {
+    if (id !== requestId) return
     errorMessage.value = error.message || '搜索失败'
     results.value = []
     mteam.value = null
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
 async function loadActressAvs(actressId, actressName = '') {
   if (!actressId) return
+  const id = ++requestId
   loading.value = true
+  notice.value = ''
   errorMessage.value = ''
   mteam.value = null
   try {
     const payload = await api(`/api/subscriptions/actress/${encodeURIComponent(actressId)}/avs`)
+    if (id !== requestId) return
+    if (payload.local_fallback) notice.value = '在线资料源未返回作品，当前仅显示已订阅的影片。'
     if (payload.status === 'error') {
-      errorMessage.value = payload.message || 'JavDB 当前不可用'
+      errorMessage.value = payload.message || '资料源当前不可用'
     }
     results.value = (payload.results || []).map((item) => ({
       ...item,
@@ -243,10 +266,11 @@ async function loadActressAvs(actressId, actressName = '') {
       source_actress_name: actressName
     }))
   } catch (error) {
+    if (id !== requestId) return
     errorMessage.value = error.message || '读取女优番号失败'
     results.value = []
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -354,7 +378,8 @@ async function confirmActressSubscribe() {
     })
     updateSubscriptionCache('actress', payload.subscription)
     await actressQuery.refetch()
-    errorMessage.value = `${item.name || item.title} 已订阅`
+    errorMessage.value = ''
+    notice.value = `${item.name || item.title} 已订阅`
     actressSubscribeItem.value = null
   } catch (error) {
     errorMessage.value = error.message || '订阅女优失败'
@@ -363,18 +388,21 @@ async function confirmActressSubscribe() {
   }
 }
 
-async function confirmSubscribe(filters) {
+async function confirmSubscribe(filters, live = false) {
   if (!subscribeItem.value) return
   submitting.value = true
   try {
     const payload = await postJson('/api/subscriptions/av', {
       ...subscribeItem.value,
+      single_trial: live,
       filters: { ...filters },
       subscription_mode: filters.subscription_mode
     })
     updateSubscriptionCache('av', payload.subscription)
     await avQuery.refetch()
-    errorMessage.value = `${subscribeItem.value.id} 已加入订阅`
+    errorMessage.value = ''
+    notice.value = live ? '已提交订阅，查重并匹配资源后开始下载。' :
+      `${subscribeItem.value.id} 已加入订阅${preview.value ? '，仅预览，未发起下载' : ''}`
     subscribeItem.value = null
   } catch (error) {
     errorMessage.value = error.message || '订阅失败'
@@ -402,7 +430,8 @@ async function cancelMovieSubscription(item) {
     await api(`/api/subscriptions/av/${encodeURIComponent(id)}`, { method: 'DELETE' })
     removeSubscriptionCacheItem('av', id)
     await avQuery.refetch()
-    errorMessage.value = `${id} 已取消订阅`
+    errorMessage.value = ''
+    notice.value = `${id} 已取消订阅`
   } catch (error) {
     errorMessage.value = error.message || '取消订阅失败'
   } finally {
@@ -419,7 +448,8 @@ async function cancelActressSubscription(item) {
     await api(`/api/subscriptions/actress/${encodeURIComponent(id)}`, { method: 'DELETE' })
     removeSubscriptionCacheItem('actress', id)
     await actressQuery.refetch()
-    errorMessage.value = `${current?.name || item?.name || item?.title || id} 已取消订阅`
+    errorMessage.value = ''
+    notice.value = `${current?.name || item?.name || item?.title || id} 已取消订阅`
   } catch (error) {
     errorMessage.value = error.message || '取消女优订阅失败'
   } finally {
@@ -450,8 +480,10 @@ function removeSubscriptionCacheItem(type, id) {
 
 async function downloadMteam(item) {
   try {
-    await postJson('/api/mteam/download', item)
-    errorMessage.value = 'MTeam 种子已推送'
+    const result = await postJson('/api/mteam/download', item)
+    if (result.status !== 'ok') throw new Error(result.message || 'MTeam 下载未执行')
+    errorMessage.value = ''
+    notice.value = result.message || 'MTeam 种子已推送'
   } catch (error) {
     errorMessage.value = error.message || 'MTeam 下载失败'
   }
@@ -518,7 +550,7 @@ function openMaker(link) {
 
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
   gap: 16px;
 }
 

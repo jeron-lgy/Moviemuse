@@ -7,10 +7,42 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.worker_readiness_service import WorkerReadinessService
+from app.worker.worker_readiness_service import WorkerReadinessService
 
 
 class WorkerReadinessServiceTest(unittest.TestCase):
+    def test_probe_never_writes_outside_the_configured_worker_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = self.ready_inputs(root)
+            payload["settings"].allowed_media_dirs = [root / "locked"]
+            service = WorkerReadinessService()
+            with (patch.object(service, "_ffmpeg_check", return_value={"id": "ffmpeg", "status": "pass"}),
+                  patch.object(Path, "open") as opened, patch.object(Path, "unlink") as removed):
+                result = service.scan(**payload)
+            self.assertFalse(result["ready"])
+            opened.assert_not_called()
+            removed.assert_not_called()
+            read = next(c for c in result["checks"] if c["id"] == "media_read")
+            self.assertIn("允许", read["detail"])
+
+    def test_probe_collision_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (patch("app.worker.worker_readiness_service.os.getpid", return_value=12),
+                  patch("app.worker.worker_readiness_service.uuid.uuid4", return_value=SimpleNamespace(hex="abcd"))):
+                collision = root / ".moviemuse-worker-write-test-12-abcd.tmp"
+                collision.write_bytes(b"existing")
+                read, write = WorkerReadinessService._media_access_check([root], [root])
+                self.assertEqual((read["status"], write["status"]), ("pass", "fail"))
+                self.assertEqual(collision.read_bytes(), b"existing")
+
+    def test_missing_ffmpeg_explains_the_external_dependency(self):
+        with patch("app.worker.worker_readiness_service.shutil.which", return_value=None):
+            check = WorkerReadinessService._ffmpeg_check("missing-ffmpeg")
+        self.assertIn("PATH", check["detail"])
+        self.assertEqual(WorkerReadinessService._next_action([check])["id"], "ffmpeg")
+
     def ready_inputs(self, root: Path) -> dict[str, object]:
         return {
             "settings": SimpleNamespace(path_map=[("/media", str(root))]),
@@ -23,14 +55,21 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             "ffmpeg_bin": "ffmpeg",
         }
 
+    def test_missing_ffprobe_blocks_transcode_readiness(self) -> None:
+        with (patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"),
+              patch("app.worker.worker_readiness_service.find_ffprobe", return_value=None)):
+            result = WorkerReadinessService._ffmpeg_check("ffmpeg")
+        self.assertEqual(result["status"], "fail")
+        self.assertIn("ffprobe", str(result))
+
     def test_ready_scan_verifies_read_write_and_removes_probe(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             (root / "media.mkv").write_bytes(b"video")
             service = WorkerReadinessService()
             encoder_output = " V..... av1_nvenc NVIDIA NVENC av1 encoder\n V..... hevc_nvenc NVIDIA NVENC hevc encoder"
-            with patch("app.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
-                "app.worker_readiness_service.subprocess.run",
+            with patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
+                "app.worker.worker_readiness_service.subprocess.run",
                 return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout=encoder_output, stderr=""),
             ):
                 result = service.scan(**self.ready_inputs(root))
@@ -49,8 +88,8 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             service = WorkerReadinessService()
             payload = self.ready_inputs(Path(temp_dir))
             payload["settings"] = SimpleNamespace(path_map=[])
-            with patch("app.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
-                "app.worker_readiness_service.subprocess.run",
+            with patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
+                "app.worker.worker_readiness_service.subprocess.run",
                 return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout="av1_nvenc", stderr=""),
             ):
                 result = service.scan(**payload)
@@ -65,8 +104,8 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             service = WorkerReadinessService()
             payload = self.ready_inputs(Path(temp_dir))
             payload["compute_enabled"] = False
-            with patch("app.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
-                "app.worker_readiness_service.subprocess.run",
+            with patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
+                "app.worker.worker_readiness_service.subprocess.run",
                 return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout="av1_nvenc", stderr=""),
             ):
                 result = service.scan(**payload)
@@ -81,8 +120,8 @@ class WorkerReadinessServiceTest(unittest.TestCase):
             payload = self.ready_inputs(Path(temp_dir))
             payload["compute_enabled"] = False
             payload["gpu_runtime"] = {"status": "installing", "job": {"message": "正在安装 GPU 运行环境"}}
-            with patch("app.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
-                "app.worker_readiness_service.subprocess.run",
+            with patch("app.worker.worker_readiness_service.shutil.which", return_value="ffmpeg"), patch(
+                "app.worker.worker_readiness_service.subprocess.run",
                 return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout="av1_nvenc", stderr=""),
             ):
                 result = service.scan(**payload)

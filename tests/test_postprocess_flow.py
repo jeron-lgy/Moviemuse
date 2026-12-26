@@ -8,9 +8,12 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 
@@ -64,8 +67,11 @@ class PostprocessFlowTest(unittest.TestCase):
         main.postprocess_service = None
         main.subscription_service = None
         main.system_settings_service = None
-        main.subtitle_service = None
+        main.subtitle_runtime.subtitle_service = None
         main.app_log_service = None
+        # These scenarios add tasks to an already initialized, current installation.
+        from app.controller.upgrade import prepare_controller
+        prepare_controller(self.root / "data", main.controller_services)
         with main.transcode_jobs_lock:
             main.transcode_jobs.clear()
 
@@ -73,10 +79,16 @@ class PostprocessFlowTest(unittest.TestCase):
         shutil.rmtree(self.root, ignore_errors=True)
 
     def wait_for_task(self, task_id: str) -> dict[str, object]:
+        from app.controller.worker_results import local_step_active
+
         post = self.main.get_postprocess_service()
         for _ in range(80):
             task = post.get_task(task_id)
             assert task is not None
+            # Activation still updates subscription state after persisting "completed".
+            if local_step_active(task_id):
+                time.sleep(0.05)
+                continue
             if task["status"] not in {"ready_to_run", "sent_to_worker", "worker_done", "transcode_validating", "jellyfin_refreshing"}:
                 return task
             time.sleep(0.25)
@@ -255,8 +267,8 @@ class PostprocessFlowTest(unittest.TestCase):
         (output_root / "SONE-250.mp4").write_bytes(b"video")
         self.main.get_postprocess_service().update_settings({"output_dir": str(output_root)})
 
-        with patch.object(self.main, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
-            patch.object(self.main, "find_jellyfin_item_for_video", return_value={
+        with patch.object(self.main.jellyfin, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
+            patch.object(self.main.repair, "find_jellyfin_item_for_video", return_value={
                 "Id": "item-1",
                 "Name": "SONE-250",
                 "Path": str(output_root / "SONE-250.mp4"),
@@ -279,14 +291,14 @@ class PostprocessFlowTest(unittest.TestCase):
         (output_root / "SONE-250.mp4").write_bytes(b"video")
         self.main.get_postprocess_service().update_settings({"output_dir": str(output_root)})
 
-        with patch.object(self.main, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
-            patch.object(self.main, "find_jellyfin_item_for_video", return_value={
+        with patch.object(self.main.jellyfin, "jellyfin_config", return_value={"url": "http://jf", "api_key": "key"}), \
+            patch.object(self.main.repair, "find_jellyfin_item_for_video", return_value={
                 "Id": "item-1",
                 "Name": "SONE-250",
                 "Path": str(output_root / "SONE-250.mp4"),
                 "People": [],
             }), \
-            patch.object(self.main, "refresh_jellyfin_item_metadata", return_value={"status": "refreshed"}) as refresh:
+            patch.object(self.main.repair, "refresh_jellyfin_item_metadata", return_value={"status": "refreshed"}) as refresh:
             applied = self.main.jellyfin_actor_refresh_candidates(apply=True)
 
         self.assertEqual(applied["target_items"], 1)
@@ -294,17 +306,17 @@ class PostprocessFlowTest(unittest.TestCase):
         refresh.assert_called_once()
 
     def test_postprocess_schema_migrates_existing_partial_table(self) -> None:
-        from app.postprocess_service import PostprocessService
+        from app.controller.postprocess_service import PostprocessService
 
         data_dir = self.root / "migrate-data"
         data_dir.mkdir()
         db_file = data_dir / "subscriptions.sqlite3"
-        with sqlite3.connect(db_file) as conn:
+        with closing(sqlite3.connect(db_file)) as conn, conn:
             conn.execute("CREATE TABLE postprocess_tasks (id TEXT PRIMARY KEY)")
 
         service = PostprocessService(data_dir)
         task = service.create_task(av_id="TEST-MIGRATE", task_type="subscription")
-        with sqlite3.connect(db_file) as conn:
+        with closing(sqlite3.connect(db_file)) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(postprocess_tasks)").fetchall()}
 
         self.assertIn("torrent_hash", columns)
@@ -820,6 +832,22 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(completed["data"]["source_trash"]["status"], "skipped")
         self.assertTrue(any(event["stage"] == "source_trashing_skipped" for event in events))
 
+    def test_instant_play_never_recycles_or_refreshes_the_whole_library(self) -> None:
+        post = self.main.get_postprocess_service()
+        source = self.root / "downloads" / "MMPLAY-12345678.mp4"
+        make_sample_video(source)
+        post.update_settings(dict(auto_transcode_enabled=False, auto_subtitle_enabled=False,
+                                  external_qb_trash_source_enabled=True, download_dir=str(source.parent),
+                                  output_dir=str(self.root / "output")))
+        task = post.create_task(av_id=source.stem, task_type="external_qb", status="ready_to_run",
+                                data={"instant_play": {"path": "/media/test/owned.mp4"}})
+        post.update_task(task["id"], input_path=str(source))
+        self.assertEqual(self.main.validate_and_activate_postprocess_task(task["id"])["status"], "completed")
+        data = post.get_task(task["id"])["data"]
+        self.assertTrue(source.exists())
+        self.assertEqual(data["source_trash"]["status"], "skipped")
+        self.assertIn("单项刷新", data["jellyfin_refresh"]["message"])
+
     def test_external_qb_task_trashes_source_when_enabled(self) -> None:
         post = self.main.get_postprocess_service()
         download_dir = self.root / "downloads"
@@ -857,7 +885,7 @@ class PostprocessFlowTest(unittest.TestCase):
         task = post.create_task(av_id=av_id, task_type="wash_chinese", status="ready_to_run")
         service.update_av_wash(av_id, {"mode": "chinese", "status": "requested", "task_id": task["id"]})
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.post(f"/api/postprocess/tasks/{task['id']}/cancel")
 
@@ -893,7 +921,7 @@ class PostprocessFlowTest(unittest.TestCase):
         task = post.create_task(av_id="DELETE-FAILED-001", task_type="subscription", status="failed")
         post.add_event(task["id"], "error", "failed", "测试失败任务")
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.delete(f"/api/postprocess/tasks/{task['id']}")
 
@@ -905,7 +933,7 @@ class PostprocessFlowTest(unittest.TestCase):
         post = self.main.get_postprocess_service()
         task = post.create_task(av_id="DELETE-ACTIVE-001", task_type="subscription", status="ready_to_run")
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.delete(f"/api/postprocess/tasks/{task['id']}")
 
@@ -920,7 +948,7 @@ class PostprocessFlowTest(unittest.TestCase):
         task = post.create_task(av_id=av_id, task_type="wash_chinese", status="ready_to_run")
         service.update_av_wash(av_id, {"mode": "chinese", "status": "requested", "task_id": task["id"]})
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.post(f"/api/subscriptions/av/{av_id}/wash", json={"mode": "chinese", "status": "cancelled"})
 
@@ -1015,6 +1043,40 @@ class PostprocessFlowTest(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertTrue(self.main.console_auth_required_path(path))
+
+    def test_subscription_service_is_shared_during_concurrent_initialization(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(4)
+        def load():
+            start.wait(timeout=5)
+            return self.main.get_subscription_service()
+
+        def create(_):
+            time.sleep(0.03)
+            return object()
+
+        with patch.object(self.main, "subscription_service", None), patch.object(
+            self.main, "SubscriptionService", side_effect=create
+        ) as factory, ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(load) for _ in range(4)]
+            services = [future.result(timeout=5) for future in futures]
+        self.assertEqual(factory.call_count, 1)
+        self.assertTrue(all(service is services[0] for service in services))
+
+    def test_subscription_preview_records_match_without_creating_download(self):
+        av = {"id": "TEST-PREVIEW", "title": "preview"}
+        service = self.main.get_subscription_service()
+        service.subscribe_av(av)
+        with patch.dict(os.environ, MOVIEMUSE_SUBSCRIPTION_PREVIEW="1"), patch.object(
+            self.main, "search_mteam", return_value={"results": [{"id": "45", "title": av["id"]}]}
+        ), patch("app.controller.subscriptions.acquisition.download_mteam_torrent") as download:
+            result = self.main.download_av_from_mteam(av)
+            download.assert_not_called()
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(next(v for v in service.get_subscribed_av() if v["id"] == av["id"])["mteam_torrent_id"], "45")
+        self.assertFalse(self.main.get_postprocess_service().list_tasks(limit=1))
 
     def test_subscription_postprocess_task_fails_when_mteam_result_has_no_id(self) -> None:
         service = self.main.get_subscription_service()
@@ -1347,6 +1409,81 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(calls[0]["post_task"]["id"], task["id"])
         self.assertEqual(post.get_task(task["id"])["torrent_hash"], "retry-hash")
 
+    def test_subscription_multiple_acquisitions_preserve_binding_and_reads(self):
+        service = self.main.get_subscription_service()
+        post = self.main.get_postprocess_service()
+        av_id = "TST-123"
+        service.subscribe_av({"id": av_id, "title": "test"})
+        service.update_av_download(av_id, {"qb_hash": "original", "download_status": "error"})
+        for kind, value in [("subscription", "original"), ("external_qb", "later")]:
+            task = post.create_task(av_id=av_id, task_type=kind, status="waiting_worker")
+            post.update_task(task["id"], torrent_hash=value, input_path=str(self.root / (value + ".mp4")))
+        def current():
+            return next(item for item in service.get_subscribed_av() if item["id"] == av_id)
+
+        before = dict(current())
+        self.main.subscription_api.api_get_subscribed_av()
+        self.assertEqual(current(), before)
+        library = self.main.subscription_library
+        self.assertIsNone(library.sync_subscription_task_state(post.get_task(task["id"])))
+        self.assertEqual(current(), before)
+        library.reconcile_subscription_existing_media(current())
+        self.assertEqual(current()["qb_hash"], "original")
+        self.assertEqual(current()["download_status"], "waiting_worker")
+        service.update_av_download(av_id, {"qb_hash": "", "download_status": "error"})
+        before = dict(current())
+        _, held = library.reconcile_subscription_existing_media(current())
+        self.assertEqual(held["status"], "conflict")
+        library.sync_subscription_postprocess_states()
+        self.assertEqual(current(), before)
+
+    def test_subscription_keeps_external_link_beyond_first_page_and_qb_only(self):
+        service = self.main.get_subscription_service()
+        library = self.main.subscription_library
+        post = self.main.get_postprocess_service()
+        av_id = "TST-456"
+        service.subscribe_av({"id": av_id, "title": "test"})
+        service.update_av_download(av_id, {"qb_hash": "original"})
+        original = post.create_task(av_id=av_id, task_type="external_qb", status="waiting_worker")
+        post.bind_qb_torrent(task_id=original["id"], av_id=av_id, torrent_hash="original",
+                             category="", tags="", save_path="", status="downloaded")
+        post.update_task(original["id"], status="waiting_worker")
+        with post._connect() as conn:
+            conn.executemany(
+                "INSERT INTO postprocess_tasks (id,av_id,task_type,status,created_at,updated_at) "
+                "VALUES (?, 'TST-4567', 'subscription', 'completed', ?, ?)",
+                [(str(i), time.time(), time.time()) for i in range(500)],
+            )
+        later = post.create_task(av_id=av_id, task_type="subscription", status="ready_to_run")
+        post.update_task(later["id"], torrent_hash="later")
+        self.assertNotIn(original["id"], {row["id"] for row in post.list_tasks(limit=500)})
+        library.sync_subscription_postprocess_states()
+        current = next(item for item in service.get_subscribed_av() if item["id"] == av_id)
+        self.assertEqual((current["qb_hash"], current["download_status"]), ("original", "waiting_worker"))
+        post.update_task(original["id"], torrent_hash="")
+        self.assertIsNone(library.sync_subscription_task_state(post.get_task(later["id"])))
+        _, held = library.reconcile_subscription_existing_media(current)
+        self.assertEqual(held["status"], "conflict")
+        self.assertEqual(current["qb_hash"], "original")
+
+    def test_completed_sync_preserves_download_time_and_confirmed_library(self):
+        service = self.main.get_subscription_service()
+        post = self.main.get_postprocess_service()
+        library = self.main.subscription_library
+        av_id = "TST-789"
+        service.subscribe_av({"id": av_id, "title": "test"})
+        service.update_av_download(av_id, {"downloaded_at": 123.0})
+        task = post.create_task(av_id=av_id, task_type="subscription", status="completed")
+        self.assertEqual(library.sync_subscription_postprocess_states(), 1)
+        self.assertEqual(library.sync_subscription_postprocess_states(), 0)
+        current = next(item for item in service.get_subscribed_av() if item["id"] == av_id)
+        self.assertEqual(current["downloaded_at"], 123.0)
+        confirmed = library.mark_subscription_in_library(current, message="confirmed", path="library.mp4")
+        post.update_task(task["id"], output_path="old.mp4", torrent_hash="older")
+        self.assertEqual(library.sync_subscription_postprocess_states(), 0)
+        self.assertIsNone(library.sync_subscription_task_state(post.get_task(task["id"])))
+        self.assertEqual(current, confirmed)
+
     def test_subscription_state_tracks_waiting_worker(self) -> None:
         service = self.main.get_subscription_service()
         post = self.main.get_postprocess_service()
@@ -1424,6 +1561,43 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertFalse(duplicate)
         self.assertTrue(changed)
         self.assertEqual(len(events), 2)
+
+    def test_stopped_qb_torrent_requires_complete_stable_download(self) -> None:
+        post = self.main.get_postprocess_service()
+        post.update_settings({
+            "download_dir": str(self.root), "allowed_categories": ["study3"], "required_tags": ["moviemuse"],
+            "auto_transcode_enabled": False, "auto_subtitle_enabled": False,
+        })
+        video = self.root / "ABF-359.mp4"
+        video.write_bytes(b"x" * 100)
+        task = post.create_task(av_id="ABF-359", task_type="external_qb", status="downloading")
+        post.bind_qb_torrent(
+            task_id=task["id"], av_id="ABF-359", torrent_hash="stopped", category="study3",
+            tags="moviemuse", save_path=str(self.root),
+        )
+        item = {"content_path": str(video), "save_path": str(self.root), "size": 100}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/torrents/info":
+                return httpx.Response(200, json=[item])
+            self.assertEqual(request.url.path, "/api/v2/torrents/files")
+            return httpx.Response(200, json=[{"name": video.name, "size": 100}])
+
+        client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+        with patch.object(httpx, "Client", client):
+            for state, progress, expected in [
+                ("stoppedUP", 1.0, "downloading"),  # First size observation.
+                ("stoppedDL", 1.0, "downloading"),
+                ("stoppedUP", 0.9, "downloading"),
+                ("stoppedUP", 1.0, "ready_to_run"),
+            ]:
+                item.update(state=state, progress=progress)
+                result = self.main.refresh_qb_torrent_status(
+                    post.get_qb_torrent("stopped"), post.get_task(task["id"]), {"url": "http://qb"},
+                )
+                self.assertEqual(result["status"], expected)
+        self.assertEqual(post.get_qb_torrent("stopped")["status"], "downloaded")
+        self.assertEqual(Path(post.get_task(task["id"])["input_path"]), video)
 
     def test_qb_file_pick_failure_updates_qb_row_status(self) -> None:
         post = self.main.get_postprocess_service()
@@ -1905,7 +2079,7 @@ class PostprocessFlowTest(unittest.TestCase):
         task = post.create_task(av_id="TEST-WARN", task_type="subscription", status="ready_to_run")
         post.update_task(task["id"], status="completed", error_code="source_trash_failed", error_message="源文件清理失败")
 
-        with patch.object(self.main, "current_console_user", return_value="test"):
+        with patch.object(self.main.auth, "current_console_user", return_value="test"):
             with TestClient(self.main.app) as client:
                 response = client.get("/api/postprocess/tasks?limit=10")
 
@@ -1993,6 +2167,33 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertIn("媒体目录未授权", updated["error_message"])
         self.assertTrue(any(event["stage"] == "worker_dispatch_failed" for event in post.list_events(task["id"])))
 
+    def test_selected_run_reports_dispatch_failure_instead_of_success(self) -> None:
+        input_path = self.root / "selected-dispatch-failure.mp4"
+        input_path.write_bytes(b"video")
+        post = self.main.get_postprocess_service()
+        post.update_settings({"auto_transcode_enabled": True, "max_concurrency": 1})
+        task = post.create_task(av_id="TEST-SELECTED-FAIL", task_type="subscription", status="ready_to_run")
+        post.update_task(task["id"], input_path=str(input_path))
+
+        with (
+            patch.object(self.main, "subtitle_backend_status", return_value={"status": "ok", "online": True}),
+            patch.object(self.main, "recover_finished_worker_jobs", return_value=[]),
+            patch.object(self.main, "recover_missing_worker_jobs", return_value=[]),
+            patch.object(self.main, "active_postprocess_worker_count", return_value=0),
+            patch.object(
+                self.main,
+                "dispatch_postprocess_task",
+                side_effect=self.main.HTTPException(status_code=500, detail="Operation not permitted"),
+            ),
+        ):
+            result = self.main.run_selected_postprocess_tasks([task["id"]])
+
+        self.assertEqual(result["status"], "dispatch_failed")
+        self.assertEqual(result["updated"], 0)
+        self.assertEqual(result["failed"], 1)
+        self.assertIn("Operation not permitted", result["failures"][0]["error"])
+        self.assertEqual(post.get_task(task["id"])["status"], "ready_to_run")
+
     def test_prepare_remote_output_path_creates_only_target_directory(self) -> None:
         target = self.root / "worker-output" / "TEST-PERM" / "movie.mkv"
 
@@ -2003,6 +2204,134 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(result["directory"], str(target.parent))
         if os.name != "nt":
             self.assertTrue(target.parent.stat().st_mode & 0o020)
+
+    @unittest.skipIf(os.name == "nt", "POSIX SMB directory permissions")
+    def test_prepare_remote_output_retry_repairs_only_managed_directory(self):
+        target = self.root / "worker-output" / "TEST-PERM" / "movie.mkv"
+        target.parent.mkdir(parents=True)
+        target.parent.chmod(0o730)
+        base_mode = target.parent.parent.stat().st_mode
+        self.main.prepare_remote_output_path(str(target))
+        self.assertEqual(target.parent.stat().st_mode & 0o777, 0o770)
+        self.assertEqual(target.parent.parent.stat().st_mode, base_mode)
+        self.assertFalse(target.exists())
+
+    def test_prepare_remote_output_path_does_not_require_setgid(self) -> None:
+        target = self.root / "worker-output-existing" / "TEST-PERM" / "movie.mkv"
+        target.parent.mkdir(parents=True)
+        # Exercise an already group-writable directory regardless of the host umask.
+        if os.name != "nt":
+            target.parent.chmod(0o770)
+        original_mode = oct(target.parent.stat().st_mode & 0o7777)
+
+        with (
+            patch("app.controller.postprocessing.media.Path", return_value=target),
+            patch.object(self.main.os, "name", "posix"),
+            patch.object(Path, "chmod") as chmod,
+        ):
+            result = self.main.prepare_remote_output_path(str(target))
+
+        self.assertFalse(result["directory_created"])
+        self.assertEqual(result["directory_mode"], original_mode)
+        self.assertTrue(int(original_mode, 8) & 0o020)
+        chmod.assert_not_called()
+
+    def test_retry_completed_subtitle_failure_dispatches_translation_only(self) -> None:
+        post = self.main.get_postprocess_service()
+        task = post.create_task(
+            av_id="TEST-SUBTITLE-RETRY",
+            task_type="subscription",
+            status="completed",
+            needs_subtitle=True,
+            data={"subtitle_failure": {"subtitle_job_id": "failed-subtitle-job"}},
+        )
+        product = self.root / "TEST-SUBTITLE-RETRY.mkv"
+        product.write_bytes(b"video")
+        version = post.add_version(av_id=task["av_id"], path=str(product), source_type="subscription", status="active")
+        post.update_task(
+            task["id"],
+            output_path=str(product),
+            data={"version_id": version["id"]},
+            error_code="subtitle_failed",
+            error_message="DeepSeek/OpenAI 兼容 API 未配置",
+        )
+
+        with (
+            patch.object(self.main, "backend_url", return_value="http://worker:18181"),
+            patch.object(self.main, "subtitle_backend_status", return_value={"online": True, "isolated_subtitle_repair": True}),
+            patch.object(
+                self.main,
+                "remote_post_json",
+                return_value={"status": "ok", "job": {"id": "translation-retry-job", "status": "queued"}},
+            ) as remote_post,
+            patch.object(self.main, "current_subtitle_job_defaults", return_value={"translate_backend": "google"}),
+        ):
+            result = self.main.api_retry_postprocess_task(task["id"])
+
+        updated = post.get_task(task["id"])
+        self.assertTrue(result["translation_only"])
+        self.assertEqual(updated["status"], "subtitle_processing")
+        self.assertEqual(updated["data"]["subtitle_job_id"], "translation-retry-job")
+        self.assertTrue(updated["data"]["subtitle_repair_only"])
+        remote_post.assert_called_once_with(
+            "/api/subtitle/jobs/failed-subtitle-job/retry",
+            {"translate_backend": "google", "subtitle_repair_only": True},
+        )
+
+    def test_retry_ready_task_with_input_dispatches_immediately(self) -> None:
+        input_path = self.root / "retry-now.mp4"
+        input_path.write_bytes(b"video")
+        post = self.main.get_postprocess_service()
+        task = post.create_task(av_id="TEST-RETRY-NOW", task_type="subscription", status="failed")
+        post.update_task(task["id"], input_path=str(input_path), error_code="worker_dispatch_failed")
+
+        with patch.object(
+            self.main,
+            "api_run_postprocess_task",
+            return_value={"status": "sent_to_worker"},
+        ) as run_task:
+            result = self.main.api_retry_postprocess_task(task["id"])
+
+        self.assertEqual(result["status"], "sent_to_worker")
+        run_task.assert_called_once_with(task["id"])
+
+    def test_subtitle_repair_updates_active_version_without_rerunning_video(self) -> None:
+        post = self.main.get_postprocess_service()
+        product = self.root / "products" / "TEST-REPAIR.mkv"
+        subtitle = self.root / "products" / "TEST-REPAIR.zh-CN.srt"
+        product.parent.mkdir(parents=True)
+        product.write_bytes(b"video")
+        subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\n字幕\n", encoding="utf-8")
+        version = post.add_version(
+            av_id="TEST-REPAIR",
+            path=str(product),
+            source_type="subscription",
+            status="active",
+            has_chinese_subtitle=False,
+        )
+        task = post.create_task(
+            av_id="TEST-REPAIR",
+            task_type="subscription",
+            status="subtitle_processing",
+            needs_subtitle=True,
+            data={"subtitle_repair_only": True, "subtitle_job_id": "repair-job"},
+        )
+        task = post.update_task(task["id"], output_path=str(product))
+        job = {
+            "id": "repair-job",
+            "status": "completed",
+            "translated_srt": str(subtitle),
+        }
+
+        with patch.object(self.main, "validate_subtitle_output", return_value={"ok": True}):
+            result = self.main.finish_postprocess_subtitle_repair(task, job)
+
+        updated = post.get_task(task["id"])
+        updated_version = post.get_version(version["id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(updated["error_code"], "")
+        self.assertFalse(updated["data"]["subtitle_repair_only"])
+        self.assertTrue(updated_version["has_chinese_subtitle"])
 
     def test_repeated_offline_run_keeps_one_compact_worker_event(self) -> None:
         post = self.main.get_postprocess_service()

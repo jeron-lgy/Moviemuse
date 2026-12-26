@@ -13,4 +13,8 @@ nvidia-cuda-nvrtc-cu12==12.9.86
 beautifulsoup4==4.12.3
 cryptography==50.0.0
 idna==3.18
-urllib3==2.7.0
+urllib3==2.8.1
+certifi==2026.11.20
+soupsieve==4.1.6
+filelock==4.7.0
+setuptools==84.2.1
