@@ -52,7 +52,7 @@ class TrialTest(unittest.TestCase):
         self.digest = torrent_info_hash(self.torrent)
         self.path = "/media/study3/" + self.run_id
         self.item = dict(hash=self.digest, category="study3", save_path=self.path, progress=1,
-            state="stoppedUP", tags="moviemuse, " + self.run_id, size=5, content_path=self.path + "/ABC-123.mp4")
+            state="stoppedUP", tags="moviemuse", size=5, content_path=self.path + "/ABC-123.mp4")
         self.seen = []
         self.rows = []
         self.compute = Mock()
@@ -85,9 +85,12 @@ class TrialTest(unittest.TestCase):
             if trial.standard_state():
                 run = trial.standard_state()["run"]
                 self.path = "/media/moviemuse/downloads/" + run
-                self.item.update(category="moviemuse-new", tags=run, save_path=self.path,
+                self.assertNotIn(b'name="tags"', body)
+                self.item.update(category="moviemuse-new", tags="", save_path=self.path,
                                  auto_tmm=False, content_path=self.path + "/ABC-123.mp4", state="stalledUP")
                 self.assertIn(b"moviemuse-new", body)
+            else:
+                self.assertNotIn(b"moviemuse," + self.run_id.encode(), body)
             self.assertIn(self.path.encode(), body)
             self.assertIn(b'autoTMM"\r\n\r\nfalse', body)
             self.rows = [self.item]
@@ -163,7 +166,7 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(trial.read(), self.state)
         trial.validate_torrent(self.item, current)
         with self.assertRaises(ValueError):
-            trial.validate_torrent(dict(self.item, tags="other"), current)
+            trial.validate_torrent(dict(self.item, tags="mmstd-" + "f"*16), current)
         for fn in (self.main.subscription_api.api_unsubscribe_av, self.main.subscription_api.api_download_subscription_av):
             with self.assertRaises(HTTPException) as err:
                 fn(self.av)
@@ -246,14 +249,14 @@ class TrialTest(unittest.TestCase):
 
     def test_ambiguous_add_with_foreign_tags_stops_without_binding(self):
         self.add_response = "{}"
-        self.item["tags"] = "moviemuse"
+        self.item["tags"] = "moviemuse,mmdev-" + "d"*16
         self.submit()
         self.assertEqual(trial.read()["phase"], "held")
         self.assertIsNone(self.post.get_qb_torrent(self.digest))
         self.assertEqual([m for m, _ in self.seen], ["GET", "POST", "GET"])
 
     def test_wrong_directory_or_tags_cannot_be_taken_over(self):
-        for key, value in [("save_path", "/media/study3"), ("tags","moviemuse"), ("hash","other"),
+        for key, value in [("save_path", "/media/study3"), ("tags","mmdev-" + "f"*16), ("hash","other"),
                            ("content_path",self.path + "/../old.mp4"), ("category","other")]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 trial.validate_torrent(dict(self.item, **{key:value}),dict(self.state,hash=self.digest))

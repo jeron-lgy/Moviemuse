@@ -20,7 +20,7 @@ from fastapi import HTTPException
 from ...shared.transcode_output import file_identity
 from ..catalog import STANDARD_LIBRARY_ID
 from ..jellyfin.library import find_jellyfin_matches, jellyfin_auth_headers
-from ..postprocessing.downloads import QB_DONE_STATES, pick_main_video_file, qb_tag_set
+from ..postprocessing.downloads import QB_DONE_STATES, pick_main_video_file
 from ..postprocessing.qbittorrent import qb_torrent_files
 from ..worker_results import local_step_active
 from . import resident
@@ -367,8 +367,8 @@ def download_config(services, state, task):
         elif not standard_online() or standard_state().get("run") != state["run"]:
             raise ValueError("标准库文件进程未就绪")
         return dict(qb, save_path="/media/moviemuse/downloads/" + state["run"],
-                    category="moviemuse-new", tags=state["run"])
-    return dict(qb, save_path="/media/study3/" + state["run"], tags=qb["tags"] + "," + state["run"])
+                    category="moviemuse-new", tags="")
+    return dict(qb, save_path="/media/study3/" + state["run"])
 
 
 def worker_retry(task, services, compute):
@@ -403,27 +403,27 @@ def worker_retry(task, services, compute):
 
 
 def standard_tags_match(tags, state):
-    """Require the unique run tag independently of the tracker label and other checks."""
+    """Labels never grant ownership. Reject contradictory historical run markers."""
     run = state.get("run")
     if not isinstance(tags, str) or not isinstance(run, str) or not re.fullmatch(r"mm(?:dev|std)-[0-9a-f]{16}", run):
         return False
-    if tags == run:
+    if not tags:
         return True
-    # Native qB may receive this site label after completion. Never accept other
-    # tags, a second job, a case-folded run, or a missing/duplicate owner tag.
-    if not (state.get("standard") and state.get("resident")):
-        return False
     parts = [part.strip(" ") for part in tags.split(",")]
-    return len(parts) == 2 and set(parts) == {run, "馒头"}
+    if not all(part and part.isprintable() for part in parts) or len(set(parts)) != len(parts):
+        return False
+    markers = [part for part in parts if re.fullmatch(r"mm(?:dev|std)-[0-9a-f]{16}", part, re.I)]
+    return not markers or markers == [run]
 
 
 def validate_torrent(item, state):
     standard = state.get("standard")
     root = PurePosixPath("/media/moviemuse/downloads" if standard else "/media/study3") / state["run"]
     content = PurePosixPath(item.get("content_path") or ".")
-    if (item.get("hash", "").lower() != state["hash"] or state["run"] not in qb_tag_set(item.get("tags"))
+    if (not state.get("hash") or item.get("hash", "").lower() != state["hash"]
+            or not standard_tags_match(item.get("tags"), state)
             or item.get("category") != ("moviemuse-new" if standard else "study3")
-            or (standard and (item.get("auto_tmm") is not False or not standard_tags_match(item.get("tags"), state)))
+            or (standard and item.get("auto_tmm") is not False)
             or PurePosixPath(item.get("save_path", "")) != root
             or ".." in content.parts or (item.get("content_path") and not content.is_relative_to(root))):
         raise ValueError("qB 任务标识或下载目录不匹配，拒绝接管")

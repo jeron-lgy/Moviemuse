@@ -172,7 +172,8 @@ class TorrentClient:
                         raise ValueError("待下载目录已存在")
             trial.update(state, "adding", task=task_id, hash=digest, started=time.time(), message="正在添加新种子")
             response = client.post(endpoint + "/api/v2/torrents/add", data={
-                "category": config["category"], "tags": config["tags"], "savepath": config["save_path"],
+                "category": config["category"], "savepath": config["save_path"],
+                **({"tags": config["tags"]} if not state.get("standard") and config.get("tags") else {}),
                 "autoTMM": "false", "stopped": "false", "skip_checking": "false",
             }, files={"torrents": ("subscription.torrent", torrent_bytes, "application/x-bittorrent")})
             response.raise_for_status()
@@ -186,7 +187,7 @@ class TorrentClient:
                 if not isinstance(rows, list) or len(rows) != 1:
                     raise RuntimeError("qB 未确认添加成功")
                 trial.validate_torrent(rows[0], state)
-            return {"hash": digest, "status": "ok", "message": "已发送到单片实测目录"}
+            return {"hash": digest, "status": "ok", "message": "已发送到指定下载目录"}
 
         return self.with_qbittorrent_client(endpoint, config, add)
 

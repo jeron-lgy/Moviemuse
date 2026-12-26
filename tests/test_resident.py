@@ -64,23 +64,23 @@ class QueueTests(unittest.TestCase):
         path = "/media/moviemuse/downloads/" + run
         item = dict(hash=job["hash"], auto_tmm=False, category="moviemuse-new", tags=run,
                     save_path=path, content_path=path + "/AA-123.mp4")
-        for value in (run, run + ", 馒头", "馒头," + run):
+        for value in ("", "馒头", "自定义, 馒头", run, run + ", 馒头", "馒头," + run, run + ",other"):
             data = dict(item, tags=value)
             with self.subTest(tags=value):
                 self.assertEqual(str(trial.validate_torrent(data, job)), path)
                 self.assertEqual(data["tags"], value)
-        for tags in ("馒头", "", None, [run], run.upper()+", 馒头", run+",other",
-                     run + ", mmdev-" + "b"*16, run + "," + run, run + ",馒头,other",
+        for tags in (None, [run], run.upper()+", 馒头", "mmstd-"+"c"*16,
+                     run + ", mmdev-" + "b"*16, run + "," + run,
                      run + ",馒头,馒头", run + ",", run + ",馒头\n"):
             with self.subTest(tags=tags), self.assertRaises(ValueError):
                 trial.validate_torrent(dict(item, tags=tags), job)
-        labeled = dict(item, tags="馒头, " + run)
+        labeled = dict(item, tags="")
         for change in (dict(hash="b"*40), dict(save_path=path + "-other"), dict(content_path=path + "/../old"),
                        dict(auto_tmm=True), dict(category="other")):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 trial.validate_torrent(dict(labeled, **change), job)
         with self.assertRaises(ValueError):
-            trial.validate_torrent(labeled, dict(job, resident=False))
+            trial.validate_torrent(labeled, dict(job, hash=""))
 
     def test_site_tag_survives_recovery_but_conflicting_tags_explain_the_hold(self):
         job = trial.reserve("AA-123", self.sub)
@@ -96,12 +96,12 @@ class QueueTests(unittest.TestCase):
         with patch.object(trial, "check_settings", return_value={}):
             runner = LibraryJob(services, queue.client, queue.compute, queue.dispatch, job)
             self.assertEqual(runner.owned(), post.get_task.return_value)
-            post.get_qb_torrent.return_value = dict(binding, tags=binding["tags"] + ",other")
+            post.get_qb_torrent.return_value = dict(binding, tags=binding["tags"] + ",mmstd-" + "e"*16)
             with self.assertRaises(ValueError):
                 runner.owned()
             post.get_qb_torrent.return_value = binding
             path = "/media/moviemuse/downloads/" + job["run"]
-            other = dict(binding, tags=binding["tags"] + ",other", hash=job["hash"],
+            other = dict(binding, tags=binding["tags"] + ",mmstd-" + "e"*16, hash=job["hash"],
                          auto_tmm=False, save_path=path, content_path=path + "/AA-123.mp4")
             with patch.object(trial, "poll", side_effect=lambda *args: trial.validate_torrent(other, job)):
                 queue.advance(job)

@@ -49,7 +49,11 @@ print(json.dumps([bool(standard_queue), len([x for x in routes if '/standard/' i
         self.assertEqual(state["qb_url"], "http://qb")
         self.assertTrue(state["run"].startswith("mmstd-"))
         self.assertTrue(trial.standard_tags_match(state["run"], state))
-        resident.save(dict(state, av="AB-123"))
+        state.update(phase="checking", av="AB-123")
+        resident.save(state)
+        qb = trial.download_config(services, state, dict(av_id=state["av"], task_type="subscription"))
+        self.assertEqual(qb["tags"], "")
+        self.assertEqual(qb["save_path"], "/media/moviemuse/downloads/" + state["run"])
         self.assertEqual(len(resident.jobs()), 1)
         for flag in ("worker_auto_run", "external_qb_adopt_enabled", "external_qb_trash_source_enabled"):
             with patch.dict(flags, {flag: True}), self.assertRaises(ValueError):

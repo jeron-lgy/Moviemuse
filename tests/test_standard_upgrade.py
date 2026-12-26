@@ -104,11 +104,12 @@ class Acquisition(_Baseline):
         if method == "info":
             self.assertEqual(request.url.params["hashes"],self.digest)
             return httpx.Response(200,json=[dict(hash=self.digest,category="moviemuse-new",auto_tmm=False,
-                private=True,state="downloading",tags=self.armed["run"],save_path=root+"/"+self.armed["run"])] if self.exists else [])
+                private=True,state="downloading",tags="馒头",save_path=root+"/"+self.armed["run"])] if self.exists else [])
         if method == "categories":
             return httpx.Response(200,json={"moviemuse-new":{"savePath":root}})
         self.assertEqual((request.method,method),("POST","add"))
         self.assertIn(self.blob,request.content)
+        self.assertNotIn(b'name="tags"',request.content)
         self.assertIn((root+"/"+self.armed["run"]).encode(),request.content)
         self.assertNotIn(self.parent["run"].encode(),request.content)
         self.exists = True
