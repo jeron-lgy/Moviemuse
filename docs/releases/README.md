@@ -1,6 +1,6 @@
 # 正式版构建与核对
 
-发布前先在 [Worker 正式版清单](../../deploy/windows-backend/worker-release.json) 更新版本、发布日期和 Release 链接，准备对应的版本说明。以下命令在 Windows 项目根目录运行，示例版本为 [v3.1.0](v3.1.0.md)。
+发布前先在 [Worker 正式版清单](../../deploy/windows-backend/worker-release.json) 更新版本、发布日期和 Release 链接，准备对应的版本说明。以下命令在 Windows 项目根目录运行，示例版本为 [v3.2.0](v3.2.0.md)。
 
 ## 测试
 
@@ -25,8 +25,8 @@ docker compose -f deploy/unraid-frontend/docker-compose.release.yml config --qui
 确认 `git status --porcelain` 输出为空。使用全新的输出目录。两个脚本的 `-RequireClean` 会检查提交和工作区状态。Worker 默认读取正式版清单，脚本通过 `py.exe -3.13` 构建桌面启动器，ZIP 内的 Python 由打包脚本单独准备。
 
 ```powershell
-.\deploy\windows-backend\build_release.ps1 -BuildFolder v310 -RequireClean
-.\deploy\unraid-frontend\build_image.ps1 -Image ghcr.io/jeron-lgy/moviemuse:v3.1.0 -ArchivePath dist\v310\moviemuse-v3.1.0-linux-amd64.tar -RequireClean
+.\deploy\windows-backend\build_release.ps1 -BuildFolder v320 -RequireClean
+.\deploy\unraid-frontend\build_image.ps1 -Image ghcr.io/jeron-lgy/moviemuse:v3.2.0 -ArchivePath dist\v320\moviemuse-v3.2.0-linux-amd64.tar -RequireClean
 ```
 
 - 在全新目录解压 Worker ZIP，检查 `BUILD-INFO.txt` 的版本、`source_commit` 和 `source_dirty=false`。确认正式渠道、端口、桌面启动器、Worker 页面、配对与受保护接口。
@@ -35,7 +35,7 @@ docker compose -f deploy/unraid-frontend/docker-compose.release.yml config --qui
 
 ## GitHub 和 GHCR
 
-先检查远端主线与标签，确认发布提交可从 `origin/main` 快进，且同名版本不存在。只推送选定的分支和版本标签，保留本地开发记录。
+先检查远端主线与标签，确认发布提交可从 `origin/main` 快进，且同名版本不存在。`main` 是唯一维护主线，发布分支仅保留与标签一致的快照。只推送选定的分支和版本标签，保留本地开发记录。
 
 1. 推送发布分支及带注释的 `vX.Y.Z` 标签，等待 [Docker 工作流](../../.github/workflows/docker-publish.yml) 生成 `sha-<完整提交号>` 镜像。
 2. 在 Release 草稿中上传 Windows ZIP、`docker-compose.release.yml` 和 `SHA256SUMS.txt`，检查服务端摘要。确认默认分支包含发布工作流。

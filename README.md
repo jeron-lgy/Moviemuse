@@ -1,6 +1,8 @@
 # MovieMuse
 
-本地 v3.2.0 由 18188 统一调度标准库，迁移与验收请先读[统一版本说明](docs/releases/v3.2.0.md)。下方 v3.1.0 下载链接对应此前的公开版本。
+[下载 v3.2.0 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.2.0) · [升级与迁移说明](docs/releases/v3.2.0.md)
+
+`main` 是唯一维护主线。正式控制端和 Windows Worker 使用同一发布标签构建。控制端通过 `18188` 调度标准库，Worker 通过 `18181` 接单。
 
 MovieMuse 是一个面向 NAS / Unraid 媒体库的整理控制台，重点解决重复视频清理、洗版后处理、字幕生成和字幕翻译这些日常维护问题。
 
@@ -39,39 +41,24 @@ MovieMuse 是一个面向 NAS / Unraid 媒体库的整理控制台，重点解�
 | Mteam账号 | 资源搜索拉取唯一途径 | 必须 |
 | qBittorrent  / Jellyfin | 下载、洗版、媒体库联动 | 必须 |
 
-推荐目录结构：
+### 标准库目录
 
-```text
-/mnt/user/media/
-  downloads/
-  processed/
-  trash/
+正式 Compose 将 `/mnt/user/media` 挂到 `/media`，把独立的 `/mnt/user/appdata/moviemuse/data` 挂到 `/data`。升级时沿用现有数据目录。若应用数据固定在单一缓存池，请参阅[缓存池配置](deploy/unraid-frontend/README.md#缓存池空间与-sqlite)。
 
-/mnt/user/appdata/moviemuse/
-  data/
-```
+| 控制端目录 | 用途 |
+| --- | --- |
+| `/media/moviemuse/downloads` | qB 分类 `moviemuse-new`，保留下载原片做种 |
+| `/media/moviemuse/processing/transcode` | 按任务存放压制文件和工作字幕 |
+| `/media/moviemuse/library` | 先硬链接原片，验收后同路径切换 AV1，保留中文字幕 |
+| `/media/moviemuse/trash` | 回收站 |
 
-`downloads`、`processed`、`trash` 都在同一个媒体根目录下，正式 yml 只需要挂载媒体根目录：
-
-```yaml
-MOVIEMUSE_MEDIA_DIR: /mnt/user/media
-```
-
-容器内会自动对应为：
-
-```text
-/media/downloads
-/media/processed
-/media/trash
-```
-
-这些是新安装的推荐默认值。升级时不会自动移动文件，也不会覆盖 WebUI 中已经保存的旧目录；确认新目录准备好后，再在转码设置中切换。
+qB、MDC-NG、Jellyfin 和控制端使用同一个媒体挂载。MDC-NG 和 Jellyfin 只需监控标准库的 `library` 子目录。请在升级前核对已保存的下载和转码目录。升级不会自动迁移媒体。
 
 ## 部署结构
 
 | 端 | 运行位置 | 职责 | 默认端口 |
 | --- | --- | --- | --- |
-| 控制台 | Unraid Docker | 扫描媒体库、选择移动文件、管理字幕任务和算力端配置 | `18180` |
+| 控制台 | Unraid Docker | 扫描媒体库、选择移动文件、管理字幕任务和算力端配置 | `18188` |
 | 算力端 | Windows GPU 主机 | Whisper 转写、翻译、写入字幕文件 | `18181` |
 
 推荐链路：
@@ -108,7 +95,7 @@ mkdir -p /mnt/user/appdata/moviemuse
 cd /mnt/user/appdata/moviemuse
 ```
 
-下载 [v3.1.0 的 Compose 文件](https://raw.githubusercontent.com/jeron-lgy/Moviemuse/v3.1.0/deploy/unraid-frontend/docker-compose.release.yml)，按需在同目录的 `.env` 设置 `MOVIEMUSE_IMAGE_TAG=v3.1.0`、媒体目录和端口。正式配置允许写入媒体目录，并为同盘移动挂载 `/mnt:/unraid`，请先核对路径和用户权限。
+下载 [v3.2.0 的 Compose 文件](https://github.com/jeron-lgy/Moviemuse/releases/download/v3.2.0/docker-compose.release.yml)，按需在同目录的 `.env` 设置 `MOVIEMUSE_IMAGE_TAG=v3.2.0`、媒体目录和端口。正式配置允许写入媒体目录，并为同盘移动挂载 `/mnt:/unraid`，请先核对路径和用户权限。
 
 **从旧版本升级**时，先等待任务结束，停服并备份整个数据目录。首次启动如出现升级核对页，请按[升级保护与回滚步骤](deploy/unraid-frontend/README.md#确认恢复和回滚)确认备份、任务和数据库指纹。不要让两个实例共写一个数据库。
 
@@ -144,7 +131,7 @@ cat /mnt/user/appdata/moviemuse/data/initial_admin_password.txt
 
 | 参数 | 默认值 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `MOVIEMUSE_IMAGE_TAG` | `latest` | 否 | 建议固定为 `v3.1.0`，便于控制升级时间。 |
+| `MOVIEMUSE_IMAGE_TAG` | `latest` | 否 | 建议固定为 `v3.2.0`，便于控制升级时间。 |
 | `MOVIEMUSE_HTTP_PORT` | `18188` | 否 | Unraid 对外 WebUI 端口；容器内固定为 `18180`。 |
 | `MOVIEMUSE_MEDIA_DIR` | `/mnt/user/media` | 是 | Unraid 上真实媒体库目录，挂载到容器 `/media`。 |
 | `MOVIEMUSE_DATA_DIR` | `/mnt/user/appdata/moviemuse/data` | 是 | 保存设置、任务状态和 SQLite 数据；不要放进媒体目录。 |
@@ -154,7 +141,7 @@ Windows 算力端地址、回调地址、路径映射、翻译 API、后处理�
 
 ### Windows 算力端
 
-1. 从 [v3.1.0 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.1.0) 下载 `Moviemuse-Windows-Worker-v3.1.0-win64.zip`，按 `SHA256SUMS.txt` 校验后完整解压到新目录。
+1. 从 [v3.2.0 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.2.0) 下载 `Moviemuse-Windows-Worker-v3.2.0-win64.zip`，按 `SHA256SUMS.txt` 校验后完整解压到新目录。
 2. 在 Windows x64 上启动 `MovieMuseWorker.exe`。桌面窗口需要 WebView2。转码还需要支持 NVENC 的 FFmpeg 和 ffprobe，安装后将其 bin 目录加入 PATH 并重启 Worker。
 3. 根据 Worker 的环境检查提示安装 GPU 运行库、下载并验证 Whisper 模型。轻量包不含这些依赖和模型。
 4. 在控制台扫描算力端，或手动填写 `http://WINDOWS-IP:18181`，输入 Worker 窗口显示的配对码。只在可信局域网内开放端口。模型选择、翻译和路径映射由控制台管理。
@@ -166,8 +153,8 @@ Windows 算力端地址、回调地址、路径映射、翻译 API、后处理�
 算力端必须能够通过 Windows 可访问路径读取 Unraid 视频。例如：
 
 ```text
-控制台路径：/media/downloads/movie.mp4
-Windows 路径：\\NAS\media\downloads\movie.mp4
+控制台路径：/media/moviemuse/library/example/movie.mp4
+Windows 路径：\\NAS\media\moviemuse\library\example\movie.mp4
 ```
 
 算力端只允许访问路径映射目标下的文件。需要在 Windows 本机进一步锁定范围时，可在启动前设置 `COMPUTE_ALLOWED_MEDIA_DIRS=\\NAS\media`；多个根目录使用分号分隔。直接上传的视频默认限制为 8 GiB。

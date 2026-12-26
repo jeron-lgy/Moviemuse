@@ -46,6 +46,8 @@ jobs:
           context: .
           file: deploy/unraid-frontend/Dockerfile
           push: true
+          build-args: |
+            MOVIEMUSE_REVISION=${{ github.sha }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}

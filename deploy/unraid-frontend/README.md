@@ -79,13 +79,13 @@ python3 offline_backup.py restore --backup /path/to/new-backup --to /path/to/new
 将 [docker-compose.release.yml](docker-compose.release.yml) 保存到部署目录，在同目录的 `.env` 设置版本和路径。以下为新安装示例。
 
 ```dotenv
-MOVIEMUSE_IMAGE_TAG=v3.1.0
+MOVIEMUSE_IMAGE_TAG=v3.2.0
 MOVIEMUSE_MEDIA_DIR=/mnt/user/media
 MOVIEMUSE_DATA_DIR=/mnt/user/appdata/moviemuse/data
 MOVIEMUSE_HTTP_PORT=18188
 ```
 
-容器将媒体根目录映射到 `/media`，数据目录映射到 `/data`。正式配置还为同盘移动挂载 `/mnt:/unraid`，需要核对宿主机写权限。新安装推荐在媒体根目录准备 `downloads`、`processed` 和 `trash`。升级会保留 WebUI 中已保存的路径，先按上文完成备份和核对。
+容器将媒体根目录映射到 `/media`，数据目录映射到 `/data`。正式配置还为同盘移动挂载 `/mnt:/unraid`，需要核对宿主机写权限。新安装请在 `/media/moviemuse` 下准备 `downloads`、`processing/transcode`、`library` 和 `trash` 四个目录。qB 使用 `moviemuse-new` 分类，Jellyfin 和 MDC-NG 只监控 `library`。详见[标准库迁移说明](../../docs/releases/v3.2.0.md)。升级会保留 WebUI 中已保存的路径，先按上文完成备份和核对。
 
 ### 缓存池空间与 SQLite
 

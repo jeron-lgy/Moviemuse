@@ -21,7 +21,8 @@ if ($RequireClean) {
     if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[0-9a-f]{40}$') { throw "Cannot identify release commit." }
     $changes = @(git -C $projectRoot status --porcelain)
     if ($LASTEXITCODE -ne 0 -or $changes.Count) { throw "Release builds require a clean working tree." }
-    $buildOptions += @("--label", "org.opencontainers.image.revision=$revision",
+    $buildOptions += @("--build-arg", "MOVIEMUSE_REVISION=$revision",
+                       "--label", "org.opencontainers.image.revision=$revision",
                        "--label", "org.opencontainers.image.source=https://github.com/jeron-lgy/Moviemuse")
 }
 
