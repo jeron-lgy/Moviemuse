@@ -101,6 +101,81 @@ class ControllerWorkflowTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             self.assertEqual(post.get_task(untouched["id"]), untouched)
 
+    def _resumed_pipeline(self, *, enabled=True):
+        post = self._cutover()
+        with patch("time.time", return_value=1_999_999_999):
+            jobs = [self._old_download(post, f"TEST-{500 + i}", str(i)) for i in range(4)]
+        with patch("time.time", return_value=2_000_000_001):
+            for task in jobs:
+                self.main.task_queue.resume_downloaded_task(task["id"], overlap_subtitles=enabled)
+        self.main.get_subscription_service().update_settings({"poll_enabled": True})
+        post.update_settings({"auto_transcode_enabled": True, "auto_subtitle_enabled": True,
+                              "worker_auto_run": True, "max_concurrency": 2})
+        post.update_task(jobs[0]["id"], status="subtitle_processing", data={"subtitle_job_id": "asr"})
+        post.update_task(jobs[1]["id"], status="transcoding")
+        limits = {"subtitle": 2, "transcode": 2}
+        status = {"online": True, "effective_config": {"safe_limits": limits}}
+        self.enterContext(patch.object(self.main, "subtitle_backend_status", return_value=status))
+        for name in ("recover_finished_worker_jobs", "recover_missing_worker_jobs"):
+            self.enterContext(patch.object(self.main, name, return_value=[]))
+        run = self.enterContext(patch.object(self.main, "dispatch_postprocess_task", return_value={"status": "sent_to_worker"}))
+        return post, [t["id"] for t in jobs], limits, run
+
+    def test_explicit_import_reuses_one_encoder_only_and_prioritizes_new_downloads(self):
+        post, keys, limits, run = self._resumed_pipeline()
+        with patch("time.time", return_value=2_000_000_002):
+            new = self._old_download(post, "TEST-510", "a")
+        self.assertEqual(self.main.api_run_postprocess_task(keys[2])["reason"], "concurrency_full")
+        limits["subtitle"] = 1
+        self.assertEqual(self.main.run_postprocess_queue()["status"], "concurrency_full")
+        limits.update(subtitle=2, transcode=1)
+        self.assertEqual(self.main.run_postprocess_queue()["status"], "concurrency_full")
+        limits["transcode"] = 2
+        self.assertEqual(self.main.run_postprocess_queue()["updated"], 1)
+        self.assertEqual(run.call_args.args[0]["id"], new["id"])
+        self.assertEqual(post.active_worker_count(), 3)
+        self.assertEqual(self.main.run_postprocess_queue()["status"], "concurrency_full")
+        run.assert_called_once()
+
+    def test_maintenance_only_refills_an_overlapping_slot_while_automation_is_enabled(self):
+        post, keys, _, run = self._resumed_pipeline()
+        recovery = self.main.task_recovery
+        for name in ("sync_worker", "refresh_worker_queue_readiness", "poll_subtitles"):
+            self.enterContext(patch.object(type(recovery), name))
+        post.update_settings({"worker_auto_run": False})
+        recovery.maintain_worker()
+        post.update_settings({"worker_auto_run": True})
+        self.main.get_subscription_service().update_settings({"poll_enabled": False})
+        recovery.maintain_worker()
+        run.assert_not_called()
+        self.main.get_subscription_service().update_settings({"poll_enabled": True})
+        recovery.maintain_worker()
+        recovery.maintain_worker()
+        run.assert_called_once()
+        self.assertIn(run.call_args.args[0]["id"], keys[2:])
+
+    def test_overlap_requires_opt_in_and_excludes_subtitle_only_candidates(self):
+        post, keys, limits, run = self._resumed_pipeline(enabled=False)
+        self.assertEqual(self.main.run_postprocess_queue()["status"], "concurrency_full")
+        post.update_task(keys[0], data={"queue_overlap_subtitles": True})
+        for key in keys[2:]:
+            post.update_task(key, data={"queue_subtitle_target": {"path": "existing.mkv"}})
+        self.assertEqual(self.main.run_postprocess_queue()["status"], "concurrency_full")
+        run.assert_not_called()
+
+    def test_overlapping_claim_rechecks_the_stage_and_capacity_atomically(self):
+        from app.controller.postprocess_service import WorkerCapacityFull
+        post, keys, _, _ = self._resumed_pipeline()
+        claim = self.main.task_queue.claim_postprocess_task_for_dispatch
+        post.update_task(keys[0], status="cancel_pending")
+        with self.assertRaises(WorkerCapacityFull):
+            claim(post.get_task(keys[2]), 2, overlap_subtitles=True)
+        post.update_task(keys[0], status="subtitle_processing")
+        self.assertTrue(claim(post.get_task(keys[2]), 2, overlap_subtitles=True))
+        with self.assertRaises(WorkerCapacityFull):
+            claim(post.get_task(keys[3]), 2, overlap_subtitles=True)
+        self.assertEqual(post.active_worker_count(), 3)
+
     def test_old_download_requires_same_source_at_resume_and_dispatch(self):
         post = self._cutover()
         old = self._old_download(post, "TEST-111", "a")

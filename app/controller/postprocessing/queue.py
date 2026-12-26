@@ -41,6 +41,17 @@ def postprocess_task_needs_worker(task: dict[str, Any], settings_payload: dict[s
     return bool(settings_payload.get("auto_subtitle_enabled")) and bool(task.get("needs_subtitle"))
 
 
+def can_overlap_subtitles(settings: dict[str, Any], status: dict[str, Any]) -> bool:
+    if not (settings.get("worker_auto_run") and settings.get("auto_transcode_enabled")
+            and settings.get("auto_subtitle_enabled") and int(settings.get("max_concurrency") or 1) >= 2):
+        return False
+    config = status.get("effective_config") if isinstance(status, dict) else None
+    limits = config.get("safe_limits") if isinstance(config, dict) else None
+    return isinstance(limits, dict) and all(
+        type(limits.get(name)) is int and limits[name] >= 2 for name in ("transcode", "subtitle")
+    )
+
+
 RUNNABLE_POSTPROCESS_STATUSES = {"waiting_worker", "ready_to_run"}
 MISSING_INPUT_POSTPROCESS_STATUS = "waiting_input"
 DISPATCHING_POSTPROCESS_STATUS = "dispatching"
@@ -59,7 +70,7 @@ class TaskQueue:
         with track_local_step(task["id"]):
             return self.dispatch_postprocess_task(task)
 
-    def resume_downloaded_task(self, task_id: str) -> dict[str, Any]:
+    def resume_downloaded_task(self, task_id: str, *, overlap_subtitles: bool = False) -> dict[str, Any]:
         """Resume an already downloaded job in place, retaining the qB binding and input."""
         post = self.services.postprocess()
         task = post.get_task(task_id)
@@ -85,7 +96,7 @@ class TaskQueue:
         updated = post.update_task(
             task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
             status="ready_to_run", error_code="", error_message="",
-            data={"queue_resumed_at": now, "resume_input": source},
+            data={"queue_resumed_at": now, "resume_input": source, "queue_overlap_subtitles": overlap_subtitles},
         )
         if not updated:
             raise ValueError("任务已变化，请刷新后核对")
@@ -202,7 +213,8 @@ class TaskQueue:
                               min_interval_seconds=300)
         return {"task_id": task_id, "status": "ready_to_run", "reason": "concurrency_full"}
 
-    def claim_postprocess_task_for_dispatch(self, task: dict[str, Any], worker_limit: int | None) -> dict[str, Any] | None:
+    def claim_postprocess_task_for_dispatch(self, task: dict[str, Any], worker_limit: int | None, *,
+                                            overlap_subtitles: bool = False) -> dict[str, Any] | None:
         task_id = str(task.get("id") or "")
         if not task_id:
             return None
@@ -210,7 +222,8 @@ class TaskQueue:
             return None
         claimed = self.services.postprocess().update_task(
             task_id, expected_status=task["status"], expected_updated_at=task.get("updated_at"),
-            guard_dispatch=True, worker_limit=worker_limit, status=DISPATCHING_POSTPROCESS_STATUS if worker_limit else "version_validating",
+            guard_dispatch=True, worker_limit=worker_limit, overlap_subtitles=overlap_subtitles,
+            status=DISPATCHING_POSTPROCESS_STATUS if worker_limit else "version_validating",
             error_code="", error_message="",
             data={"dispatch_attempt": uuid4().hex, "worker_job_id": "", "worker_result": {}, "worker_done": {}, "worker_payload": {},
                   "worker_sync": {}, "subtitle_job_id": "", "subtitle_status": {}, "worker_id": "", "worker_endpoint": "", "worker_protocol": None,
@@ -441,6 +454,11 @@ class TaskQueue:
         max_concurrency = effective_postprocess_worker_limit(settings_payload, worker_status)
         active_count = self.active_postprocess_worker_count()
         available_slots = max(0, max_concurrency - active_count)
+        overlap = (active_count <= max_concurrency and len(worker_candidates) > available_slots
+                   and not (worker_candidates[available_slots].get("data") or {}).get("queue_subtitle_target")
+                   and can_overlap_subtitles(settings_payload, worker_status) and post.has_resumed_subtitle())
+        if overlap:
+            available_slots += 1
         if available_slots <= 0:
             queued = 0
             for task in worker_candidates:
@@ -474,7 +492,7 @@ class TaskQueue:
         deferred = max(0, len(worker_candidates) - available_slots)
         for task in worker_candidates[:available_slots]:
             try:
-                claimed = self.claim_postprocess_task_for_dispatch(task, max_concurrency)
+                claimed = self.claim_postprocess_task_for_dispatch(task, max_concurrency, overlap_subtitles=overlap)
             except WorkerCapacityFull:
                 item = self.defer_task(task)
                 if item["status"] == "skipped":

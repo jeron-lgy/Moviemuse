@@ -37,7 +37,7 @@ from ..worker_results import (
 )
 from .activation import MediaActivation
 from .downloads import DownloadMonitor
-from .queue import TaskQueue
+from .queue import TaskQueue, can_overlap_subtitles
 
 
 TRANSCODE_STATES = ["sent_to_worker", "transcoding"]
@@ -210,6 +210,7 @@ class TaskRecovery:
         """Follow existing work and refill free slots during an explicit backlog import."""
         post = self.services.postprocess()
         self._recover_interrupted()
+        status = {}
         if post.list_tasks(statuses=TRANSCODE_STATES + ["waiting_worker", "subtitle_processing", "cancel_pending"],
                            limit=1, automatic_only=True):
             status = self.compute.status()
@@ -217,8 +218,10 @@ class TaskRecovery:
             self.refresh_worker_queue_readiness(status)
             self.poll_subtitles(status)
         settings = post.get_settings()
-        if (settings.get("worker_auto_run") and post.active_worker_count() < int(settings["max_concurrency"])
-                and self.services.subscriptions().get_settings().get("poll_enabled")):
+        if not settings.get("worker_auto_run") or not self.services.subscriptions().get_settings().get("poll_enabled"):
+            return
+        active, limit = post.active_worker_count(), int(settings["max_concurrency"])
+        if active < limit or (active == limit and can_overlap_subtitles(settings, status) and post.has_resumed_subtitle()):
             first = post.list_tasks(statuses=["ready_to_run"], order="asc", limit=1, automatic_only=True)
             if first and queue_resume_time(first[0]):
                 self.task_queue.run_postprocess_queue()

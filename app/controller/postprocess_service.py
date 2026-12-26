@@ -126,9 +126,25 @@ def _worker_count(conn: sqlite3.Connection) -> int:
     ).fetchone()[0]
 
 
-def _check_worker_capacity(conn: sqlite3.Connection, limit: int) -> None:
-    if _worker_count(conn) >= limit:
-        raise WorkerCapacityFull
+def _has_resumed_subtitle(conn: sqlite3.Connection) -> bool:
+    # A release of an old download can opt into yielding its encoder once ASR owns it.
+    for row in conn.execute("SELECT data_json FROM postprocess_tasks WHERE status='subtitle_processing'"):
+        data = row_json(row, "data_json")
+        if (data.get("queue_overlap_subtitles") is True and data.get("subtitle_job_id")
+                and queue_resume_time({"data": data})):
+            return True
+    return False
+
+
+def _check_worker_capacity(conn: sqlite3.Connection, limit: int, *, overlap_subtitles: bool = False) -> None:
+    active = _worker_count(conn)
+    if active < limit:
+        return
+    # Recheck this inside the claim transaction. At most one additional job can
+    # enter, even if two scheduler ticks observe the same free encoder.
+    if overlap_subtitles and active == limit and limit >= 2 and _has_resumed_subtitle(conn):
+        return
+    raise WorkerCapacityFull
 
 
 POSTPROCESS_TABLE_COLUMNS: dict[str, dict[str, str]] = {
@@ -685,7 +701,7 @@ class PostprocessService:
     def update_task(
         self, task_id: str, *, expected_status: str | None = None,
         expected_updated_at: float | None = None, worker_limit: int | None = None,
-        guard_dispatch: bool = False, **fields: Any,
+        guard_dispatch: bool = False, overlap_subtitles: bool = False, **fields: Any,
     ) -> dict[str, Any] | None:
         allowed = {
             "status", "source_version_id", "supersede_version_id", "supersede_path", "torrent_hash",
@@ -745,7 +761,9 @@ class PostprocessService:
                     f"SELECT 1 FROM postprocess_tasks WHERE {where}", where_params
                 ).fetchone():
                     return None
-                _check_worker_capacity(conn, worker_limit)
+                may_encode = (guard_dispatch and updates.get("status") == "dispatching"
+                              and not current["data"].get("queue_subtitle_target"))
+                _check_worker_capacity(conn, worker_limit, overlap_subtitles=overlap_subtitles and may_encode)
             cursor = conn.execute(f"UPDATE postprocess_tasks SET {', '.join(assignments)} WHERE {where}", params + where_params)
             if cursor.rowcount != 1:
                 return None
@@ -795,6 +813,10 @@ class PostprocessService:
     def active_worker_count(self) -> int:
         with self._connect() as conn:
             return _worker_count(conn)
+
+    def has_resumed_subtitle(self) -> bool:
+        with self._connect() as conn:
+            return _has_resumed_subtitle(conn)
 
     def claim_task_status(self, task_id: str, expected_statuses: list[str] | set[str] | tuple[str, ...], next_status: str) -> dict[str, Any] | None:
         statuses = [str(item) for item in expected_statuses if str(item or "").strip()]
