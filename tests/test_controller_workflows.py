@@ -403,6 +403,57 @@ class ControllerWorkflowTests(unittest.TestCase):
         task = next(t for t in tasks if t["id"] == "postprocess_qb")
         self.assertEqual(task["last_result"]["result"], {"checked": 3})
 
+    def _run_poll_ticks(self, ticks, settings):
+        services, stop, recovery = Mock(), Mock(), Mock()
+        stop.is_set.side_effect = [False] * len(settings) + [True]
+        services.subscriptions.return_value.get_settings.side_effect = settings
+        schedule = replace(self.main.subscription_schedule, services=services,
+                           subscription_poll_stop=stop, task_recovery=recovery)
+        with patch("app.controller.subscriptions.schedule.local_now", side_effect=ticks), \
+                patch("app.controller.subscriptions.schedule.backup_if_due"), \
+                patch.object(type(schedule), "run_subscription_task") as task:
+            schedule.subscription_poll_loop()
+        self.assertEqual(stop.wait.call_count, len(settings))
+        return [(c.args[0], c.kwargs["minute_key"]) for c in task.call_args_list]
+
+    def test_slow_validation_recovers_only_latest_missed_qb_poll(self):
+        config = {"poll_enabled": True, "postprocess_cron": "*/5 * * * *", "av_cron": "50 19 * * *"}
+        ticks = [datetime(2026, 12, 26, 19, m) for m in (49, 52, 52, 55)]
+        self.assertEqual(self._run_poll_ticks(ticks, [config] * 4), [
+            ("postprocess_qb", "2026-12-26 19:50"),
+            ("postprocess_qb", "2026-12-26 19:55"),
+        ])
+        midnight = [datetime(2026, 12, 26, 23, 54), datetime(2026, 12, 27, 0, 2)]
+        self.assertEqual(self._run_poll_ticks(midnight, [config] * 2),
+                         [("postprocess_qb", "2026-12-27 00:00")])
+
+    def test_no_qb_replay_after_pause_cron_change_or_recorded_run(self):
+        config = {"poll_enabled": True, "postprocess_cron": "*/5 * * * *"}
+        times = [datetime(2026, 12, 26, 19, m) for m in (49, 52)]
+        for settings in ([config, dict(config, poll_enabled=False), config],
+                         [dict(config, postprocess_cron="0 * * * *"), config],
+                         [config, dict(config, last_postprocess_poll_minute="2026-12-26 19:50")],
+                         [config]):
+            with self.subTest(settings=settings):
+                self.assertEqual(self._run_poll_ticks(times if len(settings) > 1 else times[1:], settings), [])
+        self.assertEqual(self._run_poll_ticks([times[0], datetime(2026, 12, 26, 19, 55)], [config] * 2),
+                         [("postprocess_qb", "2026-12-26 19:55")])
+
+    def test_qb_catchup_persists_scheduled_minute_and_skips_second_worker_sync(self):
+        store = self.main.get_subscription_service()
+        store.update_settings({"poll_enabled": True, "postprocess_cron": "*/5 * * * *"})
+        stop, recovery = Mock(), Mock()
+        stop.is_set.side_effect = [False, False, False, True]
+        recovery.poll_postprocess_once.return_value = {"checked": 1}
+        schedule = replace(self.main.subscription_schedule, subscription_poll_stop=stop,
+                           task_recovery=recovery)
+        ticks = [datetime(2026, 12, 26, 19, minute, 42) for minute in (48, 49, 52)]
+        with patch("app.controller.subscriptions.schedule.local_now", side_effect=ticks):
+            schedule.subscription_poll_loop()
+        recovery.poll_postprocess_once.assert_called_once_with()
+        recovery.maintain_worker.assert_called_once_with()
+        self.assertEqual(store.get_settings()["last_postprocess_poll_minute"], "2026-12-26 19:50")
+
     def test_cancelled_wash_ignores_late_worker_callback(self):
         subscriptions = self.main.get_subscription_service()
         post = self.main.get_postprocess_service()

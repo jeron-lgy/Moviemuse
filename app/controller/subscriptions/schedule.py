@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from fastapi import HTTPException
@@ -193,6 +193,7 @@ class SubscriptionSchedule:
     def subscription_poll_loop(self) -> None:
         startup_pending = True
         check_worker = False
+        last_qb_check: tuple[str, datetime] | None = None
         while not self.subscription_poll_stop.is_set():
             try:
                 service = self.services.subscriptions()
@@ -210,9 +211,10 @@ class SubscriptionSchedule:
                         self.services.log("error", "postprocess", "启动恢复未完成，将继续定时轮询", {
                             "stage": "postprocess_startup_recovery", "error": str(exc),
                         })
-                if polling:
+                if not polling:
+                    last_qb_check = None
+                else:
                     now = local_now()
-                    minute_key = now.strftime("%Y-%m-%d %H:%M")
                     schedules = (
                         ("actress_poll", "actress_cron", "last_poll_minute"),
                         ("av_download", "av_cron", "last_av_poll_minute"),
@@ -224,16 +226,42 @@ class SubscriptionSchedule:
                     )
                     ran_postprocess = False
                     for task_id, cron_key, last_minute_key in schedules:
-                        if sub_settings.get(last_minute_key) != minute_key and self.cron_matches(str(sub_settings.get(cron_key) or ""), now):
-                            self.run_subscription_task(task_id, minute_key=minute_key)
-                            if task_id == "postprocess_qb":
-                                ran_postprocess = True
+                        cron = str(sub_settings.get(cron_key) or "")
+                        due = now if self.cron_matches(cron, now) else None
+                        if task_id == "postprocess_qb":
+                            if not due and last_qb_check and last_qb_check[0] == cron:
+                                due = self._missed_qb_poll(cron, last_qb_check[1], now)
+                            last_qb_check = (cron, now)
+                        if not due:
+                            continue
+                        minute_key = due.strftime("%Y-%m-%d %H:%M")
+                        previous = str(sub_settings.get(last_minute_key) or "")
+                        if previous == minute_key or (due < now and previous > minute_key):
+                            continue
+                        self.run_subscription_task(task_id, minute_key=minute_key)
+                        if task_id == "postprocess_qb":
+                            ran_postprocess = True
                     if check_worker and not ran_postprocess:
                         self.task_recovery.maintain_worker()
             except Exception as exc:
                 print(f"[SubscriptionPoll] error: {exc}", flush=True)
             check_worker = True
             self.subscription_poll_stop.wait(30)
+
+    def _missed_qb_poll(self, cron: str, previous: datetime, now: datetime) -> datetime | None:
+        # Large video checks can occupy the poll thread for several minutes. One
+        # fresh qB snapshot covers all missed ticks. Never replay downloads or scans.
+        if previous.utcoffset() != now.utcoffset():
+            return None
+        minute = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+        # Bound the search in case the host clock jumps or the machine sleeps.
+        for _ in range(60):
+            if minute <= previous:
+                break
+            if self.cron_matches(cron, minute):
+                return minute
+            minute -= timedelta(minutes=1)
+        return None
 
     def cron_matches(self, expression: str, moment: datetime) -> bool:
         parts = expression.split()
