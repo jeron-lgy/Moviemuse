@@ -4,7 +4,9 @@ export const demoStatus = {
   online: true,
   compute_enabled: true,
   runtime_changed_at: now,
-  hostname: 'WIN-9C7F2K3QH7R',
+  hostname: 'STUDIO-PC',
+  worker_id: '7b34e50a-demo',
+  pairing: { paired: true, code: '583204', expires_at: now + 600 },
   updated_at: now,
   controller_synced_at: now - 20,
   uptime_seconds: 223200,
@@ -34,7 +36,7 @@ export const demoStatus = {
     ]
   },
   effective_config: { model: 'large-v3-turbo', subtitle_workers: 1, translation_workers: 2, transcode_workers: 1, source: 'controller' },
-  counts: { running: 2, waiting: 3, completed_today: 18, failed_today: 1, active: 5 },
+  counts: { running: 2, waiting: 1, completed_today: 2, failed_today: 1, active: 3 },
   last_error: '',
   activities: [
     { id: 'a1', name: 'S01E03.The.Passage.1080p.BluRay.x264.mkv', path: 'Z:\\Media\\TV\\The.Passage\\S01E03.The.Passage.1080p.BluRay.x264.mkv', type: 'whisper', type_label: 'Whisper 识别', model: 'large-v3', status: 'running', progress: 68, message: '识别中 · 约 3 分钟后完成', created_at: now - 1600, started_at: now - 1127, updated_at: now - 2 },

@@ -1,2 +1,4 @@
 pyinstaller==6.22.0
 pywebview==6.2.1
+setuptools==84.2.1
+proxy_tools==0.1.0

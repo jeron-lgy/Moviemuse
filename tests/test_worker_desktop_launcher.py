@@ -15,6 +15,53 @@ SPEC.loader.exec_module(launcher)
 
 
 class WorkerDesktopLauncherTests(TestCase):
+    def test_windows_powershell_bom_preserves_package_channel_and_version(self):
+        from app.worker import runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (mock.patch.object(launcher.sys, "frozen", True, create=True),
+                  mock.patch.object(launcher.sys, "executable", str(root / "MovieMuseWorker.exe")),
+                  mock.patch.object(runtime, "BASE_DIR", root / "app"),
+                  mock.patch.dict(os.environ, {"MOVIEMUSE_BUILD_VERSION": "v0.0.0-beta.1"})):
+                for channel, version in [("stable", "v3.1.0"), ("beta", "v3.1.0-beta.1")]:
+                    (root / "BUILD-INFO.txt").write_text(
+                        f"version={version}\nchannel={channel}\n", encoding="utf-8-sig")
+                    self.assertEqual(launcher._is_beta_build(), channel == "beta")
+                    self.assertEqual(runtime.worker_build_version(), version)
+
+    def test_existing_installation_does_not_import_sibling_model_or_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "release"
+            old = root / "data" / "local-backend"
+            target = Path(tmp) / "installed"
+            for folder, value in ((old, b"old"), (target, b"current")):
+                model = folder / "whisper-models" / "small" / "model.bin"
+                model.parent.mkdir(parents=True)
+                model.write_bytes(value)
+            (old / "worker-id").write_text("old-id")
+            launcher._migrate_legacy_data(root, target)
+            self.assertEqual((target / "whisper-models" / "small" / "model.bin").read_bytes(), b"current")
+            self.assertFalse((target / "worker-id").exists())
+
+    def test_beta_never_inherits_stable_pairing_paths_or_port(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(launcher, "BETA", True),
+              mock.patch.object(launcher, "APP_TITLE", "MovieMuse Worker Beta"),
+              mock.patch.object(launcher, "DEFAULT_PORT", 18191),
+              mock.patch.object(launcher, "_migrate_legacy_data") as migrate,
+              mock.patch.dict(os.environ, {"LOCALAPPDATA":tmp, "APP_DATA_DIR":tmp, "PORT":"18181",
+                  "SUBTITLE_API_TOKEN":"old", "MOVIEMUSE_BUILD_VERSION":"v3.0.1", "COMPUTE_NODE_ONLY":"0",
+                  "COMPUTE_ALLOWED_MEDIA_DIRS":"production", "SUBTITLE_PATH_MAP":"old"}, clear=True)):
+            env = launcher._backend_environment(Path(tmp), launcher.configured_port())
+            self.assertEqual(env["PORT"], "18191")
+            self.assertEqual(env["COMPUTE_NODE_ONLY"], "1")
+            self.assertEqual(env["COMPUTE_ALLOWED_MEDIA_DIRS"], str(Path(env["APP_DATA_DIR"]) / "test-media"))
+            self.assertNotEqual(Path(env["APP_DATA_DIR"]), Path(tmp))
+            self.assertEqual(env["SUBTITLE_PATH_MAP"], "")
+            self.assertNotIn("SUBTITLE_API_TOKEN", env)
+            self.assertNotIn("MOVIEMUSE_BUILD_VERSION", env)
+            migrate.assert_not_called()
+
     def test_configured_port_falls_back_for_invalid_values(self) -> None:
         with mock.patch.dict(os.environ, {"PORT": "invalid"}):
             self.assertEqual(launcher.configured_port(), 18181)
@@ -30,10 +77,12 @@ class WorkerDesktopLauncherTests(TestCase):
         self.assertEqual(env["PORT"], "18184")
         self.assertEqual(env["WHISPER_MODEL"], "large-v3-turbo")
         self.assertTrue(env["WHISPER_MODEL_DIR"].endswith("whisper-models"))
+        self.assertEqual(env["PYTHONUTF8"], "1")
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
 
     def test_backend_environment_loads_downloaded_gpu_runtime(self) -> None:
         root = Path("C:/MovieMuse-Worker")
-        data_root = Path("C:/MovieMuse-Data")
+        data_root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         cublas = data_root / "gpu-runtime" / "nvidia" / "cublas" / "bin"
         cudnn = data_root / "gpu-runtime" / "nvidia" / "cudnn" / "bin"
         with (
@@ -46,7 +95,9 @@ class WorkerDesktopLauncherTests(TestCase):
 
     def test_default_data_root_uses_local_app_data(self) -> None:
         root = Path("C:/MovieMuse-Worker")
-        result = launcher._default_data_root(root, {"LOCALAPPDATA": "C:/Users/test/AppData/Local"})
+        with mock.patch.object(launcher, "os", mock.Mock(name="windows")) as system:
+            system.name = "nt"
+            result = launcher._default_data_root(root, {"LOCALAPPDATA": "C:/Users/test/AppData/Local"})
         self.assertEqual(result, Path("C:/Users/test/AppData/Local/MovieMuse Worker"))
 
     def test_legacy_worker_data_is_copied_once(self) -> None:
@@ -103,6 +154,16 @@ class WorkerDesktopLauncherTests(TestCase):
 
             self.assertEqual((target / "gpu-runtime" / "runtime.dll").read_bytes(), b"runtime")
             self.assertTrue((target / ".migrated-from-package-data").is_file())
+
+    def test_loading_page_uses_packaged_logo_and_handles_missing_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(launcher, "package_root", return_value=Path(tmp)):
+            fallback = launcher._loading_html()
+            self.assertIn("MovieMuse Worker", fallback)
+            self.assertNotIn("<img", fallback)
+            assets = Path(tmp) / "worker-ui" / "assets"
+            assets.mkdir(parents=True)
+            (assets / "moviemuse-worker-logo-a1b2.png").write_bytes(b"logo")
+            self.assertIn("data:image/png;base64,bG9nbw==", launcher._loading_html())
 
     def test_error_page_escapes_runtime_details(self) -> None:
         page = launcher._error_html("<failed>", "token=<secret>")

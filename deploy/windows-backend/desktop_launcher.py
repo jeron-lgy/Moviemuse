@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import base64
 import ctypes
 import html
 import json
@@ -17,10 +18,18 @@ from pathlib import Path
 from typing import Any
 
 
-APP_TITLE = "MovieMuse Worker"
-DEFAULT_PORT = 18181
+def _is_beta_build() -> bool:
+    if not getattr(sys, "frozen", False):
+        return False
+    info = Path(sys.executable).with_name("BUILD-INFO.txt").read_text(encoding="utf-8-sig")
+    return "channel=beta" in info.splitlines()
+
+
+BETA = _is_beta_build()
+APP_TITLE = "MovieMuse Worker Beta" if BETA else "MovieMuse Worker"
+DEFAULT_PORT = 18191 if BETA else 18181
 STARTUP_TIMEOUT_SECONDS = 45.0
-SINGLE_INSTANCE_NAME = "Local\\MovieMuseWorkerDesktop"
+SINGLE_INSTANCE_NAME = "Local\\MovieMuseWorkerDesktop" + ("Beta" if BETA else "")
 LEGACY_MIGRATION_EXCLUDED_DIRECTORIES = {"logs", "webview"}
 
 _backend_process: subprocess.Popen[bytes] | None = None
@@ -39,7 +48,7 @@ def package_root() -> Path:
 
 def configured_port() -> int:
     try:
-        port = int(os.getenv("PORT", str(DEFAULT_PORT)))
+        port = int(os.getenv("MOVIEMUSE_BETA_PORT" if BETA else "PORT", str(DEFAULT_PORT)))
     except ValueError:
         return DEFAULT_PORT
     return port if 1 <= port <= 65535 else DEFAULT_PORT
@@ -67,6 +76,9 @@ def _worker_status(port: int, timeout: float = 0.8) -> dict[str, Any] | None:
         return None
     if "effective_config" not in payload or "hardware" not in payload:
         return None
+    channel = (payload.get("software_update") or {}).get("channel", "stable")
+    if channel != ("beta" if BETA else "stable"):
+        return None
     return payload
 
 
@@ -91,8 +103,8 @@ def _backend_python(root: Path) -> Path | None:
 def _default_data_root(root: Path, env: dict[str, str]) -> Path:
     local_app_data = str(env.get("LOCALAPPDATA") or "").strip()
     if os.name == "nt" and local_app_data:
-        return Path(local_app_data) / "MovieMuse Worker"
-    return root / "data" / "local-backend"
+        return Path(local_app_data) / APP_TITLE
+    return root / "data" / ("beta-backend" if BETA else "local-backend")
 
 
 def _legacy_data_candidates(root: Path) -> list[Path]:
@@ -102,6 +114,7 @@ def _legacy_data_candidates(root: Path) -> list[Path]:
             (
                 item for item in root.parent.iterdir()
                 if item.is_dir() and item != root and item.name.lower().startswith("moviemuse-windows-worker-")
+                and "-beta." not in item.name.lower()
             ),
             key=lambda item: item.stat().st_mtime,
             reverse=True,
@@ -125,7 +138,9 @@ def _has_migratable_legacy_data(candidate: Path) -> bool:
 def _migrate_legacy_data(root: Path, data_root: Path) -> None:
     target = data_root.resolve()
     marker = target / ".migrated-from-package-data"
-    if marker.exists():
+    # A later extraction beside an old portable package must not overwrite a
+    # working installation or import another machine's pairing and task state.
+    if marker.exists() or _has_migratable_legacy_data(target):
         return
     legacy = next(
         (
@@ -147,7 +162,7 @@ def _migrate_legacy_data(root: Path, data_root: Path) -> None:
             continue
         destination = target / source.name
         if source.is_dir():
-            shutil.copytree(source, destination, dirs_exist_ok=True)
+            shutil.copytree(source, destination)
         elif not destination.exists():
             shutil.copy2(source, destination)
     marker.write_text(str(legacy), encoding="utf-8")
@@ -155,22 +170,31 @@ def _migrate_legacy_data(root: Path, data_root: Path) -> None:
 
 def _backend_environment(root: Path, port: int) -> dict[str, str]:
     env = os.environ.copy()
-    configured_data = str(env.get("APP_DATA_DIR") or "").strip()
+    configured_data = str(env.get("MOVIEMUSE_BETA_DATA_DIR" if BETA else "APP_DATA_DIR") or "").strip()
     data_root = Path(configured_data).resolve() if configured_data else _default_data_root(root, env).resolve()
-    if not configured_data:
+    if BETA:
+        for key in ("SUBTITLE_API_TOKEN", "SUBTITLE_BACKEND_TOKEN", "SUBTITLE_BACKEND_URL", "SUBTITLE_PATH_MAP",
+                    "SUBTITLE_PROXY_PATH_MAP", "WHISPER_MODEL_DIR", "MOVIEMUSE_BUILD_VERSION", "SUBTITLE_OUTPUT_DIR"):
+            env.pop(key, None)
+        env["COMPUTE_ALLOWED_MEDIA_DIRS"] = env.get("MOVIEMUSE_BETA_MEDIA_DIRS", "").strip() or str(data_root / "test-media")
+        env["MEDIA_DIRS"] = env["COMPUTE_ALLOWED_MEDIA_DIRS"]
+        env["TRASH_DIR"] = str(data_root / "trash")
+    elif not configured_data:
         _migrate_legacy_data(root, data_root)
     model_root = Path(env.get("WHISPER_MODEL_DIR") or data_root / "whisper-models").resolve()
-    env.setdefault("APP_DATA_DIR", str(data_root))
+    env["APP_DATA_DIR"] = str(data_root)
     env.setdefault("WHISPER_MODEL_DIR", str(model_root))
     env.setdefault("WHISPER_MODEL", "large-v3-turbo")
     env.setdefault("WHISPER_DEVICE", "cuda")
     env.setdefault("WHISPER_COMPUTE_TYPE", "float16")
     env.setdefault("SUBTITLE_MAX_WORKERS", "1")
     env.setdefault("SUBTITLE_PATH_MAP", "")
-    env.setdefault("COMPUTE_NODE_ONLY", "1")
+    env["COMPUTE_NODE_ONLY"] = "1"
     env["HOST"] = "0.0.0.0"
     env["PORT"] = str(port)
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
 
     local_gpu_runtime = data_root / "gpu-runtime"
     nvidia_bins = [
@@ -272,16 +296,22 @@ def _stop_owned_backend() -> None:
 
 
 def _loading_html() -> str:
+    root = package_root()
+    logo = next((root / "worker-ui" / "assets").glob("moviemuse-worker-logo-*.png"),
+                root / "frontend" / "worker" / "src" / "assets" / "moviemuse-worker-logo.png")
+    try:
+        mark = '<img alt="" src="data:image/png;base64,' + base64.b64encode(logo.read_bytes()).decode("ascii") + '">'
+    except OSError:
+        mark = ""
     return """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-html,body{height:100%;margin:0;background:#111318;color:#f4f4f6;font-family:"Microsoft YaHei UI","Segoe UI",sans-serif}
-body{display:grid;place-items:center}.card{text-align:center}.mark{width:58px;height:58px;margin:0 auto 22px;border-radius:16px;
-background:linear-gradient(145deg,#ff6b77,#d9344c);display:grid;place-items:center;font-size:24px;font-weight:700;box-shadow:0 16px 50px #e4485a35}
-h1{font-size:21px;margin:0 0 10px;font-weight:600;letter-spacing:.2px}p{margin:0;color:#969ba8;font-size:13px}
+html,body{height:100%;margin:0;background:#111216;color:#f4f4f6;font-family:Inter,"Noto Sans SC","HarmonyOS Sans SC","Segoe UI","Microsoft YaHei UI",sans-serif}
+body{display:grid;place-items:center}.card{text-align:center}img{width:48px;height:48px;margin-bottom:12px}
+h1{font-size:18px;margin:0 0 6px;font-weight:600;letter-spacing:-.4px}p{margin:0;color:#a7acb9;font-size:13px}
 .loader{width:190px;height:3px;background:#262a32;border-radius:3px;margin:24px auto 0;overflow:hidden}.loader:after{content:"";display:block;width:42%;height:100%;
 background:linear-gradient(90deg,#f45d70,#ff8190);border-radius:3px;animation:move 1.25s ease-in-out infinite}@keyframes move{0%{transform:translateX(-110%)}100%{transform:translateX(350%)}}
-</style></head><body><div class="card"><div class="mark">M</div><h1>MovieMuse Worker</h1><p>正在启动算力服务…</p><div class="loader"></div></div></body></html>"""
+</style></head><body><div class="card">""" + mark + """<h1>MovieMuse Worker</h1><p>正在启动算力服务…</p><div class="loader"></div></div></body></html>"""
 
 
 def _error_html(message: str, detail: str = "") -> str:
@@ -291,7 +321,7 @@ def _error_html(message: str, detail: str = "") -> str:
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-html,body{{height:100%;margin:0;background:#111318;color:#f4f4f6;font-family:"Microsoft YaHei UI","Segoe UI",sans-serif}}
+html,body{{height:100%;margin:0;background:#111216;color:#f4f4f6;font-family:Inter,"Noto Sans SC","HarmonyOS Sans SC","Segoe UI","Microsoft YaHei UI",sans-serif}}
 body{{display:grid;place-items:center;padding:36px;box-sizing:border-box}}.card{{width:min(660px,100%);padding:30px;border:1px solid #343842;border-radius:14px;background:#181b22}}
 .badge{{display:inline-grid;place-items:center;width:34px;height:34px;border-radius:10px;background:#4b222a;color:#ff6f7f;font-size:20px;margin-bottom:16px}}
 h1{{font-size:20px;margin:0 0 12px}}p{{font-size:14px;line-height:1.75;color:#c0c4ce;margin:0}}pre{{margin:18px 0 0;padding:14px;max-height:230px;overflow:auto;white-space:pre-wrap;
@@ -361,7 +391,7 @@ def _set_windows_app_identity() -> None:
         except (AttributeError, OSError):
             pass
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MovieMuse.Worker.Desktop")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MovieMuse.Worker.Desktop" + (".Beta" if BETA else ""))
     except (AttributeError, OSError):
         pass
 
@@ -416,10 +446,10 @@ def main() -> None:
         window = webview.create_window(
             APP_TITLE,
             html=_loading_html(),
-            width=1280,
-            height=820,
-            min_size=(1024, 680),
-            background_color="#111318",
+            width=1040,
+            height=640,
+            min_size=(900, 560),
+            background_color="#111216",
             text_select=True,
             zoomable=False,
         )
@@ -446,5 +476,27 @@ def main() -> None:
         _release_single_instance()
 
 
+def _package_check() -> int:
+    """Validate the frozen runtime without a window, network, GPU or real profile."""
+    try:
+        import webview
+
+        root = package_root()
+        manifest = json.loads((root / "WORKER-RELEASE.json").read_text(encoding="utf-8"))
+        if (manifest["channel"] != ("beta" if BETA else "stable")
+                or manifest["port"] != DEFAULT_PORT
+                or ("-beta." in manifest["version"]) != BETA):
+            return 2
+        if not callable(webview.create_window) or not _backend_python(root):
+            return 3
+        if not (root / "worker-ui" / "index.html").is_file():
+            return 4
+        return 0
+    except Exception:
+        return 1
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--package-check"]:
+        sys.exit(_package_check())
     main()
