@@ -274,7 +274,7 @@ class SubscriptionAcquisition:
             trial.check_settings(self.services, single_trial)
             if av.get("library_status") != "not_in_library" or existing_task or post_task:
                 raise RuntimeError("查重未通过或已有后处理任务")
-        if torrent_id and os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1" and not single_trial:
+        if torrent_id and (resident.enabled() or os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1") and not single_trial:
             message = f"订阅预览命中 {len(torrents)} 条资源，未下载或推送到 qBittorrent"
             if save_to_subscription:
                 service.update_av_download(av_id, {

@@ -130,7 +130,7 @@ def inspect_history(services, rows, report=lambda: None):
     jf, qb = config["jellyfin"], config["qbittorrent"]
     if not qb.get("api_key"):
         raise ValueError("缺少只读查询所需连接")
-    with httpx.Client(base_url=trial.QB, headers={"Authorization":"Bearer " + qb["api_key"]},
+    with httpx.Client(base_url=qb.get("url", trial.QB).rstrip("/"), headers={"Authorization":"Bearer " + qb["api_key"]},
                       trust_env=False, timeout=15) as client:
         # One snapshot per explicit preview or confirmation. A hash-only lookup cannot
         # detect when a different download already owns a prospective playback path.

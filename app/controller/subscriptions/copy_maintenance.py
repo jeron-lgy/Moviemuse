@@ -33,7 +33,7 @@ def policy():
             and (not data["automatic"] or data["since"] > 0)
             and re.fullmatch("[0-9a-f]{32}", data["revision"]), "工作副本策略异常")
     included = data.get("included", {})
-    require(isinstance(included, dict) and all(re.fullmatch(r"mmdev-[a-f0-9]{16}", run)
+    require(isinstance(included, dict) and all(re.fullmatch(r"mm(?:std|dev)-[a-f0-9]{16}", run)
             and re.fullmatch("[a-f0-9]{64}", value) for run, value in included.items()), "历史副本授权异常")
     return data
 

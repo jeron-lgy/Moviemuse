@@ -15,6 +15,7 @@ from .jellyfin.library import get_jellyfin_libraries, get_jellyfin_user_id, jell
 from .mteam_service import download_mteam_torrent, search_mteam
 from .postprocessing.qbittorrent import TorrentClient
 from .subscriptions.trial import downloader
+from .subscriptions import resident
 
 
 @dataclass
@@ -29,6 +30,8 @@ class IntegrationAPI:
         return search_mteam(q.strip(), self.services.system_settings().get())
 
     async def api_download_mteam(self, request: Request) -> dict[str, object]:
+        if resident.production():
+            raise HTTPException(409, "请通过标准库订阅并核对种子归属")
         if os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1":
             return {"status": "skipped", "message": "订阅预览模式已暂停实际下载"}
         payload = await request.json()

@@ -54,18 +54,19 @@ def playback(config, job, slot):
 
 def get_torrent(client_service, config, job):
     digest = job["hash"]
+    endpoint = config["qbittorrent"].get("url", trial.QB).rstrip("/")
     def query(client, method):
-        rows = client.get(trial.QB + "/api/v2/torrents/info", params={"hashes": digest}).raise_for_status().json()
+        rows = client.get(endpoint + "/api/v2/torrents/info", params={"hashes": digest}).raise_for_status().json()
         if not rows:
             return None
         row, = rows
         trial.validate_torrent(row, job)
         require(row["private"], "非私有下载")
         if row["state"] in ("stoppedUP","pausedUP"):
-            row["piece_check"] = client.get(trial.QB + "/api/v2/torrents/properties",
+            row["piece_check"] = client.get(endpoint + "/api/v2/torrents/properties",
                                              params={"hash":digest}).raise_for_status().json()
         return row
-    return client_service.with_qbittorrent_client(trial.QB, config["qbittorrent"], query, timeout=15)
+    return client_service.with_qbittorrent_client(endpoint, config["qbittorrent"], query, timeout=15)
 
 
 def seed_receipt(client, config, job, slot):
@@ -246,8 +247,16 @@ class LibraryJob:
             return self.step("held", "Worker 任务已停止，保留原片，请核对任务中心", resume="processing")
         if task["status"] not in ("waiting_worker", "ready_to_run"):
             return
+        data = task["data"]
+        pending = data.get("pending_subtitle_for")
+        receipt = data.get("worker_done") or {}
+        resume = bool(pending and pending == data.get("worker_job_id") == receipt.get("job_id")
+                      and receipt.get("task_id") == task["id"] and receipt.get("output_sha256")
+                      and receipt.get("worker_id") == job["worker"] == data.get("worker_id")
+                      and task["needs_subtitle"] and not data.get("subtitle_job_id"))
         require(task["input_path"] == str(slot.source) and task["output_path"] == str(product)
-                and not task["data"].get("worker_job_id") and not task["error_code"], "已有派发，拒绝重发")
+                and (resume or (not pending and not data.get("worker_job_id")))
+                and not task["error_code"], "已有派发，拒绝重发")
         from ..postprocessing.queue import effective_postprocess_worker_limit
         settings = self.post.get_settings()
         capacity = effective_postprocess_worker_limit(settings, {})
@@ -258,7 +267,9 @@ class LibraryJob:
         status = self.compute.status()
         if not status.get("online") or status.get("compute_enabled") is False:
             return
-        require(status.get("worker_id") == job["worker"], "开发 Worker 身份已变")
+        if not job.get("worker") and resident.production() and status.get("worker_id") and not resume:
+            self.step("processing", "已绑定算力端", worker=status["worker_id"])
+        require(status.get("worker_id") == job["worker"], "Worker 身份已变")
         if status.get("protocol_version") and "av1_smart_decode" not in status.get("capabilities", []):
             return self.step("processing", "等待 Windows 更新验收能力", retry_at=time.time()+30)
         if len(busy) >= effective_postprocess_worker_limit(settings, status):
@@ -267,6 +278,11 @@ class LibraryJob:
         updated = standard.refresh(slot, job["record"])
         if updated != job["record"]:
             self.step("processing", "缓存迁移后已重新核对原片和刮削文件", record=updated)
+        if resume:
+            # Dispatch revalidates the complete product against the original receipt.
+            require(product.is_file() and not product.is_symlink() and product.parent.resolve() == product.parent,
+                    "待补字幕的计算目录或视频已变化")
+            return self.dispatch(self.task)
         if task["data"].get("interrupted_attempt"):
             standard.check_interrupted_directory(product, task["data"]["interrupted_attempt"]["parts"])
         else:
@@ -297,7 +313,7 @@ class LibraryJob:
         status = self.compute.status()
         if not status.get("online"):
             return
-        require(status.get("worker_id") == self.job["worker"] == data.get("worker_id"), "开发 Worker 身份已变")
+        require(status.get("worker_id") == self.job["worker"] == data.get("worker_id"), "Worker 身份已变")
         jobs, complete = worker_snapshot(self.compute, status)
         if not complete:
             return
@@ -462,6 +478,7 @@ class LibraryJob:
 
         def idle():
             self.verify(slot)
+            standard.source_proof(slot.source, record["sha256"])
             current = gate.lookup(record["item"])
             require(current and current["codec"] == record["original_codec"] and current["size"] == job["size"],
                     "播放条目变化")

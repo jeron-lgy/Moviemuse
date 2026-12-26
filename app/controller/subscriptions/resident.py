@@ -1,4 +1,4 @@
-"""Development controller's persistent, per-download journal. No global qB adoption."""
+"""Standard library's persistent, per-download journal. No global qB adoption."""
 from __future__ import annotations
 
 import json
@@ -17,8 +17,16 @@ RESUMABLE = {"downloading", "stage", "linking", "metadata", "processing", "publi
              "indexing", "settling", "confirmed"}
 
 
+def production():
+    """The release controller owns its queue. Never promote a preview instance."""
+    return (os.getenv("MOVIEMUSE_STANDARD") == "1"
+            and os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") != "1"
+            and os.getenv("MOVIEMUSE_INSTANCE_ID") != "unraid-dev"
+            and os.getenv("COMPUTE_NODE_ONLY", "0") != "1")
+
+
 def enabled():
-    return (os.getenv("MOVIEMUSE_STANDARD") == "1" and os.getenv("MOVIEMUSE_INSTANCE_ID") == "unraid-dev"
+    return production() or (os.getenv("MOVIEMUSE_STANDARD") == "1" and os.getenv("MOVIEMUSE_INSTANCE_ID") == "unraid-dev"
             and os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1")
 
 
@@ -49,7 +57,7 @@ def write(path, value):
 
 
 def path(run):
-    if not re.fullmatch("mmdev-[a-f0-9]{16}", run):
+    if not re.fullmatch("mm(?:std|dev)-[a-f0-9]{16}", run):
         raise ValueError("任务标识不合法")
     return root() / (run + ".json")
 
@@ -64,7 +72,8 @@ def read(run):
 def jobs():
     if not enabled():
         return []
-    return sorted((read(p.stem) for p in root().glob("mmdev-*.json")), key=lambda j: j["created"])
+    return sorted((read(p.stem) for prefix in ("mmdev", "mmstd")
+                   for p in root().glob(prefix + "-*.json")), key=lambda j: j["created"])
 
 
 def active():

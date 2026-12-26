@@ -1,4 +1,4 @@
-"""Single manual subscription in the Unraid development copy.
+"""Standard subscription preflight and compatibility with isolated manual trials.
 
 The controller owns the state. The file transfer process can only return receipts
 through the paired SSH channel. An ambiguous add must never be retried automatically.
@@ -26,7 +26,7 @@ from ..worker_results import local_step_active
 from . import resident
 from . import release_policy
 
-ROOT = Path("/data/.single-trial")
+ROOT = Path(os.getenv("APP_DATA_DIR", "/data")) / ".single-trial"
 STATE = ROOT / "state.json"
 LOCK = threading.RLock()
 LIBRARY = "/media/study_h265"
@@ -79,6 +79,10 @@ def standard_online():
 
 
 def available_state():
+    if resident.production():
+        return dict(standard=True, resident=True, phase="armed", created=time.time(),
+                    run="mmstd-" + uuid4().hex[:16], worker=os.getenv("MOVIEMUSE_WORKER_ID", ""),
+                    excluded=[], excluded_hashes=[])
     old = read()
     if old.get("phase") != "done":
         return old
@@ -130,14 +134,14 @@ def check_standard(av, services, state):
         if os.path.lexists(media / "library" / av):
             raise HTTPException(409, "已存在播放目录，拒绝接管")
         qb = config["qbittorrent"]
-        with httpx.Client(base_url=QB + "/api/v2/", headers={"Authorization": "Bearer " + qb["api_key"]},
+        with httpx.Client(base_url=qb["url"].rstrip("/") + "/api/v2/", headers={"Authorization": "Bearer " + qb["api_key"]},
                           trust_env=False, timeout=20) as client:
             rows = client.get("torrents/info").raise_for_status().json()
             if not isinstance(rows, list) or any(matches_title(av, {"title": str(row.get("name", "")) + " " +
                     str(row.get("content_path", ""))}) for row in rows):
                 raise HTTPException(409, "qB 中已有同番号下载，拒绝接管")
     if post.get_settings()["external_qb_trash_source_enabled"]:
-        raise HTTPException(409, "开发端未关闭源文件回收")
+        raise HTTPException(409, "未关闭源文件回收")
     jf = config["jellyfin"]
     # Use the same authorized network settings as the subscription preflight.
     with httpx.Client(base_url=jf["url"], headers=jellyfin_auth_headers(jf), timeout=12) as client:
@@ -254,11 +258,11 @@ def preflight(av_id, services):
     try:
         jf = check_settings(services, state)["jellyfin"]
     except (ValueError, KeyError, OSError) as exc:
-        raise HTTPException(409, "实测配置已变化，暂不可下载") from exc
+        raise HTTPException(409, "标准库配置未就绪，暂不可下载") from exc
     try:
         matches = find_jellyfin_matches(av_id, "", jf, raise_errors=True)
     except RuntimeError as exc:
-        raise HTTPException(502, f"查重失败，已暂停实测。{exc}") from exc
+        raise HTTPException(502, f"查重失败，已暂停下载。{exc}") from exc
     result = {"in_library": bool(matches)}
     if state.get("resident"):
         values = release_policy.load()["settings"]
@@ -321,6 +325,24 @@ def check_settings(services, state):
     config["qbittorrent"] = downloader(config["qbittorrent"])
     qb, jf = config["qbittorrent"], config["jellyfin"]
     post = services.postprocess().get_settings()
+    if resident.production():
+        from ..postprocessing.standard import ROOT as media
+        # Bind each download to its own services, including when the Worker is offline.
+        # Credentials stay in the system settings, never in the journal.
+        if (not state.get("resident") or not state.get("standard") or not qb.get("api_key")
+                or not qb.get("url") or not jf.get("dedupe_enabled") or not jf.get("api_key")
+                or not jf.get("url") or not jf.get("library_id") or not jf.get("username")
+                or post["download_dir"] != (media / "downloads").as_posix()
+                or post["output_dir"] != (media / "processing/transcode").as_posix()
+                or not post["auto_transcode_enabled"] or not post["auto_subtitle_enabled"]
+                or post["target_codec"] != "av1" or post["external_qb_adopt_enabled"]
+                or post["external_qb_trash_source_enabled"] or post["worker_auto_run"]):
+            raise ValueError("请核对标准库路径、qB、Jellyfin、转码和做种保护设置")
+        for key, value in (("qb_url", qb["url"].rstrip("/")), ("jellyfin_url", jf["url"]),
+                           ("library_id", jf["library_id"])):
+            if state.setdefault(key, value) != value:
+                raise ValueError("标准库任务绑定的服务已变化")
+        return config
     if (qb["url"].rstrip("/") != QB or qb["save_path"].rstrip("/") != "/media/study3"
             or qb["category"] != "study3" or not jf.get("dedupe_enabled")
             or not jf.get("api_key") or jf["url"] != state["jellyfin_url"]
@@ -383,7 +405,7 @@ def worker_retry(task, services, compute):
 def standard_tags_match(tags, state):
     """Require the unique run tag independently of the tracker label and other checks."""
     run = state.get("run")
-    if not isinstance(tags, str) or not isinstance(run, str) or not re.fullmatch(r"mmdev-[0-9a-f]{16}", run):
+    if not isinstance(tags, str) or not isinstance(run, str) or not re.fullmatch(r"mm(?:dev|std)-[0-9a-f]{16}", run):
         return False
     if tags == run:
         return True
@@ -419,7 +441,7 @@ def bound_source_path(state, post):
     """Only this trial's verified download can also appear in the monitored Jellyfin library."""
     qb = post.get_qb_torrent(state["hash"]) or {}
     if (qb.get("task_id") != state["task"] or qb.get("status") != "downloaded" or qb.get("progress") != 1
-            or not re.fullmatch(r"mmdev-[0-9a-f]{16}", state["run"])):
+            or not re.fullmatch(r"mm(?:dev|std)-[0-9a-f]{16}", state["run"])):
         raise ValueError("下载记录已变化，停止入库")
     root = validate_torrent(dict(qb, hash=qb.get("torrent_hash", "")), state)
     source = PurePosixPath(state["source"])
@@ -458,11 +480,12 @@ def retry_publication(task, services):
 
 
 def poll(state, services, task, torrent_client, config):
+    endpoint = config["qbittorrent"].get("url", QB).rstrip("/")
     post = services.postprocess()
     digest = state["hash"]
 
     def query(client, method):
-        r = client.get(QB + "/api/v2/torrents/info", params={"hashes": digest})
+        r = client.get(endpoint + "/api/v2/torrents/info", params={"hashes": digest})
         r.raise_for_status()
         rows = r.json()
         if not rows and time.time() - state["started"] < 120:
@@ -480,7 +503,7 @@ def poll(state, services, task, torrent_client, config):
             return
         if progress < 1 or item["state"] not in QB_DONE_STATES or not content:
             return
-        files = qb_torrent_files(client, QB, digest)
+        files = qb_torrent_files(client, endpoint, digest)
         if not files:
             raise RuntimeError("未读取到下载文件")
         chosen = pick_main_video_file(files, state["av"], content)
@@ -497,7 +520,7 @@ def poll(state, services, task, torrent_client, config):
                    else "正在复制下载成品，保留做种源文件")
         update(state, "stage", source=str(rel), size=chosen["size"], message=message)
 
-    torrent_client.with_qbittorrent_client(QB, config["qbittorrent"], query, timeout=12)
+    torrent_client.with_qbittorrent_client(endpoint, config["qbittorrent"], query, timeout=12)
 
 
 def receive(state):

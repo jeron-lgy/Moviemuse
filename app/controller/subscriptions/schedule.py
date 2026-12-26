@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from ...shared.runtime import local_now, local_time_text
 from ..dashboard import task_label
 from ..database_backups import backup_if_due
+from . import resident
 from ..dependencies import ControllerServices
 from ..postprocessing.recovery import TaskRecovery
 from .polling import SubscriptionPolling
@@ -74,7 +75,7 @@ class SubscriptionSchedule:
     def subscription_tasks_payload(self) -> list[dict[str, Any]]:
         sub_settings = self.services.subscriptions().get_settings()
         last_results = sub_settings.get("last_task_results") if isinstance(sub_settings.get("last_task_results"), dict) else {}
-        return [
+        rows = [
             {
                 "id": "actress_poll",
                 "name": "女优订阅轮询",
@@ -132,6 +133,9 @@ class SubscriptionSchedule:
                 "description": "冻结已发售番号封面，清理缺失记录，并按容量回收非冻结资产。",
             },
         ]
+        if resident.production():
+            return [r for r in rows if r["id"] not in {"av_download", "wash_download", "postprocess_qb"}]
+        return rows
 
     def notify_automation_task_completed(self, task_id: str, result: dict[str, Any]) -> None:
         event_key = AUTOMATION_NOTIFICATION_EVENTS.get(task_id)
@@ -151,6 +155,8 @@ class SubscriptionSchedule:
         })
 
     def run_subscription_task(self, task_id: str, *, minute_key: str | None = None) -> dict[str, Any]:
+        if resident.production() and task_id in {"av_download", "wash_download", "postprocess_qb"}:
+            raise HTTPException(409, "标准库统一跟踪下载和派发，请在订阅页管理自动订阅")
         service = self.services.subscriptions()
         self.services.log("info", "task", "开始执行定时任务", {"stage": "task_start", "task_id": task_id})
         try:
@@ -200,6 +206,8 @@ class SubscriptionSchedule:
             ("ranking_refresh", "ranking_cron", "last_ranking_poll_minute"),
             ("asset_maintenance", "asset_cron", "last_asset_poll_minute"),
         )
+        if resident.production():
+            schedules = tuple(row for row in schedules if row[0] not in {"av_download", "wash_download"})
         while not self.subscription_poll_stop.is_set():
             try:
                 service = self.services.subscriptions()

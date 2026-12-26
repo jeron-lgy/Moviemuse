@@ -6,7 +6,8 @@
           <span class="mm-brand-icon"><img :src="'/static/icons/android-chrome-192x192.png'" alt=""></span>
           <span class="mm-brand-copy">
             <strong>MovieMuse</strong>
-            <em>AI-Powered Media Library</em>
+            <em v-if="build" :title="build.revision">{{ build.version }} · {{ build.revision.slice(0, 7) }} · {{ build.production ? '标准库' : '调试' }}</em>
+            <em v-else>AI-Powered Media Library</em>
           </span>
         </RouterLink>
         <button
@@ -93,7 +94,7 @@
 </template>
 
 <script setup>
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
 import {
   ChevronLeft,
@@ -111,9 +112,10 @@ import {
 } from '@lucide/vue'
 import { useUiStore } from './stores/ui'
 import { useDemoStore } from './stores/demo'
-import { postJson } from './lib/api'
+import { api, postJson } from './lib/api'
 import { BaseThemeToggle } from './components/ui'
 
+const build = ref(null)
 const ui = useUiStore()
 const demo = useDemoStore()
 const route = useRoute()
@@ -130,6 +132,7 @@ watch(
 
 watch(() => route.name, (name) => {
   if (!name || route.meta.public || name === 'upgrade' || demo.loaded) return
+  api('/api/system/build').then(info => { build.value = info }).catch(() => {})
   demo.load().catch(() => {
     demo.loaded = true
   })

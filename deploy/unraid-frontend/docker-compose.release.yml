@@ -14,12 +14,12 @@ services:
 
     environment:
       MEDIA_DIRS: /media
-      TRASH_DIR: /media/trash
+      TRASH_DIR: /media/moviemuse/trash
       APP_DATA_DIR: /data
       MOVIEMUSE_SAFE_MODE: "${MOVIEMUSE_SAFE_MODE:-0}"
       MOVIEMUSE_UPGRADE_APPROVAL: "${MOVIEMUSE_UPGRADE_APPROVAL:-}"
       UNRAID_MOUNT_ROOT: /unraid
-      UNRAID_TRASH_RELATIVE: media/trash
+      UNRAID_TRASH_RELATIVE: media/moviemuse/trash
       MOVIEMUSE_TIMEZONE: Asia/Shanghai
       WHISPER_MODEL: large-v3-turbo
       NO_PROXY: localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12
@@ -29,7 +29,7 @@ services:
       # 左边换成你的 Unraid 媒体真实目录。
       - ${MOVIEMUSE_MEDIA_DIR:-/mnt/user/media}:/media
       - ${MOVIEMUSE_DATA_DIR:-/mnt/user/appdata/moviemuse/data}:/data
-      # 同盘快速移动需要保留；回收站默认在 /mnt/user/media/trash。
+      # 同盘快速移动需要保留；回收站默认在 /mnt/user/media/moviemuse/trash。
       - /mnt:/unraid
 
     command: >

@@ -21,7 +21,7 @@
 - 本机双端联调双击 `start_local_dev.bat`，使用独立目录 `data/local-dev/`，前端端口为 5173 和 5174。双击 `restore_local_dev.bat` 恢复场景或切换历史副本。详见[本地开发指南](docs/deployment/LOCAL_DEV.md)。
 - Unraid 隔离开发使用 `sync_unraid_dev.bat` 或 `watch_unraid_dev.bat`，只同步到 `moviemuse-dev` 的 18197 控制端。详见[增量同步与热重载](docs/deployment/UNRAID_DEV.md)。
 - Unraid 与 Windows 真机联调双击 `start_unraid_pair.bat`，包含同步监听。用 `test_unraid_pair.bat` 跑一条合成样片，用 `stop_unraid_pair.bat` 等待空闲后停止本机进程。详见[双端开发与验收](docs/deployment/UNRAID_PAIR.md)。
-- 当前 18197 副本启用[常驻标准库](docs/deployment/INSTANT_PLAY.md)，订阅可触发真实下载。开发控制端负责自动调度，Windows 关机后仍可下载、刮削和播放原片。只在开发任务空闲时进行会改变设置的合成样片验收。
+- v3.2.0 正式控制端 18188 统一调度[常驻标准库](docs/deployment/INSTANT_PLAY.md)。18197 只供隔离测试，避免两个实例同时调度生产下载。详见[迁移说明](docs/releases/v3.2.0.md)。
 - 日常单独调试重复扫描仍用 18183，见 [AGENTS.md](AGENTS.md)。
 - 正式安装和旧库升级见 [Docker 部署](deploy/unraid-frontend/README.md)，本地验收见 [发布流程](docs/releases/README.md)。
 

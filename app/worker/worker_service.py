@@ -60,11 +60,12 @@ def whisper_model_recommendation(gpus: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 class WorkerRuntimeControl:
-    """Process-local switch for accepting new compute jobs."""
+    """Persist an explicit pause across upgrades before acknowledging it."""
 
-    def __init__(self) -> None:
+    def __init__(self, directory: Path | None = None) -> None:
         self._lock = threading.RLock()
-        self._enabled = True
+        self._pause = directory / "worker-paused" if directory else None
+        self._enabled = self._pause is None or not self._pause.exists()
         self._changed_at = time.time()
 
     def snapshot(self) -> dict[str, Any]:
@@ -78,6 +79,12 @@ class WorkerRuntimeControl:
         with self._lock:
             next_value = bool(enabled)
             if self._enabled != next_value:
+                if self._pause is not None:
+                    if next_value:
+                        self._pause.unlink(missing_ok=True)
+                    else:
+                        self._pause.parent.mkdir(parents=True, exist_ok=True)
+                        self._pause.touch(mode=0o600)
                 self._enabled = next_value
                 self._changed_at = time.time()
             return {

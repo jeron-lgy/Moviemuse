@@ -1,6 +1,7 @@
 """Resident scheduling, limited to explicitly enrolled subscriptions and job IDs."""
 import json
 import logging
+import os
 import threading
 import time
 
@@ -39,6 +40,41 @@ class StandardQueue:
         self.reload_pending = False
         from .maintenance import Maintenance
         self.maintenance = Maintenance(self)
+
+    def serve(self, recovery, stop):
+        """One production owner for new downloads and dispatch. Never adopt old qB jobs."""
+        from ..database_backups import backup_if_due
+        startup = True
+        next_backup = 0
+        self.draining = self.reload_pending = False
+        while not stop.is_set():
+            try:
+                post = self.services.postprocess()
+                if startup:
+                    recovery.recover_standard(resident.active())
+                    startup = False
+                self.tick()
+                if time.monotonic() >= next_backup:
+                    next_backup = time.monotonic() + 60
+                    self.run("backup", backup_if_due, post.db_file)
+                if post.list_tasks(statuses=["sent_to_worker", "transcoding", "cancel_pending",
+                                             "subtitle_processing"], limit=1):
+                    self.run("receipts", self.collect, recovery)
+            except Exception:
+                LOG.exception("标准库轮询失败，保留任务并等待复查")
+            stop.wait(3)
+        self.reload_pending = True
+        with self.lock:
+            self.draining = True
+            active = list(self.threads.values())
+        deadline = time.monotonic() + 4
+        for thread in active:
+            thread.join(max(0, deadline - time.monotonic()))
+
+    def collect(self, recovery):
+        status = self.compute.status()
+        recovery.sync_worker(status)
+        recovery.poll_subtitles(status)
 
     def idle_for_reload(self):
         with self.lock:
@@ -152,12 +188,14 @@ class StandardQueue:
 
     def tick(self):
         now = time.time()
-        if not self.reload_pending and resident.automatic() and now >= self.next_scan:
+        accepting = resident.production() and os.getenv("MOVIEMUSE_ACCEPTANCE") == "1"
+        if not accepting and not self.reload_pending and resident.automatic() and now >= self.next_scan:
             self.next_scan = now + 20
             self.run("subscriptions", self.scan)
         lanes = {}
         active = resident.active()
-        self.maintenance.tick(now, active)
+        if not accepting:
+            self.maintenance.tick(now, active)
         pause_links = indexing_pause(active, now)
         processing = [j["task"] for j in active if j["phase"] == "processing" and j.get("task")]
         states = self.services.postprocess().task_statuses(processing) if processing else {}

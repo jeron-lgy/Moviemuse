@@ -106,7 +106,7 @@ watch(
       strategyHint.value = (result.resolution_first ? '先比较清晰度，再比较版本。' : '') + order
         + (result.watch_future ? '。此新订阅将自动追踪更优版本，验收通过后切换播放文件。' : '')
     } catch (error) {
-      if (!controller.signal.aborted) trialNote.value = error.message || '暂时无法查重，暂停实测。'
+      if (!controller.signal.aborted) trialNote.value = error.message || '暂时无法查重，暂停下载。'
     } finally {
       if (!controller.signal.aborted) checking.value = false
     }

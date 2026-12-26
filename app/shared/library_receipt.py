@@ -12,7 +12,7 @@ from .transcode_output import file_identity
 def _binding(job):
     path = Path(job["output_path"])
     if (path.parent.parent.name != "transcode" or path.parent.parent.parent.name != "processing"
-            or not re.fullmatch(r"mmdev-[0-9a-f]{16}", path.parent.name)
+            or not re.fullmatch(r"mm(?:std|dev)-[0-9a-f]{16}", path.parent.name)
             or path.stem != job.get("av_id") or path.suffix not in (".mp4", ".mkv")
             or not re.fullmatch(r"[0-9a-f]{64}", job.get("output_sha256") or "")
             or not job.get("worker_id") or not job.get("task_id") or not job.get("id")

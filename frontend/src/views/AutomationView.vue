@@ -3,11 +3,11 @@
     <PageHeader
       kicker="系统"
       title="自动任务"
-      description="集中配置自动字幕、自动转码和 qB 接管策略；编码细节仍在任务中心的转码设置里维护。"
+      :description="standard ? '标准库负责下载、原片播放、压制、字幕和入库。' : '配置自动字幕、自动转码和 qB 接管策略。'"
     >
       <template #actions>
         <BaseButton type="button" :disabled="loading" @click="loadAll">刷新</BaseButton>
-        <BaseButton type="button" variant="primary" :disabled="saving" @click="saveAutomation">
+        <BaseButton v-if="!standard" type="button" variant="primary" :disabled="saving" @click="saveAutomation">
           {{ saving ? '保存中' : '保存策略' }}
         </BaseButton>
       </template>
@@ -15,11 +15,26 @@
 
     <NoticeBanner v-if="message">{{ message }}</NoticeBanner>
     <NoticeBanner v-if="errorMessage" tone="error">{{ errorMessage }}</NoticeBanner>
-    <NoticeBanner v-if="automationSince">
+    <NoticeBanner v-if="automationSince && !standard">
       自动处理 {{ automationSince }} 起新增的任务和已恢复的旧任务。新任务优先，其余暂停项保留在历史记录里。
     </NoticeBanner>
 
-    <section class="automation-grid">
+    <section v-if="standard" class="automation-grid">
+      <BaseCard as="article" class="automation-card">
+        <h2>标准库自动派发</h2>
+        <p>下载后先用硬链接播放原片。算力端接单后转为 AV1 并生成字幕，验收通过后切换播放文件。原片保留做种。</p>
+        <p>历史任务按需手动接续，外部种子不会被自动接管。</p>
+        <RouterLink to="/subscriptions">管理自动订阅</RouterLink>
+        <RouterLink to="/system?tab=strategy">选种和洗版策略</RouterLink>
+      </BaseCard>
+      <BaseCard as="article" class="automation-card">
+        <h2>标准目录</h2>
+        <p>下载 /media/moviemuse/downloads</p>
+        <p>转码和字幕 /media/moviemuse/processing/transcode</p>
+        <p>播放库 /media/moviemuse/library</p>
+      </BaseCard>
+    </section>
+    <section v-else class="automation-grid">
       <BaseCard as="article" class="automation-card">
         <h2>自动化开关</h2>
         <p>这些开关决定订阅下载完成后，是否自动进入后处理队列。</p>
@@ -87,6 +102,7 @@ import SubscriptionTasksView from './SubscriptionTasksView.vue'
 import { BaseButton, BaseCard, BaseSwitch, NoticeBanner, PageHeader } from '../components/ui'
 
 const loading = ref(false)
+const standard = ref(false)
 const saving = ref(false)
 const loadingQb = ref(false)
 const automationSince = ref('')
@@ -113,6 +129,7 @@ async function loadAll() {
   errorMessage.value = ''
   try {
     const postPayload = await api('/api/postprocess/settings')
+    standard.value = postPayload.standard === true
     const since = postPayload.settings?.automation_since
     automationSince.value = since ? new Date(since * 1000).toLocaleString('zh-CN', { hour12: false }) : ''
     Object.assign(postprocess, {

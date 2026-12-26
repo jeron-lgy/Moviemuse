@@ -91,6 +91,8 @@ class SubscriptionAPI:
         if not verification["ok"]:
             raise HTTPException(status_code=400, detail=verification["reason"] or f"该番号超过全局 {GLOBAL_MAX_COACTORS} 人共演限制，已自动过滤")
         payload = verification["payload"]
+        if resident.production() and not live:
+            payload.update(download_status="skipped", download_message="仅订阅，未发起下载")
         if not payload.get("download_status"):
             payload["download_status"] = "queued"
         if not payload.get("download_message"):
@@ -103,8 +105,10 @@ class SubscriptionAPI:
         if state:
             background_tasks.add_task(trial.execute, state,
                                       lambda: self.download_av_from_mteam(result, single_trial=state), self.services)
-        elif not subscription_is_in_library(result):
+        elif not resident.production() and not subscription_is_in_library(result):
             background_tasks.add_task(self.subscription_polling.background_download_subscription_av, str(result.get("id") or ""))
+        if resident.production() and not live:
+            download_result = {"status": "skipped", "message": "仅订阅，未发起下载"}
         self.services.notify("av_subscribed", {
             "status": result.get("status") or "subscribed",
             "title": str(result.get("title") or result.get("id") or ""),
@@ -129,7 +133,7 @@ class SubscriptionAPI:
         records = [subscription_api_record(item) for item in self.subscribed_avs_with_global_filter("subscription_list")]
         return {
             "subscriptions": records,
-            "subscription_preview": os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1",
+            "subscription_preview": resident.enabled() or os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1",
             "single_trial": trial.subscription_view(self.services, records),
         }
 
@@ -187,6 +191,8 @@ class SubscriptionAPI:
         return {"status": "ok", "result": result, "subscription": subscription_api_record(latest)}
 
     def api_download_pending_av(self) -> dict[str, object]:
+        if resident.production():
+            raise HTTPException(409, "请在标准库中开启自动订阅")
         return {"status": "ok", **self.subscription_polling.download_pending_subscriptions()}
 
     async def api_cleanup_dirty_subscriptions(self, request: Request) -> dict[str, object]:
@@ -408,7 +414,7 @@ class SubscriptionAPI:
         app.add_api_route("/api/subscriptions/av/{av_id}", self.api_unsubscribe_av, methods=["DELETE"])
         app.add_api_route("/api/subscriptions/av", self.api_get_subscribed_av, methods=["GET"])
         app.add_api_route("/api/subscriptions/av/trial-preflight", self.api_trial_preflight, methods=["GET"])
-        if os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1":
+        if resident.enabled() or os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1":
             if resident.enabled():
                 app.add_api_route("/api/subscriptions/standard/policy", release_policy.describe, methods=["GET"])
                 app.add_api_route("/api/subscriptions/standard/policy", self.api_standard_policy, methods=["POST"])

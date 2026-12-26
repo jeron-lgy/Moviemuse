@@ -54,7 +54,8 @@ class SubscriptionService:
         self.sub_file = data_dir / "subscriptions.json"
         self.db_file = data_dir / "subscriptions.sqlite3"
         self._lock = threading.RLock()
-        self._preview = (os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1"
+        from .subscriptions import resident
+        self._preview = resident.production() or (os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1"
                          and os.getenv("MOVIEMUSE_INSTANCE_ID") == "unraid-dev")
         self._baseline = None
         self._ensure_dir()
@@ -199,7 +200,7 @@ class SubscriptionService:
         data["settings"].setdefault("asset_cache_max_mb", 2048)
         data["settings"].setdefault("max_coactors", DEFAULT_MAX_COACTORS)
         data["settings"].setdefault("javdb_source_enabled", False)
-        data["settings"].setdefault("poll_enabled", True)
+        data["settings"].setdefault("poll_enabled", not self._preview)
         data["settings"].setdefault("last_poll_at", 0)
         data["settings"].setdefault("last_poll_minute", "")
         data["settings"].setdefault("last_av_poll_at", 0)

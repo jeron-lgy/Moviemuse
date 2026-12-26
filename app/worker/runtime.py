@@ -18,7 +18,7 @@ from .worker_update_service import WorkerSoftwareUpdateService
 
 
 worker_model_service: WorkerModelService | None = None
-worker_runtime_control = WorkerRuntimeControl()
+worker_runtime_control = WorkerRuntimeControl(settings()[2])
 worker_software_update_service: WorkerSoftwareUpdateService | None = None
 worker_gpu_runtime_service: WorkerGpuRuntimeService | None = None
 worker_readiness_service = WorkerReadinessService()
@@ -61,17 +61,20 @@ def get_worker_gpu_runtime_service() -> WorkerGpuRuntimeService:
 
 
 def worker_build_version() -> str:
-    configured = os.getenv("MOVIEMUSE_BUILD_VERSION", "").strip()
+    return build_field("version", os.getenv("MOVIEMUSE_BUILD_VERSION", "").strip() or "dev")
+
+
+def build_field(field: str, default: str = "local") -> str:
     build_info = BASE_DIR.parent / "BUILD-INFO.txt"
     if build_info.exists():
         try:
             for line in build_info.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
                 key, _, value = line.partition("=")
-                if key.strip() == "version" and value.strip():
+                if key.strip() == field and value.strip():
                     return value.strip()
         except OSError:
             pass
-    return configured or "dev"
+    return default
 
 
 def require_worker_compute_enabled() -> None:

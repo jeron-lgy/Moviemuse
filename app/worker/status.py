@@ -30,6 +30,7 @@ from .runtime import (
     get_worker_gpu_runtime_service,
     get_worker_model_service,
     get_worker_software_update_service,
+    build_field,
     worker_build_version,
     worker_readiness_service,
     worker_runtime_control,
@@ -149,6 +150,7 @@ def worker_console_payload(service: SubtitleService) -> dict[str, Any]:
         "controller_synced_at": float(config.get("controller_synced_at") or 0),
         "uptime_seconds": max(0, now - PROCESS_STARTED_AT),
         "build_version": worker_build_version(),
+        "build_revision": build_field("source_commit"),
         "hardware": {
             "cpu": platform.processor() or platform.machine() or "未知 CPU",
             "cpu_count": os.cpu_count() or 0,
@@ -225,6 +227,7 @@ def worker_discovery_payload() -> dict[str, Any]:
         "hostname": platform.node() or "Windows Worker",
         "port": int(os.getenv("PORT", "18181")),
         "build_version": worker_build_version(),
+        "build_revision": build_field("source_commit"),
         "gpu": (gpus or [{}])[0],
         "recommended_model": recommendation.get("recommended_model"),
         "readiness": {

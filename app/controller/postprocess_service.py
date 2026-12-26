@@ -52,8 +52,8 @@ def task_in_automation_window(task: dict[str, Any], since: int) -> bool:
 
 
 DEFAULT_POSTPROCESS_SETTINGS: dict[str, Any] = {
-    "auto_transcode_enabled": False,
-    "auto_subtitle_enabled": False,
+    "auto_transcode_enabled": os.getenv("MOVIEMUSE_STANDARD") == "1",
+    "auto_subtitle_enabled": os.getenv("MOVIEMUSE_STANDARD") == "1",
     "worker_auto_run": False,
     "external_qb_adopt_enabled": False,
     "external_qb_trash_source_enabled": False,

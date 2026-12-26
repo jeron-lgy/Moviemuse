@@ -101,6 +101,7 @@ const runtimeText = computed(() => {
         <h2>MovieMuse Worker</h2>
         <dl>
           <dt>当前版本</dt><dd>{{ status.build_version || 'dev' }}</dd>
+          <dt>构建提交</dt><dd :title="status.build_revision">{{ status.build_revision?.slice(0, 8) || '本地' }}</dd>
           <dt>更新渠道</dt><dd>{{ software.channel === 'beta' ? 'Beta' : '正式版' }}</dd>
           <dt>版本状态</dt><dd :class="{ warning: software.update_available }">{{ versionText }}</dd>
           <dt>上次检查</dt><dd>{{ dateTime(software.checked_at) }}</dd>

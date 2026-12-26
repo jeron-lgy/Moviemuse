@@ -81,7 +81,7 @@ class Maintenance:
 
     def _ready(self):
         if not resident.enabled() or self.queue.draining or self.queue.reload_pending:
-            raise HTTPException(409, "开发标准库不可用或正在更新")
+            raise HTTPException(409, "标准库不可用或正在更新")
         if self.progress["state"] == "running":
             raise HTTPException(409, "已有核对在进行，请稍后再试")
 

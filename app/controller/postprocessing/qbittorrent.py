@@ -144,6 +144,7 @@ class TorrentClient:
     def add_new_trial(self, torrent_bytes, config, state, task_id):
         from ..subscriptions import trial
 
+        endpoint = config.get("url", trial.QB).rstrip("/")
         digest = torrent_info_hash(torrent_bytes)
         if not digest or digest in state["excluded_hashes"] or self.services.postprocess().get_qb_torrent(digest):
             raise ValueError("种子无有效哈希或已有任务，未推送")
@@ -151,13 +152,13 @@ class TorrentClient:
         def add(client, method):
             if state["phase"] != "checking":
                 raise RuntimeError("单片任务已提交，禁止重复推送")
-            response = client.get(trial.QB + "/api/v2/torrents/info", params={"hashes": digest})
+            response = client.get(endpoint + "/api/v2/torrents/info", params={"hashes": digest})
             response.raise_for_status()
             if response.json() != []:
                 raise ValueError("qB 已有此种子，未接管或修改旧任务，请选择其他番号")
             if state.get("standard"):
                 validate_standard_content(torrent_bytes, state)
-                cats = client.get(trial.QB + "/api/v2/torrents/categories").raise_for_status().json()
+                cats = client.get(endpoint + "/api/v2/torrents/categories").raise_for_status().json()
                 if cats.get("moviemuse-new", {}).get("savePath") != "/media/moviemuse/downloads":
                     raise ValueError("标准分类未就绪")
                 if state.get("resident"):
@@ -170,7 +171,7 @@ class TorrentClient:
                     if os.path.lexists(config["save_path"]):
                         raise ValueError("待下载目录已存在")
             trial.update(state, "adding", task=task_id, hash=digest, started=time.time(), message="正在添加新种子")
-            response = client.post(trial.QB + "/api/v2/torrents/add", data={
+            response = client.post(endpoint + "/api/v2/torrents/add", data={
                 "category": config["category"], "tags": config["tags"], "savepath": config["save_path"],
                 "autoTMM": "false", "stopped": "false", "skip_checking": "false",
             }, files={"torrents": ("subscription.torrent", torrent_bytes, "application/x-bittorrent")})
@@ -179,7 +180,7 @@ class TorrentClient:
             _require_possible_add(outcome)
             if state.get("standard") or outcome != "accepted":
                 # Never repeat an ambiguous POST or repair tags on an existing torrent.
-                check = client.get(trial.QB + "/api/v2/torrents/info", params={"hashes": digest})
+                check = client.get(endpoint + "/api/v2/torrents/info", params={"hashes": digest})
                 check.raise_for_status()
                 rows = check.json()
                 if not isinstance(rows, list) or len(rows) != 1:
@@ -187,7 +188,7 @@ class TorrentClient:
                 trial.validate_torrent(rows[0], state)
             return {"hash": digest, "status": "ok", "message": "已发送到单片实测目录"}
 
-        return self.with_qbittorrent_client(trial.QB, config, add)
+        return self.with_qbittorrent_client(endpoint, config, add)
 
     def add_torrent_to_qbittorrent(self, torrent_bytes: bytes, filename: str, config: dict[str, Any]) -> dict[str, object]:
         if os.getenv("MOVIEMUSE_SUBSCRIPTION_PREVIEW") == "1":

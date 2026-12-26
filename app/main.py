@@ -77,6 +77,8 @@ from .controller.subscriptions.library import SubscriptionLibrary
 from .controller.subscriptions.metadata import SubscriptionMetadata
 from .controller.subscriptions.polling import SubscriptionPolling
 from .controller.subscriptions.schedule import SubscriptionSchedule
+from .controller.subscriptions import resident
+from .controller.subscriptions.standard_queue import StandardQueue
 from .controller.subscriptions.selection import SubscriptionSelection
 from .controller.subscriptions.wash import (
     WashRequests,
@@ -561,12 +563,18 @@ notification_api = NotificationAPI(
 )
 auth = ConsoleAuth(services=controller_services)
 console = ConsolePages(services=controller_services, logs=lambda: get_app_log_service())
+standard_queue = (
+    StandardQueue(controller_services, torrent_client, task_recovery.compute, api_run_postprocess_task,
+                  download_av_from_mteam, subscription_schedule, search=acquisition.search_mteam)
+    if resident.production() else None
+)
 lifecycle = ApplicationLifecycle(
     network=network,
     compute_config=compute_config,
     subtitle_runtime=subtitle_runtime,
     stop_event=subscription_poll_stop,
-    poll=lambda: subscription_poll_loop(),
+    poll=(lambda: standard_queue.serve(task_recovery, subscription_poll_stop))
+    if standard_queue else (lambda: subscription_poll_loop()),
     catalog_poll=subscription_schedule.catalog_poll_loop,
     services=controller_services,
 )
@@ -619,6 +627,12 @@ def create_app() -> FastAPI:
     if FRONTEND_DIST.exists():
         application.mount("/assets", StaticFiles(directory=FRONTEND_DIST), name="frontend-assets")
     application.middleware("http")(auth.console_auth_middleware)
+    @application.get("/api/system/build")
+    def controller_build():
+        return {"version": os.getenv("MOVIEMUSE_BUILD_VERSION", "dev"),
+                "revision": os.getenv("MOVIEMUSE_REVISION", "local"),
+                "standard": resident.enabled(), "production": bool(standard_queue)}
+
     console.register_dashboard(application)
     register_scan_routes(
         application,
@@ -648,6 +662,8 @@ def create_app() -> FastAPI:
     register_notification_pages(application)
     notification_api.register_routes(application)
     subscription_api.register_routes(application, subscription_metadata)
+    if standard_queue:
+        standard_queue.maintenance.register(application)
     auth.register_routes(application)
     network.register_routes(application)
     repair.register_routes(application)

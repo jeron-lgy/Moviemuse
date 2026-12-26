@@ -111,7 +111,7 @@ class UpgradeJob(LibraryJob):
 
     def prepare(self,slot,product,task,parent,gate):
         job = self.job
-        record = standard.refresh(slot,job["record"])
+        record = standard.refresh(slot,job["record"],full=True)
         profile, reason = self.compare(task, record)
         proof = job["verified_decode"]
         require(proof.get("status") == "verified" and all(proof.get(k) == v

@@ -23,7 +23,7 @@ def require(condition, message):
 def paths(job):
     run, number = job["run"], job["av"]
     source = Path(job["source"])
-    require(re.fullmatch(r"mmdev-[a-f0-9]{16}", run) and STANDARD_LIBRARY_ID.fullmatch(number)
+    require(re.fullmatch(r"mm(?:std|dev)-[a-f0-9]{16}", run) and STANDARD_LIBRARY_ID.fullmatch(number)
             and not source.anchor and ".." not in source.parts and source.as_posix() == job["source"]
             and not re.search(r'[\\:\x00-\x1f]', job["source"]) and source.suffix.lower() in (".mp4", ".mkv"),
             "下载相对路径异常")
@@ -58,7 +58,9 @@ def source_proof(path, expected=None):
 def source_changed(path, record):
     # Cache migration changes identity. ctime also catches same-size edits with restored mtime.
     return (record["identity"] != file_identity(path)
-            or record.get("source_ctime") != path.lstat().st_ctime_ns)
+            or record.get("source_ctime") != path.lstat().st_ctime_ns
+            # A tiny file can be overwritten within one filesystem clock tick.
+            or (record["identity"]["size"] <= 65536 and output_digest(path) != record["sha256"]))
 
 
 def plan(slot, job):

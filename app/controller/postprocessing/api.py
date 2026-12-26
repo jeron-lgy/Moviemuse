@@ -33,6 +33,11 @@ from .queue import TaskQueue, effective_postprocess_worker_limit
 
 
 def guard_standard_settings(payload):
+    if resident.production():
+        required = dict(target_codec="av1", auto_transcode_enabled=True, auto_subtitle_enabled=True,
+                        download_dir="/media/moviemuse/downloads", output_dir="/media/moviemuse/processing/transcode")
+        if any(k in payload and payload[k] != v for k, v in required.items()):
+            raise HTTPException(409, "标准库使用固定路径、AV1 转码和自动字幕。可在订阅页暂停自动订阅。")
     if resident.enabled() and any(payload.get(k) for k in
                                   ("worker_auto_run", "external_qb_adopt_enabled", "external_qb_trash_source_enabled")):
         raise HTTPException(409, "标准库独立派发，保留做种源。请关闭旧队列自动派发、外部接管和源文件回收。")
@@ -414,7 +419,7 @@ class PostprocessAPI:
         return {"versions": self.services.postprocess().list_versions(av_id, limit=limit)}
 
     def api_postprocess_settings(self) -> dict[str, object]:
-        return {"settings": self.services.postprocess().get_settings()}
+        return {"settings": self.services.postprocess().get_settings(), "standard": resident.production()}
 
     async def api_update_postprocess_settings(self, request: Request) -> dict[str, object]:
         payload = await request.json()
@@ -474,7 +479,17 @@ class PostprocessAPI:
         }
 
     def api_run_postprocess_queue(self) -> dict[str, object]:
+        if resident.production():
+            raise HTTPException(409, "标准库由调度器派发。历史任务请逐项选择。")
         return self.task_queue.run_postprocess_queue()
+
+    def run_manual(self, task_id: str) -> dict[str, object]:
+        self.check_manual([task_id])
+        return self.api_run_postprocess_task(task_id)
+
+    def check_manual(self, ids):
+        if resident.production() and set(ids).intersection(job.get("task") for job in resident.jobs()):
+            raise HTTPException(409, "标准库任务请从订阅页复查，避免跳过下载和回执校验")
 
     async def api_run_selected_postprocess_tasks(self, request: Request) -> dict[str, object]:
         payload = await request.json()
@@ -483,14 +498,16 @@ class PostprocessAPI:
         task_ids = payload.get("task_ids")
         if not isinstance(task_ids, list):
             raise HTTPException(status_code=400, detail="task_ids 必须是数组")
-        return self.task_queue.run_selected_postprocess_tasks([str(item) for item in task_ids if str(item or "").strip()])
+        ids = [str(item) for item in task_ids if str(item or "").strip()]
+        self.check_manual(ids)
+        return self.task_queue.run_selected_postprocess_tasks(ids)
 
     def register_routes(self, app: FastAPI) -> None:
         app.add_api_route("/api/postprocess/storage", self.api_storage_report, methods=["GET"])
         app.add_api_route("/api/postprocess/storage", self.api_storage_action, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks", self.api_postprocess_tasks, methods=["GET"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/events", self.api_postprocess_task_events, methods=["GET"])
-        app.add_api_route("/api/postprocess/tasks/{task_id}/run", self.task_queue.api_run_postprocess_task, methods=["POST"])
+        app.add_api_route("/api/postprocess/tasks/{task_id}/run", self.run_manual, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/retry", self.api_retry_postprocess_task, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/recognize-subtitles", self.api_recognize_subtitles, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/cancel", self.api_cancel_postprocess_task, methods=["POST"])

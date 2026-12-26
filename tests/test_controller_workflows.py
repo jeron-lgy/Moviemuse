@@ -67,6 +67,28 @@ class ControllerWorkflowTests(unittest.TestCase):
         status.return_value["compute_enabled"] = True
         return post, key, product, submit, receipt
 
+    def test_standard_pause_preserves_only_the_bound_receipt(self):
+        from app.controller.subscriptions.standard_runner import LibraryJob
+        from app.controller.postprocessing import standard
+
+        post, key, product, submit, receipt = self._pause_after_transcode()
+        task = post.get_task(key)
+        slot = Mock(source=Path(task["input_path"]))
+        runner = object.__new__(LibraryJob)
+        runner.job = dict(worker="device", record={"owner": "test"})
+        runner.post, runner.task = post, key
+        runner.verify, runner.compute = Mock(), Mock()
+        runner.compute.status.return_value = {"online": True, "worker_id": "device"}
+        runner.dispatch = Mock(side_effect=self.main.task_queue.api_run_postprocess_task)
+        with patch.object(standard, "refresh", return_value=runner.job["record"]):
+            with patch.dict(task["data"], pending_subtitle_for="foreign"), self.assertRaises(ValueError):
+                runner.worker(slot, product, task)
+            runner.worker(slot, product, task)
+        runner.dispatch.assert_called_once_with(key)
+        submit.assert_called_once()
+        self.assertEqual(post.get_task(key)["status"], "subtitle_processing")
+        self.assertEqual(post.get_task(key)["data"]["worker_done"], receipt)
+
     def test_resume_after_paused_transcode_only_dispatches_subtitles(self):
         post, key, product, submit, receipt = self._pause_after_transcode()
         claimed = self.main.task_queue.claim_postprocess_task_for_dispatch(post.get_task(key), 1)
