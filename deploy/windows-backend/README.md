@@ -2,6 +2,21 @@
 
 This machine runs Whisper on the local GPU and exposes the API used by the Unraid frontend.
 
+## Beta channel
+
+The Windows Beta package uses a separate desktop instance, WebView2 profile, pairing state, permanent device ID, model directory and task database. It does not migrate another installation's data. Extract the whole archive into a fresh directory and keep BUILD-INFO.txt beside the executable.
+
+| Setting | Stable | Beta |
+| --- | --- | --- |
+| Default port | 18181 | 18191 |
+| Data directory under LOCALAPPDATA | MovieMuse Worker | MovieMuse Worker Beta |
+| Version feed | main / worker-release.json | codex/subscription-state-unification / worker-release-beta.json |
+| Custom feed | MOVIEMUSE_WORKER_UPDATE_URL | MOVIEMUSE_WORKER_BETA_UPDATE_URL |
+
+Use the controller's **扫描 Beta** button or enter the Beta address manually. Keep test media under `%LOCALAPPDATA%\MovieMuse Worker Beta\test-media` or set `MOVIEMUSE_BETA_MEDIA_DIRS` to dedicated test directories separated by semicolons. Map the controller's sandbox to these folders. Override the Beta port and data directory with `MOVIEMUSE_BETA_PORT` and `MOVIEMUSE_BETA_DATA_DIR` if necessary. Keep the two data directories separate.
+
+The Beta manifest starts with `published: false`. Publish the archive and verify its checksum before updating the feed with its version, channel, HTTPS release URL, publication date and `published: true`. The client checks for updates without installing them automatically. A missing feed before the first push does not stop local processing.
+
 ## Start
 
 The portable release uses a native desktop window. Extract the full zip and double-click:
@@ -39,9 +54,9 @@ $env:SUBTITLE_PATH_MAP=''
 
 `start_windows_backend.bat` will create `.venv` and install `requirements.txt` automatically when dependencies are missing.
 
-The release contains no Whisper model weights. Models can be downloaded and verified from the desktop model page after the Worker starts.
+The desktop app needs Microsoft Edge WebView2 Runtime on x64 Windows. For transcoding, install an NVENC-enabled FFmpeg build with ffprobe, add its bin directory to PATH and restart the Worker. The ZIP does not include either executable or Whisper model weights. Download and verify models from the desktop model page.
 
-Starting with the v3.0.0 public release, the default release is a lightweight online package. It also leaves the large NVIDIA cuBLAS and cuDNN runtime libraries out of the zip. The model page detects compatible CUDA 12 / cuDNN 9 DLLs already available to Windows and reuses them. If they are missing, click **安装运行环境** once; the Worker downloads about 1.2 GB into `%LOCALAPPDATA%\MovieMuse Worker\gpu-runtime` and asks you to restart the desktop app. Models, GPU libraries, logs, and settings now live outside the release folder and survive upgrades. Existing `data\local-backend` content is copied into the fixed location once on first launch.
+Starting with v2.3.0, the default release is a lightweight online package. It also leaves the large NVIDIA cuBLAS and cuDNN runtime libraries out of the zip. The model page detects compatible CUDA 12 / cuDNN 9 DLLs already available to Windows and reuses them. If they are missing, click **安装运行环境** once; the Worker downloads about 1.2 GB into `%LOCALAPPDATA%\MovieMuse Worker\gpu-runtime` and asks you to restart the desktop app. Models, GPU libraries, logs, and settings now live outside the release folder and survive upgrades. Existing `data\local-backend` content is copied into the fixed location once on first launch.
 
 The recommended path mapping is controlled by the Unraid console through `SUBTITLE_PROXY_PATH_MAP`, for example:
 
@@ -106,10 +121,11 @@ Uploaded videos are limited to 8 GiB by default. Override `SUBTITLE_UPLOAD_MAX_B
 
 ## Build the portable release
 
-From the repository root on Windows with Python 3.13 available for the desktop-shell build:
+From a clean commit on Windows with Git, Node.js 24, npm and Python 3.13 available through the Python launcher, use the stable version in `worker-release.json`:
 
 ```powershell
-.\deploy\windows-backend\build_release.ps1 -Version v3.0.0
+npm.cmd ci --prefix frontend
+.\deploy\windows-backend\build_release.ps1 -BuildFolder v310 -RequireClean
 ```
 
-The script creates `MovieMuseWorker.exe`, a clean portable Python runtime, and a zip under `dist/`. It copies only tracked application files and rejects SQLite databases, settings, logs, credentials, and Whisper model files.
+The script creates `MovieMuseWorker.exe`, a portable Python runtime and a ZIP under `dist/`. Use a new build folder for each repeat build. The script checks the launcher with `--package-check`, loads the packaged application and verifies its version and update channel. It rejects SQLite databases, settings, logs, credentials and Whisper models. The optional `-UseWorkerWheelCache` switch requires a complete set of Windows CPython 3.12 wheels in `dist/_downloads`. Desktop build dependencies are installed separately.

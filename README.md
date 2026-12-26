@@ -2,16 +2,19 @@
 
 MovieMuse 是一个面向 NAS / Unraid 媒体库的整理控制台，重点解决重复视频清理、洗版后处理、字幕生成和字幕翻译这些日常维护问题。
 
-仓库维护三个边界清晰的运行单元：Unraid 上的 Web 控制台、可选的 Windows GPU 算力端，以及按需启用的 Unraid 主机稳定性监控工具。控制台负责扫描媒体库、管理任务和保存配置；Windows 算力端负责使用 `faster-whisper` 生成字幕、执行转码/后处理任务；监控工具只采集运行证据，不参与业务和自动处置。
+| 应用 | 职责 | 后端服务 | 前端页面 |
+| --- | --- | --- | --- |
+| MovieMuse 本体 | 管理媒体、订阅、任务调度和入库 | [controller](app/controller/) | [控制台](frontend/src/) |
+| Windows 接收端（Worker） | 接收任务，使用本机 GPU 识别字幕、执行转码，管理模型和运行环境 | [worker](app/worker/) | [客户端](frontend/worker/src/) |
 
-新会话或维护者请先读 [`PROJECT_STRUCTURE.md`](PROJECT_STRUCTURE.md)，其中列出了三个运行单元的目录、数据和 Git 边界。
+两端复用[共享服务](app/shared/)。Unraid 主机监控独立运行，按需启用。开发、联调和部署请查看[项目结构与分工](PROJECT_STRUCTURE.md)。
 
 ## 实现功能
 - [x] 扫描 NAS 媒体目录，按番号/标题识别重复视频和不同版本。
 - [x] 管理番号订阅、下载状态、洗版任务和后处理队列。
 - [x] 把字幕任务发送到 Windows GPU 主机，用 Whisper / faster-whisper 生成字幕。
 - [x] 支持 Google 免费翻译、DeepL API、DeepSeek API、本地 Ollama 等字幕翻译后端。
-- [x] 通过浏览器扩展辅助 Jellyfin 页面里的字幕和转码操作（还未上传）
+- [x] 通过 [Jellyfin 浏览器扩展](browser-extension/moviemuse_jellyfin/) 辅助提交字幕和转码任务。
 
 ## 项目截图
 
@@ -82,7 +85,7 @@ Unraid /media 下的视频
 
 ### 镜像状态
 
-当前仓库已经加入 GitHub Container Registry 发布流程，后续推送 `v*` tag 或发布 GitHub Release 时会自动构建并推送：
+仅发布正式版 GitHub Release 会更新 `latest`。内测请先阅读[升级保护和 Beta 部署](deploy/unraid-frontend/README.md#升级保护和-beta-部署)。镜像仓库如下。
 
 ```text
 ghcr.io/jeron-lgy/moviemuse
@@ -103,47 +106,9 @@ mkdir -p /mnt/user/appdata/moviemuse
 cd /mnt/user/appdata/moviemuse
 ```
 
-下载[docker-compose.release.yml](https://raw.githubusercontent.com/jeron-lgy/Moviemuse/main/deploy/unraid-frontend/docker-compose.release.yml)
+下载 [v3.1.0 的 Compose 文件](https://raw.githubusercontent.com/jeron-lgy/Moviemuse/v3.1.0/deploy/unraid-frontend/docker-compose.release.yml)，按需在同目录的 `.env` 设置 `MOVIEMUSE_IMAGE_TAG=v3.1.0`、媒体目录和端口。正式配置允许写入媒体目录，并为同盘移动挂载 `/mnt:/unraid`，请先核对路径和用户权限。
 
-或者复制以下代码：
-
-```yaml
-name: moviemuse
-services:
-  moviemuse:
-    image: ghcr.io/jeron-lgy/moviemuse:${MOVIEMUSE_IMAGE_TAG:-latest}
-    container_name: moviemuse
-    user: "99:100"
-    mem_limit: 2g
-    memswap_limit: 2g
-
-    ports:
-      # 左边是 Unraid 对外 WebUI 端口，冲突时只改左边。
-      - "${MOVIEMUSE_HTTP_PORT:-18188}:18180"
-
-    environment:
-      MEDIA_DIRS: /media
-      TRASH_DIR: /media/trash
-      APP_DATA_DIR: /data
-      UNRAID_MOUNT_ROOT: /unraid
-      UNRAID_TRASH_RELATIVE: media/trash
-      MOVIEMUSE_TIMEZONE: Asia/Shanghai
-      WHISPER_MODEL: large-v3-turbo
-      NO_PROXY: localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12
-      no_proxy: localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12
-
-    volumes:
-      # 左边换成你的 Unraid 媒体真实目录。
-      - ${MOVIEMUSE_MEDIA_DIR:-/mnt/user/media}:/media
-      - ${MOVIEMUSE_DATA_DIR:-/mnt/user/appdata/moviemuse/data}:/data
-      # 同盘快速移动需要保留；回收站默认在 /mnt/user/media/trash。
-      - /mnt:/unraid
-
-    command: >
-      sh -c "umask 022 && uvicorn app.main:app --host 0.0.0.0 --port 18180"
-
-    restart: unless-stopped
-```
+**从旧版本升级**时，先等待任务结束，停服并备份整个数据目录。首次启动如出现升级核对页，请按[升级保护与回滚步骤](deploy/unraid-frontend/README.md#确认恢复和回滚)确认备份、任务和数据库指纹。不要让两个实例共写一个数据库。
 
 初始化配置目录权限：
 
@@ -165,10 +130,9 @@ docker compose -f docker-compose.release.yml up -d
 http://UNRAID-IP:18188
 ```
 
-首次启动会自动生成控制台初始密码。用户名默认为 `admin`，密码可在容器日志或数据目录提示文件中查看：
+首次启动会自动生成控制台初始密码。用户名默认为 `admin`，密码仅写入数据目录的提示文件。容器日志不会打印密码。
 
 ```bash
-docker logs moviemuse
 cat /mnt/user/appdata/moviemuse/data/initial_admin_password.txt
 ```
 
@@ -178,7 +142,7 @@ cat /mnt/user/appdata/moviemuse/data/initial_admin_password.txt
 
 | 参数 | 默认值 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `MOVIEMUSE_IMAGE_TAG` | `latest` | 否 | 拉取的镜像标签。正式版本建议固定为 `v1.1.0` 这类版本号。 |
+| `MOVIEMUSE_IMAGE_TAG` | `latest` | 否 | 建议固定为 `v3.1.0`，便于控制升级时间。 |
 | `MOVIEMUSE_HTTP_PORT` | `18188` | 否 | Unraid 对外 WebUI 端口；容器内固定为 `18180`。 |
 | `MOVIEMUSE_MEDIA_DIR` | `/mnt/user/media` | 是 | Unraid 上真实媒体库目录，挂载到容器 `/media`。 |
 | `MOVIEMUSE_DATA_DIR` | `/mnt/user/appdata/moviemuse/data` | 是 | 保存设置、任务状态和 SQLite 数据；不要放进媒体目录。 |
@@ -188,21 +152,12 @@ Windows 算力端地址、回调地址、路径映射、翻译 API、后处理�
 
 ### Windows 算力端
 
-从 GitHub Release 下载 Windows 算力端 zip 包。
+1. 从 [v3.1.0 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.1.0) 下载 `Moviemuse-Windows-Worker-v3.1.0-win64.zip`，按 `SHA256SUMS.txt` 校验后完整解压到新目录。
+2. 在 Windows x64 上启动 `MovieMuseWorker.exe`。桌面窗口需要 WebView2。转码还需要支持 NVENC 的 FFmpeg 和 ffprobe，安装后将其 bin 目录加入 PATH 并重启 Worker。
+3. 根据 Worker 的环境检查提示安装 GPU 运行库、下载并验证 Whisper 模型。轻量包不含这些依赖和模型。
+4. 在控制台扫描算力端，或手动填写 `http://WINDOWS-IP:18181`，输入 Worker 窗口显示的配对码。只在可信局域网内开放端口。模型选择、翻译和路径映射由控制台管理。
 
-Windows 主机运行：
-
-```text
-start_windows_backend.bat
-```
-
-默认监听：
-
-```text
-http://WINDOWS-IP:18181
-```
-
-Windows Worker 只负责提供算力；地址、模型、翻译后端和路径映射在 Unraid 控制台的“字幕任务”页面统一管理。
+开发者可参考[Windows 算力端说明](deploy/windows-backend/README.md)与[正式版构建流程](docs/releases/README.md)。
 
 ## 路径映射
 
@@ -249,7 +204,7 @@ medium / cuda / int8_float16 / 并发 1
 
 ### 新电脑下载模型
 
-新电脑只需要先安装 Python 和 Hugging Face CLI，不需要先安装 MovieMuse 或 CUDA 才能下载模型。
+优先在 Worker 的模型页直接下载。需要提前准备离线模型时，可在另一台电脑上使用 Python 和 Hugging Face CLI。
 
 ```powershell
 winget install Python.Python.3.12
@@ -289,15 +244,6 @@ hf download Systran/faster-whisper-large-v3 `
 hf download Systran/faster-whisper-medium `
   --local-dir "$root\medium"
 ```
-考虑国内不太方便和需要安装 pip 和 huggingface_hub，这里也同步整理了百度云链接。
-
-
-```text
-通过网盘分享的文件：whisper各版本
-链接: https://pan.baidu.com/s/1ij5VRQX42GreQS44CSRk4Q 提取码: yu48 
---来自百度网盘超级会员v9的分享
-```
-
 下载完成后，模型目录应包含 `model.bin`、`config.json`、`tokenizer.json`、词表文件等。例如：
 
 
