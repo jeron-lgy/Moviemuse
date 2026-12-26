@@ -158,6 +158,7 @@ class SubtitleServiceTest(unittest.TestCase):
 
         self.assertEqual([segment.translated_text for segment in segments], ["译文", "译文", "译文"])
         self.assertEqual(len(requests), 3)
+        self.assertTrue(all(item["think"] is False for item in requests))
         self.assertIs(client_options.get("trust_env"), False)
         middle = requests[1]
         self.assertIn("notably teasing", str(middle["system"]))
@@ -210,6 +211,8 @@ class SubtitleServiceTest(unittest.TestCase):
         first, last = [c.kwargs["json"] for c in client.post.call_args_list]
         self.assertIn("format", first)
         self.assertNotIn("format", last)
+        self.assertIs(first["think"], False)
+        self.assertIs(last["think"], False)
         self.assertEqual(first["prompt"], last["prompt"])
         self.assertIn("前文", last["prompt"])
         self.assertEqual(first["options"], last["options"])

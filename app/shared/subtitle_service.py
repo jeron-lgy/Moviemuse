@@ -1478,6 +1478,8 @@ class SubtitleService:
                         "system": system_instruction,
                         "prompt": prompt,
                         "stream": False,
+                        # Thinking tokens share the short per-cue generation budget.
+                        "think": False,
                         "options": {"temperature": 0, "num_predict": self._cue_budget(segment.text)},
                     },
                 )
@@ -1512,7 +1514,7 @@ class SubtitleService:
         budget = SubtitleService._cue_budget(source)
         for index in range(2):
             request = {
-                "model": model, "stream": False,
+                "model": model, "stream": False, "think": False,
                 "options": {"temperature": 0, "num_predict": budget},
                 "system": (
                     "把目标字幕翻译成简体中文。只翻译目标一句，上下文仅供参考。忠于原意，不补充情节。"
