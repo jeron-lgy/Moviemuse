@@ -948,7 +948,11 @@ class SubtitleService:
                 return
             video_path = Path(job.video_path)
             output_dir = Path(job.output_dir)
-            model = self._get_model(job.model)
+            from . import whisper_process
+
+            separate = whisper_process.use_child_process()
+            if not separate:
+                model = self._get_model(job.model)
 
             if self._is_cancelled(job_id):
                 return
@@ -963,44 +967,35 @@ class SubtitleService:
             )
             recognition_heartbeat.start()
             try:
-                segments_iter, info = model.transcribe(
-                    str(video_path),
-                    language=job.source_language,
-                    vad_filter=True,
-                    vad_parameters={
-                        "min_silence_duration_ms": 500,
-                        "speech_pad_ms": 200,
-                    },
-                    beam_size=5,
-                    word_timestamps=True,
-                    condition_on_previous_text=False,
-                    hallucination_silence_threshold=2.0,
-                )
-                segments: list[SubtitleSegment] = []
-                duration = float(getattr(info, "duration", 0.0) or 0.0)
-                detected_language = getattr(info, "language", None)
-                for raw_segment in segments_iter:
-                    if self._is_cancelled(job_id):
+                last_update = 0.0
+
+                def report(processed: float, duration: float) -> None:
+                    nonlocal last_update
+                    # Persist bounded progress snapshots even for very long videos.
+                    now = time.monotonic()
+                    if last_update and now - last_update < 1 and processed < duration:
                         return
-                    text = " ".join(str(raw_segment.text).split())
-                    if text:
-                        word_bounds = subtitle_word_bounds(raw_segment)
-                        start, end = word_bounds or (float(raw_segment.start), float(raw_segment.end))
-                        segments.append(
-                            SubtitleSegment(
-                                start=start,
-                                end=end,
-                                text=text,
-                                timing_from_words=word_bounds is not None,
-                            )
-                        )
-                    if duration:
-                        processed = max(0.0, min(duration, float(raw_segment.end)))
-                        self._update(
-                            job_id,
-                            progress=min(0.78, 0.10 + (processed / duration) * 0.68),
-                            message=f"正在识别语音 · 已处理 {srt_timestamp(processed).split(',')[0]} / {srt_timestamp(duration).split(',')[0]}",
-                        )
+                    last_update = now
+                    self._update(
+                        job_id,
+                        progress=min(0.78, 0.10 + (processed / duration) * 0.68),
+                        message=f"正在识别语音 · 已处理 {srt_timestamp(processed).split(',')[0]} / {srt_timestamp(duration).split(',')[0]}",
+                    )
+
+                def cancelled() -> bool:
+                    return self._is_cancelled(job_id)
+
+                if separate:
+                    source = managed_whisper_model_source(job.model, self.settings.model_dir)
+                    args = (source, self.settings.device, self.settings.compute_type, self.settings.model_dir)
+                    result = whisper_process.recognize_in_child(
+                        args, str(video_path), job.source_language, report, cancelled,
+                    )
+                else:
+                    result = whisper_process.recognize(model, str(video_path), job.source_language, report, cancelled)
+                if result is None:
+                    return
+                segments, duration, detected_language = result
             finally:
                 recognition_stop.set()
 
@@ -1160,20 +1155,9 @@ class SubtitleService:
             cached = self._model_cache.get(cache_key)
             if cached is not None:
                 return cached
-            if self.settings.device == "cuda":
-                add_nvidia_dll_dirs()
-            try:
-                from faster_whisper import WhisperModel
-            except ImportError as exc:
-                raise RuntimeError("缺少 faster-whisper，请先安装 requirements.txt 里的依赖") from exc
-            if model_dir:
-                model_dir.mkdir(parents=True, exist_ok=True)
-            loaded = WhisperModel(
-                model_source,
-                device=self.settings.device,
-                compute_type=self.settings.compute_type,
-                download_root=str(model_dir) if model_dir else None,
-            )
+            from .whisper_process import load_model
+
+            loaded = load_model(model_source, self.settings.device, self.settings.compute_type, model_dir)
             # Keep only the currently selected model. Running jobs retain their
             # own local reference until they finish, so this does not interrupt
             # active transcription.
