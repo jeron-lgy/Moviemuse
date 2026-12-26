@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
-import re
-import time
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
@@ -20,8 +16,6 @@ from ..worker_binding import matches_receipt
 
 _video_read = Lock()
 _readers = BoundedSemaphore(2)
-_handoff_lock = Lock()
-_handoffs = OrderedDict()
 
 
 def output_digest(path: Path) -> str:
@@ -42,36 +36,6 @@ def output_digest(path: Path) -> str:
 
 def _snapshot(path: Path) -> dict[str, int]:
     return {**file_identity(path), "ctime_ns": path.lstat().st_ctime_ns}
-
-
-def _caption_handoff(task, proof, digest):
-    """Only carry a local content check from Worker completion to the next subtitle poll."""
-    data = task["data"]
-    rec = data.get("instant_play") or {}
-    receipt = data.get("worker_done") or {}
-    if (os.name != "posix" or task.get("task_type") != "subscription"
-            or task.get("status") not in ("worker_done", "subtitle_validating")
-            or not rec.get("owner") or rec.get("run") != proof.path.parent.name
-            or not re.fullmatch(r"mmdev-[0-9a-f]{16}", proof.path.parent.name)
-            or rec.get("source") != task.get("input_path") or rec.get("hash") != task.get("torrent_hash")
-            or receipt.get("task_id") != task.get("id") or receipt.get("status") != "worker_done"
-            or not proof.snapshot["ctime_ns"] or proof.path.lstat().st_nlink != 1):
-        return None
-    key = (task.get("id"), task.get("torrent_hash"), rec["owner"], rec["run"],
-           data.get("worker_id"), proof.attempt, digest, str(proof.path))
-    return key if all(isinstance(k, str) and k for k in key) else None
-
-
-def _consume_handoff(key, task, proof):
-    # Any restart, migration, file change or stale entry requires a new full digest.
-    with _handoff_lock:
-        old = _handoffs.pop(key, None)
-    data = task["data"]
-    subtitle = data.get("subtitle_status") or {}
-    return (old and old[0] > time.monotonic() and old[1] == proof.snapshot
-            and data.get("subtitle_worker_id") == data["worker_id"]
-            and subtitle.get("status") == "completed" and data.get("subtitle_job_id")
-            and subtitle.get("id") == data["subtitle_job_id"])
 
 
 @dataclass(frozen=True)
@@ -120,17 +84,12 @@ def verify_output(task: dict[str, Any], path: str) -> VerifiedOutput | None:
             or (receipt.get("task_id") and receipt["task_id"] != task["id"])):
         raise ValueError("成品回执不属于本次任务")
     proof = VerifiedOutput(output, _snapshot(output), attempt)
-    key = _caption_handoff(task, proof, digest)
-    reused = key and task["status"] == "subtitle_validating" and _consume_handoff(key, task, proof)
-    if not reused and output_digest(output) != digest:
+    # An asynchronous subtitle pass can outlive the original verification.
+    # Size, mtime and even ctime may all survive a same-tick overwrite.
+    # Share proof only within this activation, never across worker callbacks.
+    if output_digest(output) != digest:
         raise ValueError("成品内容与接收端发布记录不一致")
     proof.check(task, str(output))
-    if key and task["status"] == "worker_done":
-        with _handoff_lock:
-            _handoffs[key] = (time.monotonic() + 3600, proof.snapshot.copy())
-            _handoffs.move_to_end(key)
-            while len(_handoffs) > 64:
-                _handoffs.popitem(last=False)
     return proof
 
 
