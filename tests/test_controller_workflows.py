@@ -1,6 +1,7 @@
 """Regression coverage for the assembled subscription and postprocessing services."""
 
 import os
+import sqlite3
 import unittest
 from dataclasses import replace
 from datetime import datetime
@@ -34,6 +35,29 @@ class ControllerWorkflowTests(unittest.TestCase):
         post.update_settings({"worker_auto_run": False})
         post.set_automation_since(2_000_000_000)
         return post
+
+    def test_initialization_serializes_failed_product_import_with_active_writers(self):
+        from app.controller import postprocess_service as storage
+        post = self._cutover()
+        task = post.create_task(av_id="TEST-000", task_type="subscription", status="ready_to_run")
+        post.update_task(task["id"], status="failed", error_code="worker_output_unconfirmed",
+                         output_path="product.mkv", input_path="input.mkv")
+        original = storage._record_product
+
+        def concurrent_poll(conn, row):
+            other = sqlite3.connect(post.db_file, timeout=0)
+            try:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    other.execute("BEGIN IMMEDIATE")
+            finally:
+                other.close()
+            original(conn, row)
+
+        with patch.object(storage, "_record_product", side_effect=concurrent_poll) as imported:
+            reopened = storage.PostprocessService(post.db_file.parent)
+        imported.assert_called_once()
+        self.assertEqual(len(reopened.review_products(task["id"])), 1)
+        self.assertEqual(post.review_products(task["id"]), reopened.review_products(task["id"]))
 
     def _old_download(self, post, name, marker):
         src = Path(os.environ["MEDIA_DIRS"]) / (name + ".mp4")

@@ -248,6 +248,9 @@ class PostprocessService:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            # The failure import reads tasks and writes their product records. Acquire the write
+            # transaction before opening its cursor so a concurrent poll cannot invalidate the snapshot.
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS media_versions (
