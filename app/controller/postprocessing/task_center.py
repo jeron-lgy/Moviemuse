@@ -11,7 +11,7 @@ from ...shared.jobs import job_payload
 from ...shared.runtime import settings
 from ...shared.subtitle_service import load_compute_config
 from ..dependencies import ComputeGateway, ControllerServices
-from ..postprocess_service import TERMINAL_TASK_STATUSES
+from ..postprocess_service import TERMINAL_TASK_STATUSES, automation_since, in_automation_window
 from ..worker_results import cancel_review_attempt, transcode_attempt
 from ..subtitle_cache import normalize_subtitle_job_items
 from ..subscriptions import resident, stages
@@ -22,10 +22,12 @@ from .repairs import RETRYABLE_ERRORS, needs_recognition
 TASK_CENTER_RUNNING_STATUS_KEYS = {"running", "translating"}
 TASK_CENTER_WAITING_STATUS_KEYS = {"queued", "translation_queued"}
 TASK_CENTER_CURRENT_STATUS_KEYS = TASK_CENTER_RUNNING_STATUS_KEYS | TASK_CENTER_WAITING_STATUS_KEYS | {"detached", "failed"}
-TASK_CENTER_HISTORY_STATUS_KEYS = {"completed", "detached", "failed", "cancelled"}
+TASK_CENTER_HISTORY_STATUS_KEYS = {"completed", "detached", "failed", "cancelled", "paused"}
 
 
 def task_center_postprocess_status_key(task: dict[str, Any]) -> str:
+    if task.get("automation_held"):
+        return "paused"
     if task.get("standard_progress"):
         return task["standard_progress"]["status"]
     data = task.get("data") if isinstance(task.get("data"), dict) else {}
@@ -118,7 +120,8 @@ def task_center_item(source_type: str, raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "source_type": source_type,
         "status_key": status_key,
-        "can_run": source_type == "postprocess" and not standard and status in RUNNABLE_POSTPROCESS_STATUSES and not raw.get("dispatch_blocked"),
+        "can_run": (source_type == "postprocess" and not standard and status in RUNNABLE_POSTPROCESS_STATUSES
+                    and not raw.get("dispatch_blocked") and not raw.get("automation_held")),
         "can_retry": can_retry,
         "retry_recognition": source_type == "postprocess" and status == "completed" and can_retry and needs_recognition(raw),
         "can_cancel_transcode": source_type == "postprocess" and status in {
@@ -186,9 +189,17 @@ class TaskCenter:
 
         post = self.services.postprocess()
         blocked = post.dispatch_conflicts(include_retries=True)
+        policy = post.get_settings()
+        since = automation_since(policy)
         tasks = post.list_tasks(limit=None)
         linked_subtitles = stages.attach(tasks, resident.jobs())
         for task in tasks:
+            if not in_automation_window(task.get("created_at"), since):
+                if task["status"] not in TERMINAL_TASK_STATUSES:
+                    task["automation_held"] = True
+                elif task["status"] != "completed":
+                    task["retry_blocked"] = True
+                    task["before_automation_start"] = True
             if task["id"] not in blocked:
                 continue
             if task["status"] in RUNNABLE_POSTPROCESS_STATUSES:
@@ -218,6 +229,8 @@ class TaskCenter:
             "completed": sum(1 for item in all_items if item["status_key"] == "completed"),
             "total": len(all_items),
         }
+        if since:
+            counts["paused"] = sum(1 for item in all_items if item["status_key"] == "paused")
 
         if normalized_scope == "history":
             filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_HISTORY_STATUS_KEYS]
@@ -245,6 +258,6 @@ class TaskCenter:
                 "start": start + 1 if total else 0,
                 "end": min(start + safe_page_size, total),
             },
-            "settings": post.get_settings(),
+            "settings": policy,
             "worker_status": self.compute.status(),
         }

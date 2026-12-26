@@ -759,7 +759,7 @@ class SubscriptionService:
             self._save()
             return dict(item)
 
-    def expire_wash_requests(self) -> int:
+    def expire_wash_requests(self, *, since: int = 0) -> int:
         with self._lock:
             wash_settings = normalize_wash_settings(self.data.get("settings", {}).get("wash", {}))
             if not wash_settings.get("auto_cancel_expired", True):
@@ -771,6 +771,8 @@ class SubscriptionService:
                 if not isinstance(item, dict):
                     continue
                 wash = normalize_wash_request(item.get("wash", {}))
+                if since and float(wash.get("requested_at") or 0) < since:
+                    continue
                 if wash.get("status") in {"requested", "downloading", "error"} and float(wash.get("requested_at") or 0) < cutoff:
                     wash["status"] = "expired"
                     wash["updated_at"] = time.time()

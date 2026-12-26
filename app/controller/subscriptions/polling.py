@@ -16,6 +16,7 @@ from ..catalog import (
     normalize_image_fields,
 )
 from ..dependencies import ControllerServices
+from ..postprocess_service import automation_since, in_automation_window
 from ..subscription_service import date_is_after
 from ..subscription_status import subscription_is_in_library
 from .acquisition import SubscriptionAcquisition
@@ -261,9 +262,10 @@ class SubscriptionPolling:
         return changed
 
     def download_pending_subscriptions(self) -> dict[str, Any]:
+        since = automation_since(self.services.postprocess().get_settings())
         items = [
             item for item in self.subscribed_avs_with_global_filter("bulk_download")
-            if not subscription_is_in_library(item)
+            if in_automation_window(item.get("subscribed_at"), since) and not subscription_is_in_library(item)
         ]
         priority = {
             "error": 0,
@@ -319,10 +321,12 @@ class SubscriptionPolling:
 
     def download_pending_wash_subscriptions(self) -> dict[str, Any]:
         service = self.services.subscriptions()
+        since = automation_since(self.services.postprocess().get_settings())
         expired = self.wash_requests.expire_wash_requests_with_postprocess()
         items = [
             item for item in self.subscribed_avs_with_global_filter("wash_bulk_download")
             if isinstance(item.get("wash"), dict)
+            and in_automation_window(item["wash"].get("requested_at"), since)
             and item.get("wash", {}).get("mode") in {"chinese", "4k"}
             and item.get("wash", {}).get("status") in {"requested", "error"}
         ]

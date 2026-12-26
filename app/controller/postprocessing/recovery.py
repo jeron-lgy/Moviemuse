@@ -78,7 +78,7 @@ class TaskRecovery:
         post = self.services.postprocess()
         status_payload = worker_status or self.compute.status()
         online = worker_accepting(status_payload)
-        waiting = post.list_tasks(statuses=["waiting_worker"], limit=None)
+        waiting = post.list_tasks(statuses=["waiting_worker"], limit=None, automatic_only=True)
         promoted: list[str] = []
         if online:
             blocked = post.dispatch_conflicts()
@@ -107,7 +107,8 @@ class TaskRecovery:
         recovered_finished, recovered_missing = self.sync_worker(worker_status)
         worker_queue = self.refresh_worker_queue_readiness(worker_status)
         if bool(post_settings.get("worker_auto_run")):
-            candidates = post.list_tasks(statuses=["waiting_worker", "ready_to_run"], limit=1, order="asc")
+            candidates = post.list_tasks(statuses=["waiting_worker", "ready_to_run"], limit=1,
+                                         order="asc", automatic_only=True)
             if candidates:
                 queue_result = self.task_queue.run_postprocess_queue()
                 self.services.log("info", "postprocess", "后处理队列自动执行已处理", {
@@ -208,7 +209,8 @@ class TaskRecovery:
         """Follow existing work between scheduled runs without starting the ready queue."""
         post = self.services.postprocess()
         self._recover_interrupted()
-        if post.list_tasks(statuses=TRANSCODE_STATES + ["waiting_worker", "subtitle_processing", "cancel_pending"], limit=1):
+        if post.list_tasks(statuses=TRANSCODE_STATES + ["waiting_worker", "subtitle_processing", "cancel_pending"],
+                           limit=1, automatic_only=True):
             status = self.compute.status()
             self.sync_worker(status)
             self.refresh_worker_queue_readiness(status)

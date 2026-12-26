@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from ..catalog import canonical_av_id
 from ..dependencies import ComputeGateway, ControllerServices
-from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR
+from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR, automation_since, in_automation_window
 from ..postprocessing.media import path_under
 from ..postprocessing.repairs import is_repair_task, repair_in_progress
 from ..worker_results import postprocess_task_is_terminal, request_task_stop
@@ -70,17 +70,19 @@ class WashRequests:
 
     def expire_wash_requests_with_postprocess(self) -> int:
         service = self.services.subscriptions()
-        changed = service.expire_wash_requests()
         post = self.services.postprocess()
+        since = automation_since(post.get_settings())
+        changed = service.expire_wash_requests(since=since)
         for item in service.get_subscribed_av():
             wash = item.get("wash") if isinstance(item.get("wash"), dict) else {}
-            if wash.get("status") != "expired":
+            if wash.get("status") != "expired" or not in_automation_window(wash.get("requested_at"), since):
                 continue
             task_id = str(wash.get("task_id") or "")
             if not task_id:
                 continue
             task = post.get_task(task_id)
-            if task and not postprocess_task_is_terminal(task) and not repair_in_progress(task):
+            if (task and in_automation_window(task.get("created_at"), since)
+                    and not postprocess_task_is_terminal(task) and not repair_in_progress(task)):
                 stopped = self.stop_task(task, "expired", "wash_expired", "洗版任务超过设置期限，已自动取消")
                 if stopped["status"] == "cancel_pending":
                     continue
@@ -238,7 +240,7 @@ class WashRequests:
         }
         checked = 0
         synced: list[dict[str, str]] = []
-        for task in post.list_tasks(statuses=["completed"], limit=limit):
+        for task in post.list_tasks(statuses=["completed"], limit=limit, automatic_only=True):
             if is_repair_task(task):
                 continue
             mode = wash_mode_from_task_type(str(task.get("task_type") or ""))

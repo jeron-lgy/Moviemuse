@@ -586,7 +586,7 @@ class SubscriptionLibrary:
     def sync_subscription_postprocess_states(self) -> int:
         changed = 0
         grouped: dict[str, list[dict[str, Any]]] = {}
-        for task in self.services.postprocess().list_tasks(limit=None):
+        for task in self.services.postprocess().list_tasks(limit=None, automatic_only=True):
             if task.get("task_type") in {"subscription", "external_qb"} and not is_repair_task(task):
                 grouped.setdefault(inferred_record_av_id(task), []).append(task)
         for current in self.services.subscriptions().get_subscribed_av():

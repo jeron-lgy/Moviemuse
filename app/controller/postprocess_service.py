@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -19,6 +20,24 @@ from .catalog import canonical_av_id
 
 DEFAULT_POSTPROCESS_DOWNLOAD_DIR = "/media/downloads"
 DEFAULT_POSTPROCESS_OUTPUT_DIR = "/media/processed"
+
+
+def automation_since(settings: dict[str, Any]) -> int:
+    """An absent boundary preserves the original full-queue behavior."""
+    if "automation_since" not in settings:
+        return 0
+    value = settings["automation_since"]
+    if type(value) is not int or not 0 < value < 2**63:
+        raise ValueError("自动任务起始时间无效，已阻止自动处理")
+    return value
+
+
+def in_automation_window(created_at: Any, since: int) -> bool:
+    if not since:
+        return True
+    # Untrusted qB timestamps may be missing. Never substitute the time of the scan.
+    return (type(created_at) in (int, float) and since <= created_at < 2**63
+            and math.isfinite(created_at))
 
 
 DEFAULT_POSTPROCESS_SETTINGS: dict[str, Any] = {
@@ -364,6 +383,28 @@ class PostprocessService:
                     settings[row["key"]] = row["value"]
         return normalize_postprocess_settings(settings)
 
+    def set_automation_since(self, since: int | None) -> None:
+        """Offline operator setting. Never accept a cutover in a normal settings request."""
+        if since is not None:
+            automation_since({"automation_since": since})
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            polling = conn.execute("SELECT value FROM subscription_settings WHERE key='poll_enabled'").fetchone()
+            auto = conn.execute("SELECT value FROM postprocess_settings WHERE key='worker_auto_run'").fetchone()
+            if (not polling or json.loads(polling[0]) is not False
+                    or (auto and json.loads(auto[0]) is not False) or _worker_count(conn)):
+                raise ValueError("请先暂停轮询和自动派发，等待在途任务结束")
+            if since is None:
+                conn.execute("DELETE FROM postprocess_settings WHERE key='automation_since'")
+            else:
+                conn.execute("INSERT OR REPLACE INTO postprocess_settings (key, value, updated_at) "
+                             "VALUES ('automation_since', ?, ?)", (json.dumps(since), time.time()))
+
+    @staticmethod
+    def _automation_since(conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT value FROM postprocess_settings WHERE key='automation_since'").fetchone()
+        return automation_since({"automation_since": json.loads(row[0])}) if row else 0
+
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         current = self.get_settings()
         for key in DEFAULT_POSTPROCESS_SETTINGS:
@@ -373,6 +414,8 @@ class PostprocessService:
         now = time.time()
         with self._connect() as conn:
             for key, value in current.items():
+                if key == "automation_since":
+                    continue
                 conn.execute(
                     "INSERT OR REPLACE INTO postprocess_settings (key, value, updated_at) VALUES (?, ?, ?)",
                     (key, json.dumps(value, ensure_ascii=False), now),
@@ -502,6 +545,7 @@ class PostprocessService:
         offset: int = 0,
         statuses: list[str] | None = None,
         order: str = "desc",
+        automatic_only: bool = False,
     ) -> list[dict[str, Any]]:
         params: list[Any] = []
         where = ""
@@ -510,11 +554,14 @@ class PostprocessService:
             where = f"WHERE status IN ({placeholders})"
             params.extend(statuses)
         direction = "ASC" if str(order or "").lower() == "asc" else "DESC"
-        pagination = ""
-        if limit is not None:
-            pagination = "LIMIT ? OFFSET ?"
-            params.extend((max(1, min(500, int(limit or 100))), max(0, int(offset or 0))))
         with self._connect() as conn:
+            if automatic_only and (since := self._automation_since(conn)):
+                where += (" AND " if where else "WHERE ") + "created_at >= ? AND typeof(created_at) IN ('integer','real')"
+                params.append(since)
+            pagination = ""
+            if limit is not None:
+                pagination = "LIMIT ? OFFSET ?"
+                params.extend((max(1, min(500, int(limit or 100))), max(0, int(offset or 0))))
             rows = conn.execute(
                 f"SELECT * FROM postprocess_tasks {where} ORDER BY created_at {direction} {pagination}",
                 params,
@@ -665,8 +712,11 @@ class PostprocessService:
             if guard_dispatch or worker_limit is not None:
                 # Recheck peers and capacity in the same transaction as the claim.
                 conn.execute("BEGIN IMMEDIATE")
-            if guard_dispatch and task_id in _dispatch_conflicts(conn):
-                return None
+            if guard_dispatch:
+                if not in_automation_window(current.get("created_at"), self._automation_since(conn)):
+                    return None
+                if task_id in _dispatch_conflicts(conn):
+                    return None
             if worker_limit is not None:
                 # A competing request may have claimed this very task. Check
                 # the guarded row under the write lock before counting slots.
@@ -814,15 +864,22 @@ class PostprocessService:
             row = conn.execute("SELECT * FROM qb_torrents WHERE torrent_hash = ?", (torrent_hash,)).fetchone()
         return row_to_qb_torrent(row) if row else None
 
-    def list_qb_torrents(self, *, statuses: list[str] | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    def list_qb_torrents(self, *, statuses: list[str] | None = None, limit: int = 200,
+                         automatic_only: bool = False) -> list[dict[str, Any]]:
         params: list[Any] = []
         where = ""
         if statuses:
             placeholders = ",".join("?" for _ in statuses)
             where = f"WHERE status IN ({placeholders})"
             params.extend(statuses)
-        params.append(max(1, min(1000, int(limit or 200))))
         with self._connect() as conn:
+            if automatic_only and (since := self._automation_since(conn)):
+                where += (" AND " if where else "WHERE ") + """
+                    created_at >= ? AND typeof(created_at) IN ('integer','real')
+                    AND EXISTS (SELECT 1 FROM postprocess_tasks t WHERE t.id=qb_torrents.task_id
+                        AND t.created_at >= ? AND typeof(t.created_at) IN ('integer','real'))"""
+                params.extend((since, since))
+            params.append(max(1, min(1000, int(limit or 200))))
             rows = conn.execute(
                 f"SELECT * FROM qb_torrents {where} ORDER BY created_at ASC LIMIT ?",
                 params,

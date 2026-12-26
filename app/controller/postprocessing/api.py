@@ -18,7 +18,7 @@ from ...shared.ffmpeg import build_ffmpeg_preview, normalize_transcode_settings_
 from ...shared.jobs import job_payload
 from ..dependencies import ComputeGateway, ControllerServices
 from ..path_mapping import rewrite_subtitle_payload
-from ..postprocess_service import WorkerCapacityFull
+from ..postprocess_service import WorkerCapacityFull, automation_since, in_automation_window
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions import trial, resident
 from ..subscriptions.wash import WashRequests
@@ -189,6 +189,10 @@ class PostprocessAPI:
         task = post.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if task["status"] != "completed" and not in_automation_window(
+            task.get("created_at"), automation_since(post.get_settings())
+        ):
+            raise HTTPException(status_code=409, detail="旧任务已暂停，请勿重复派发")
         if repairs.repair_in_progress(task):
             raise HTTPException(status_code=409, detail="字幕补做正在进行中")
         if task["status"] == "completed":

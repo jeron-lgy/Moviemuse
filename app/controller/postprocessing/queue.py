@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from ...shared.compute_protocol import incompatibility
 from ..dependencies import ComputeGateway, ControllerServices
-from ..postprocess_service import WorkerCapacityFull
+from ..postprocess_service import WorkerCapacityFull, automation_since, in_automation_window
 from ..worker_results import track_local_step, worker_accepting
 from .dispatch import record_worker_offline
 
@@ -95,9 +95,11 @@ class TaskQueue:
         status = str(task.get("status") or "")
         if status not in RUNNABLE_POSTPROCESS_STATUSES:
             return {"status": "skipped", "reason": "not_runnable", "task": task}
+        settings_payload = post.get_settings()
+        if not in_automation_window(task.get("created_at"), automation_since(settings_payload)):
+            return {"status": "skipped", "reason": "before_automation_start", "task": task}
         if task_id in post.dispatch_conflicts():
             return {"status": "skipped", "reason": "same_av_conflict", "task": task}
-        settings_payload = post.get_settings()
         needs_worker = postprocess_task_needs_worker(task, settings_payload)
         worker_status = self.compute.status() if needs_worker else {}
         if needs_worker and not worker_accepting(worker_status):
@@ -232,6 +234,7 @@ class TaskQueue:
     def run_selected_postprocess_tasks(self, task_ids: list[str]) -> dict[str, object]:
         post = self.services.postprocess()
         settings_payload = post.get_settings()
+        since = automation_since(settings_payload)
         unique_ids = list(dict.fromkeys(str(item or "").strip() for item in task_ids if str(item or "").strip()))
         worker_status = self.compute.status()
         online = worker_accepting(worker_status)
@@ -247,6 +250,9 @@ class TaskQueue:
             status = str(task.get("status") or "")
             if status not in RUNNABLE_POSTPROCESS_STATUSES:
                 skipped.append({"task_id": task_id, "status": status, "reason": "not_runnable"})
+                continue
+            if not in_automation_window(task.get("created_at"), since):
+                skipped.append({"task_id": task_id, "status": status, "reason": "before_automation_start"})
                 continue
             tasks.append(task)
 
@@ -358,7 +364,8 @@ class TaskQueue:
         recovered_finished = self.recover_finished_worker_jobs(worker_status) if online else []
         recovered_missing = self.recover_missing_worker_jobs(worker_status) if online else []
         skipped: list[dict[str, Any]] = []
-        candidates = post.list_tasks(statuses=["waiting_worker", "ready_to_run"], limit=None, order="asc")
+        candidates = post.list_tasks(statuses=["waiting_worker", "ready_to_run"], limit=None,
+                                     order="asc", automatic_only=True)
         candidates = self.filter_dispatch_conflicts(candidates, skipped)
         candidates, held_missing_input = self.hold_postprocess_tasks_missing_input(candidates)
         local_candidates = [task for task in candidates if not postprocess_task_needs_worker(task, settings_payload)]

@@ -69,7 +69,7 @@
       <div class="toolbar">
         <div class="segmented">
           <button type="button" :disabled="busy" :class="{ active: taskTab === 'current' }" @click="taskTab = 'current'">当前任务 {{ taskCounts.current }}</button>
-          <button type="button" :disabled="busy" :class="{ active: taskTab === 'history' }" @click="taskTab = 'history'">历史任务 {{ taskCounts.history }}</button>
+          <button type="button" :disabled="busy" :class="{ active: taskTab === 'history' }" @click="taskTab = 'history'">历史任务 {{ taskCounts.history }}<span v-if="taskCounts.paused"> · 已暂停 {{ taskCounts.paused }}</span></button>
         </div>
         <div v-if="taskTab === 'current'" class="state-tabs">
           <button v-for="state in statusTabs" :key="state.key" type="button" :disabled="busy" :class="{ active: taskStatusTab === state.key }" @click="taskStatusTab = state.key">
@@ -337,7 +337,7 @@ const taskTab = ref('current')
 const taskStatusTab = ref('all')
 const page = ref(1)
 const taskItems = ref([])
-const taskCounts = reactive({ current: 0, history: 0, running: 0, waiting: 0, detached: 0, failed: 0, completed: 0, total: 0 })
+const taskCounts = reactive({ current: 0, history: 0, paused: 0, running: 0, waiting: 0, detached: 0, failed: 0, completed: 0, total: 0 })
 const taskPagination = reactive({ page: 1, page_size: PAGE_SIZE, page_count: 1, total: 0, start: 0, end: 0 })
 const backendStatus = ref({})
 const computeDialog = ref(false)
@@ -852,7 +852,7 @@ function applyPostprocessPayload(payload = {}) {
   for (const id of selectedIds) {
     if (!visibleIds.has(id)) selectedIds.delete(id)
   }
-  Object.assign(taskCounts, payload.counts || {})
+  Object.assign(taskCounts, { paused: 0 }, payload.counts || {})
   Object.assign(taskPagination, payload.pagination || {})
   page.value = Number(taskPagination.page || 1)
   if (!transcodeDialog.value && !savingTranscode.value) {
@@ -1001,7 +1001,7 @@ function adaptPostprocessJob(task, statusKey, canRetry) {
     title: phase === 'subtitle' ? `${avId} · 生成字幕` : phase === 'transcode' ? `${avId} · 转码` : avId,
     path: displayPath,
     statusKey,
-    statusLabel: task.dispatch_blocked ? '同番号待核对' : task.error_code === 'worker_cancel_review' ? '待核对停止' : postprocessStatusLabel(task.status, phase, statusKey, qbIssue),
+    statusLabel: task.automation_held ? '已暂停' : task.dispatch_blocked ? '同番号待核对' : task.error_code === 'worker_cancel_review' ? '待核对停止' : postprocessStatusLabel(task.status, phase, statusKey, qbIssue),
     progressTone: postprocessProgressTone(task.status, statusKey, qbIssue),
     createdLabel: formatTime(task.created_at),
     createdAt: task.created_at,
@@ -1010,7 +1010,9 @@ function adaptPostprocessJob(task, statusKey, canRetry) {
     modelLabel: `${task.target_codec || postprocessSettings.target_codec || 'av1'} / ${task.task_type || '后处理'}`,
     ...progressInfo,
     repairingSubtitle,
-    progressDetail: (task.dispatch_blocked && '同番号有多条任务，已暂停派发。请核对来源和文件路径。')
+    progressDetail: (task.automation_held && '早于自动处理起始时间，已保留原记录。')
+      || (task.before_automation_start && (task.error_message || '早于自动处理起始时间，已暂停重试。'))
+      || (task.dispatch_blocked && '同番号有多条任务，已暂停派发。请核对来源和文件路径。')
       || (task.retry_blocked && '同番号已有待处理任务，暂时无法重试。请先核对任务来源和文件路径。')
       || (['sent_to_worker', 'transcoding', 'subtitle_processing'].includes(task.status) && task.data?.worker_sync?.message)
       || (task.status === 'completed' && task.data?.subtitle_failure?.message)

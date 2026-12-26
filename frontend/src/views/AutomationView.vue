@@ -15,6 +15,9 @@
 
     <NoticeBanner v-if="message">{{ message }}</NoticeBanner>
     <NoticeBanner v-if="errorMessage" tone="error">{{ errorMessage }}</NoticeBanner>
+    <NoticeBanner v-if="automationSince">
+      只处理 {{ automationSince }} 起新增的任务。之前的未完成任务已暂停，保留在任务中心的历史记录里。
+    </NoticeBanner>
 
     <section class="automation-grid">
       <BaseCard as="article" class="automation-card">
@@ -86,6 +89,7 @@ import { BaseButton, BaseCard, BaseSwitch, NoticeBanner, PageHeader } from '../c
 const loading = ref(false)
 const saving = ref(false)
 const loadingQb = ref(false)
+const automationSince = ref('')
 const message = ref('')
 const errorMessage = ref('')
 const qbOptions = reactive({ categories: [], tags: [] })
@@ -109,6 +113,8 @@ async function loadAll() {
   errorMessage.value = ''
   try {
     const postPayload = await api('/api/postprocess/settings')
+    const since = postPayload.settings?.automation_since
+    automationSince.value = since ? new Date(since * 1000).toLocaleString('zh-CN', { hour12: false }) : ''
     Object.assign(postprocess, {
       auto_transcode_enabled: !!postPayload.settings?.auto_transcode_enabled,
       auto_subtitle_enabled: !!postPayload.settings?.auto_subtitle_enabled,

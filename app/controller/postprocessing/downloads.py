@@ -14,6 +14,7 @@ from ..catalog import av_id_parts, canonical_av_id
 from ..dependencies import ControllerServices
 from ..media_paths import VIDEO_EXTENSIONS, normalize_media_path, normalized_media_path_is_under
 from ..path_mapping import rewrite_proxy_path
+from ..postprocess_service import automation_since, in_automation_window
 from ..scanner import detect_catalog_number
 from .dispatch import TaskDispatch
 from .qbittorrent import TorrentClient, qb_torrent_files
@@ -56,6 +57,14 @@ def infer_external_qb_av_id(item: dict[str, Any], files: list[dict[str, Any]] | 
 
 
 def external_qb_adoption_match(item: dict[str, Any], post_settings: dict[str, Any]) -> dict[str, Any]:
+    since = automation_since(post_settings)
+    if not in_automation_window(item.get("added_on"), since):
+        return {"ok": False, "reason": "旧下载或没有可核对的添加时间"}
+    if since:
+        root = normalize_media_path(str(post_settings.get("download_dir") or ""))
+        folder = normalize_media_path(str(item.get("save_path") or ""))
+        if not root or not folder or not normalized_media_path_is_under(folder, root):
+            return {"ok": False, "reason": "下载不在当前接管目录内"}
     category = str(item.get("category") or "").strip()
     tags = qb_tag_set(item.get("tags", ""))
     allowed_categories = {str(item).strip().lower() for item in post_settings.get("allowed_categories") or [] if str(item).strip()}
@@ -309,7 +318,7 @@ class DownloadMonitor:
                     "stage": "external_qb_adopt_failed",
                     "error": str(exc),
                 })
-        pending = post.list_qb_torrents(statuses=["torrent_pushed", "downloading"], limit=200)
+        pending = post.list_qb_torrents(statuses=["torrent_pushed", "downloading"], limit=200, automatic_only=True)
         results: list[dict[str, Any]] = []
         for row in pending:
             task = post.get_task(str(row.get("task_id") or ""))
