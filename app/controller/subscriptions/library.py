@@ -12,7 +12,7 @@ from ..catalog import canonical_av_id
 from ..dependencies import ControllerServices
 from ..media_paths import VIDEO_EXTENSIONS
 from ..notifications import notification_filename, notification_parent_path
-from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR, TERMINAL_TASK_STATUSES
+from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR, TERMINAL_TASK_STATUSES, queue_resume_time
 from ..postprocessing.repairs import is_repair_task
 from ..scanner import detect_catalog_number
 from ..subscription_status import subscription_is_in_library
@@ -613,7 +613,7 @@ class SubscriptionLibrary:
                 refreshed = self.refresh_subscription_library_status(
                     current,
                     include_existing=False,
-                    transition_source="postprocess_poll",
+                    transition_source="migration" if queue_resume_time(task) else "postprocess_poll",
                     notification_key=str(task.get("id") or task.get("output_path") or task.get("input_path") or ""),
                 )
                 if subscription_is_in_library(refreshed) and not subscription_is_in_library(current):

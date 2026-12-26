@@ -40,6 +40,16 @@ def in_automation_window(created_at: Any, since: int) -> bool:
             and math.isfinite(created_at))
 
 
+def queue_resume_time(task: dict[str, Any]) -> float:
+    value = (task.get("data") or {}).get("queue_resumed_at")
+    return value if in_automation_window(value, 1) else 0
+
+
+def task_in_automation_window(task: dict[str, Any], since: int) -> bool:
+    """An explicit resume applies to one task, never to old feeds or download bindings."""
+    return in_automation_window(task.get("created_at"), since) or queue_resume_time(task) >= since
+
+
 DEFAULT_POSTPROCESS_SETTINGS: dict[str, Any] = {
     "auto_transcode_enabled": False,
     "auto_subtitle_enabled": False,
@@ -556,8 +566,15 @@ class PostprocessService:
         direction = "ASC" if str(order or "").lower() == "asc" else "DESC"
         with self._connect() as conn:
             if automatic_only and (since := self._automation_since(conn)):
-                where += (" AND " if where else "WHERE ") + "created_at >= ? AND typeof(created_at) IN ('integer','real')"
-                params.append(since)
+                where += (" AND " if where else "WHERE ") + """(
+                    (created_at >= ? AND typeof(created_at) IN ('integer','real'))
+                    OR (CASE WHEN json_valid(data_json) THEN
+                         json_type(data_json, '$.queue_resumed_at') IN ('integer','real')
+                         AND json_extract(data_json, '$.queue_resumed_at') >= ?
+                         AND json_extract(data_json, '$.queue_resumed_at') < 9223372036854775808.0
+                        ELSE 0 END)
+                )"""
+                params.extend((since, since))
             pagination = ""
             if limit is not None:
                 pagination = "LIMIT ? OFFSET ?"
@@ -713,7 +730,7 @@ class PostprocessService:
                 # Recheck peers and capacity in the same transaction as the claim.
                 conn.execute("BEGIN IMMEDIATE")
             if guard_dispatch:
-                if not in_automation_window(current.get("created_at"), self._automation_since(conn)):
+                if not task_in_automation_window(current, self._automation_since(conn)):
                     return None
                 if task_id in _dispatch_conflicts(conn):
                     return None

@@ -21,7 +21,7 @@ from ...shared.runtime import worker_id
 from ...shared.transcode_output import file_identity
 from ..dependencies import ComputeGateway, ControllerServices
 from ..path_mapping import rewrite_proxy_path
-from ..postprocess_service import PostprocessService
+from ..postprocess_service import PostprocessService, queue_resume_time
 from ..worker_binding import binding
 from ..worker_results import guarded_activation, worker_failure_code, worker_online
 from .media import (
@@ -125,6 +125,19 @@ class TaskDispatch:
         input_path = str(task.get("input_path") or "").strip()
         if not input_path:
             raise RuntimeError("任务缺少输入文件，不能派发到算力端")
+        if queue_resume_time(task):
+            original = task["data"].get("resume_input")
+            try:
+                unchanged = bool(original) and file_identity(Path(input_path)) == original
+            except (OSError, ValueError):
+                unchanged = False
+            if not unchanged or post.active_version(task["av_id"]):
+                reason = "恢复任务后源文件发生变化" if not unchanged else "同号成品已经入库"
+                held = post.update_task(task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
+                                        status="conflict", error_code="resume_conflict", error_message=reason)
+                if held:
+                    post.add_event(task_id, "warning", "resume_conflict", reason)
+                return {"task_id": task_id, "status": "conflict" if held else "skipped", "reason": reason}
         if bool(settings_payload.get("auto_transcode_enabled")):
             transcode_settings = normalize_transcode_settings_payload({
                 **settings_payload,

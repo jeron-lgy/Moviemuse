@@ -14,7 +14,7 @@ from ..dependencies import ControllerServices
 from ..worker_binding import matches_node
 from ..worker_results import guarded_activation
 from ..path_mapping import rewrite_backend_path_to_console
-from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR
+from ..postprocess_service import DEFAULT_POSTPROCESS_OUTPUT_DIR, queue_resume_time
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions import trial
 from . import repairs
@@ -91,7 +91,10 @@ class MediaActivation:
             post.add_event(task_id, "error", "subtitle_failed", "字幕阶段失败，继续保留并激活视频成品", subtitle_failure)
         task_data = task.get("data") if isinstance(task.get("data"), dict) else {}
         source_type = str(task.get("task_type") or "subscription")
-        keep_qb_source = source_type == "external_qb" and not settings_payload.get("external_qb_trash_source_enabled")
+        resumed = bool(queue_resume_time(task))
+        keep_qb_source = resumed or (
+            source_type == "external_qb" and not settings_payload.get("external_qb_trash_source_enabled")
+        )
         metadata_sidecars = task_data.get("metadata_sidecars") if isinstance(task_data.get("metadata_sidecars"), dict) else {}
         if transcode:
             if not post.update_task(task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
@@ -317,7 +320,7 @@ class MediaActivation:
         if task_data.get("instant_play") or keep_qb_source:
             source_trash_payload = {
                 "status": "skipped",
-                "reason": "标准库保留下载源文件做种" if task_data.get("instant_play") else "外部 qB 接管任务默认保留源文件，避免影响做种",
+                "reason": "保留已恢复任务的下载源文件" if resumed else "保留下载源文件，避免影响做种",
                 "input_path": task.get("input_path", ""),
             }
             post.add_event(task_id, "info", "source_trashing_skipped", "已跳过源文件清理，保留做种", source_trash_payload)
@@ -411,10 +414,10 @@ class MediaActivation:
                 self.subscription_library.refresh_subscription_library_status(
                     updated_subscription,
                     include_existing=False,
-                    transition_source="postprocess",
+                    transition_source="migration" if resumed else "postprocess",
                     notification_key=task_id,
                 )
-        if bool(task.get("needs_subtitle")):
+        if bool(task.get("needs_subtitle")) and not resumed:
             if subtitle_failure:
                 self.services.notify("subtitle_failed", {
                     "status": "failed",

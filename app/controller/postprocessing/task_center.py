@@ -11,7 +11,7 @@ from ...shared.jobs import job_payload
 from ...shared.runtime import settings
 from ...shared.subtitle_service import load_compute_config
 from ..dependencies import ComputeGateway, ControllerServices
-from ..postprocess_service import TERMINAL_TASK_STATUSES, automation_since, in_automation_window
+from ..postprocess_service import TERMINAL_TASK_STATUSES, automation_since, task_in_automation_window
 from ..worker_results import cancel_review_attempt, transcode_attempt
 from ..subtitle_cache import normalize_subtitle_job_items
 from ..subscriptions import resident, stages
@@ -194,7 +194,7 @@ class TaskCenter:
         tasks = post.list_tasks(limit=None)
         linked_subtitles = stages.attach(tasks, resident.jobs())
         for task in tasks:
-            if not in_automation_window(task.get("created_at"), since):
+            if not task_in_automation_window(task, since):
                 if task["status"] not in TERMINAL_TASK_STATUSES:
                     task["automation_held"] = True
                 elif task["status"] != "completed":

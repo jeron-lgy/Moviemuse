@@ -35,6 +35,65 @@ class ControllerWorkflowTests(unittest.TestCase):
         post.set_automation_since(2_000_000_000)
         return post
 
+    def _old_download(self, post, name, marker):
+        src = Path(os.environ["MEDIA_DIRS"]) / (name + ".mp4")
+        src.write_bytes(b"video")
+        task = post.create_task(av_id=name, task_type="subscription", status="waiting_worker",
+                                data={"file_ready": {"ok": True, "path": str(src), "file_size": 5}})
+        post.bind_qb_torrent(task_id=task["id"], av_id=name, torrent_hash=marker * 40, category="old",
+                             tags="old", save_path=str(src.parent), status="downloaded")
+        post.update_qb_torrent(marker * 40, progress=1.0)
+        return post.update_task(task["id"], status="waiting_worker", input_path=str(src))
+
+    def test_released_download_survives_restart_prioritizes_new_and_keeps_binding(self):
+        from app.controller.postprocess_service import PostprocessService
+        post = self._cutover()
+        with patch("time.time", return_value=1_999_999_999):
+            old = self._old_download(post, "TEST-111", "a")
+            untouched = self._old_download(post, "TEST-222", "b")
+        torrent = post.get_qb_torrent(old["torrent_hash"])
+        with patch("time.time", return_value=2_000_000_001):
+            resumed = self.main.task_queue.resume_downloaded_task(old["id"])
+            self.assertEqual(resumed["created_at"], old["created_at"])
+            with self.assertRaises(ValueError):
+                self.main.task_queue.resume_downloaded_task(old["id"])
+            new = post.create_task(av_id="TEST-333", task_type="external_qb", status="ready_to_run")
+            post.update_task(new["id"], input_path="/media/downloads/TEST-333.mp4")
+        self.main.postprocess_service = post = PostprocessService(post.db_file.parent)
+        post.update_settings({"worker_auto_run": True, "auto_transcode_enabled": True, "max_concurrency": 1})
+        self.assertEqual(post.list_tasks(automatic_only=True, order="asc", limit=1)[0]["id"], old["id"])
+        self.assertEqual(post.get_qb_torrent(old["torrent_hash"]), torrent)
+        self.assertEqual(post.list_qb_torrents(automatic_only=True), [])
+        with (patch.object(self.main, "dispatch_postprocess_task", return_value={"status": "sent_to_worker"}) as run,
+              patch.object(self.main, "subtitle_backend_status", return_value={"online": True})):
+            self.main.run_postprocess_queue()
+            self.assertEqual(run.call_args.args[0]["id"], new["id"])
+            post.update_task(new["id"], status="completed")
+            self.main.task_recovery.maintain_worker()
+            self.assertEqual(run.call_count, 1)
+            self.main.get_subscription_service().update_settings({"poll_enabled": True})
+            self.main.task_recovery.maintain_worker()
+            self.assertEqual(run.call_args.args[0]["id"], old["id"])
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(post.get_task(untouched["id"]), untouched)
+
+    def test_old_download_requires_same_source_at_resume_and_dispatch(self):
+        post = self._cutover()
+        old = self._old_download(post, "TEST-111", "a")
+        p = Path(old["input_path"])
+        with patch("time.time", return_value=2_000_000_001):
+            p.write_bytes(b"bad")
+            with self.assertRaises(ValueError):
+                self.main.task_queue.resume_downloaded_task(old["id"])
+            p.write_bytes(b"video")
+            self.main.task_queue.resume_downloaded_task(old["id"])
+            p.write_bytes(b"replaced")
+            post.update_settings({"auto_transcode_enabled": True})
+            with patch.object(self.main, "subtitle_backend_status", return_value={"online": True}):
+                result = self.main.api_run_postprocess_task(old["id"])
+            self.assertEqual(result["status"], "conflict")
+            self.assertEqual(post.get_task(old["id"])["error_code"], "resume_conflict")
+
     def test_cutover_survives_restart_and_queue_claim_cannot_bypass_it(self):
         from app.controller.postprocess_service import PostprocessService
         post = self._cutover()

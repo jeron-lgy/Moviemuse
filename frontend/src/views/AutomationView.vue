@@ -16,7 +16,7 @@
     <NoticeBanner v-if="message">{{ message }}</NoticeBanner>
     <NoticeBanner v-if="errorMessage" tone="error">{{ errorMessage }}</NoticeBanner>
     <NoticeBanner v-if="automationSince">
-      只处理 {{ automationSince }} 起新增的任务。之前的未完成任务已暂停，保留在任务中心的历史记录里。
+      自动处理 {{ automationSince }} 起新增的任务和已恢复的旧任务。新任务优先，其余暂停项保留在历史记录里。
     </NoticeBanner>
 
     <section class="automation-grid">

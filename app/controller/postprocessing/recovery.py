@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from ...shared.compute_protocol import incompatibility
 from ..dependencies import ComputeGateway, ControllerServices
+from ..postprocess_service import queue_resume_time
 from ..subscriptions.library import SubscriptionLibrary
 from ..subscriptions.wash import WashRequests
 from ..worker_binding import matches_node
@@ -206,7 +207,7 @@ class TaskRecovery:
                 post.add_event(task_id, "warning", "controller_restarted" if startup else "local_step_interrupted", fields["error_message"], {"previous": task["status"]})
 
     def maintain_worker(self) -> None:
-        """Follow existing work between scheduled runs without starting the ready queue."""
+        """Follow existing work and refill free slots during an explicit backlog import."""
         post = self.services.postprocess()
         self._recover_interrupted()
         if post.list_tasks(statuses=TRANSCODE_STATES + ["waiting_worker", "subtitle_processing", "cancel_pending"],
@@ -215,6 +216,12 @@ class TaskRecovery:
             self.sync_worker(status)
             self.refresh_worker_queue_readiness(status)
             self.poll_subtitles(status)
+        settings = post.get_settings()
+        if (settings.get("worker_auto_run") and post.active_worker_count() < int(settings["max_concurrency"])
+                and self.services.subscriptions().get_settings().get("poll_enabled")):
+            first = post.list_tasks(statuses=["ready_to_run"], order="asc", limit=1, automatic_only=True)
+            if first and queue_resume_time(first[0]):
+                self.task_queue.run_postprocess_queue()
 
     def worker_transcode_jobs(self, worker_status: dict[str, Any]) -> list[dict[str, Any]]:
         return worker_snapshot(self.compute, worker_status)[0]

@@ -238,6 +238,27 @@ class PostprocessFlowTest(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"original metadata")
         self.assertEqual(target.read_bytes(), b"another writer")
 
+    def test_resumed_subscription_keeps_source_and_artwork_even_when_trash_enabled(self) -> None:
+        source = self.root / "previous" / "MMQA-1003.mp4"
+        product = self.root / "processed" / source.stem / source.name
+        make_sample_video(source)
+        product.parent.mkdir(parents=True)
+        shutil.copyfile(source, product)
+        source.with_suffix(".nfo").write_bytes(b"original metadata")
+        self.configure_postprocess(product.parent.parent)
+        post = self.main.get_postprocess_service()
+        post.update_settings({"external_qb_trash_source_enabled": True})
+        task = post.create_task(av_id=source.stem, task_type="subscription", status="worker_done",
+                                target_codec="h264", needs_subtitle=True, data={"queue_resumed_at": time.time()})
+        post.update_task(task["id"], input_path=str(source), output_path=str(product))
+        with patch.object(self.main, "send_notification_event") as notify:
+            self.main.validate_and_activate_postprocess_task(task["id"], output_path=str(product),
+                                                            subtitle_error={"message": "no speech"})
+        self.assertEqual(post.get_task(task["id"])["data"]["source_trash"]["status"], "skipped")
+        self.assertTrue(source.is_file())
+        self.assertEqual(source.with_suffix(".nfo").read_bytes(), product.with_suffix(".nfo").read_bytes())
+        self.assertFalse(notify.called)
+
     def test_nfo_actor_repair_syncs_actor_within_single_movie_directory(self) -> None:
         output_root = self.root / "out"
         movie_dir = output_root / "MIDA-609"

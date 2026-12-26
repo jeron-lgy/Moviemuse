@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
 from fastapi import HTTPException
 
 from ...shared.compute_protocol import incompatibility
+from ...shared.transcode_output import file_identity
 from ..dependencies import ComputeGateway, ControllerServices
-from ..postprocess_service import WorkerCapacityFull, automation_since, in_automation_window
+from ..postprocess_service import WorkerCapacityFull, automation_since, queue_resume_time, task_in_automation_window
 from ..worker_results import track_local_step, worker_accepting
 from .dispatch import record_worker_offline
 
@@ -56,6 +59,39 @@ class TaskQueue:
         with track_local_step(task["id"]):
             return self.dispatch_postprocess_task(task)
 
+    def resume_downloaded_task(self, task_id: str) -> dict[str, Any]:
+        """Resume an already downloaded job in place, retaining the qB binding and input."""
+        post = self.services.postprocess()
+        task = post.get_task(task_id)
+        since = automation_since(post.get_settings())
+        if (not task or task["status"] not in RUNNABLE_POSTPROCESS_STATUSES
+                or task_in_automation_window(task, since)
+                or task["task_type"] not in {"subscription", "external_qb"}
+                or task.get("supersede_version_id") or task.get("output_path")):
+            raise ValueError("仅可恢复已暂停且尚未开始处理的下载任务")
+        if task_id in post.dispatch_conflicts() or post.active_version(task["av_id"]) or post.review_products(task_id):
+            raise ValueError("请先核对同号任务或已有成品")
+        torrent = post.get_qb_torrent(task["torrent_hash"])
+        ready = task["data"].get("file_ready") or {}
+        if (not torrent or torrent["task_id"] != task_id or torrent["status"] != "downloaded"
+                or torrent["progress"] < 1 or not ready.get("ok") or ready.get("path") != task["input_path"]):
+            raise ValueError("下载记录与待处理文件不匹配")
+        source = file_identity(Path(task["input_path"]))
+        if source["size"] != ready.get("file_size"):
+            raise ValueError("源文件大小已经改变")
+        now = time.time()
+        if now < since:
+            raise ValueError("尚未到达自动处理起始时间")
+        updated = post.update_task(
+            task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
+            status="ready_to_run", error_code="", error_message="",
+            data={"queue_resumed_at": now, "resume_input": source},
+        )
+        if not updated:
+            raise ValueError("任务已变化，请刷新后核对")
+        post.add_event(task_id, "info", "queue_resumed", "旧任务已恢复，保留原下载和配套文件")
+        return updated
+
     def rollback_postprocess_dispatch(
         self, claimed: dict[str, Any], exc: Exception, message_prefix: str = "算力端派发失败", *, local: bool = False,
     ) -> dict[str, object]:
@@ -96,7 +132,7 @@ class TaskQueue:
         if status not in RUNNABLE_POSTPROCESS_STATUSES:
             return {"status": "skipped", "reason": "not_runnable", "task": task}
         settings_payload = post.get_settings()
-        if not in_automation_window(task.get("created_at"), automation_since(settings_payload)):
+        if not task_in_automation_window(task, automation_since(settings_payload)):
             return {"status": "skipped", "reason": "before_automation_start", "task": task}
         if task_id in post.dispatch_conflicts():
             return {"status": "skipped", "reason": "same_av_conflict", "task": task}
@@ -251,7 +287,7 @@ class TaskQueue:
             if status not in RUNNABLE_POSTPROCESS_STATUSES:
                 skipped.append({"task_id": task_id, "status": status, "reason": "not_runnable"})
                 continue
-            if not in_automation_window(task.get("created_at"), since):
+            if not task_in_automation_window(task, since):
                 skipped.append({"task_id": task_id, "status": status, "reason": "before_automation_start"})
                 continue
             tasks.append(task)
@@ -366,6 +402,8 @@ class TaskQueue:
         skipped: list[dict[str, Any]] = []
         candidates = post.list_tasks(statuses=["waiting_worker", "ready_to_run"], limit=None,
                                      order="asc", automatic_only=True)
+        # New downloads take the next free slot before a resumed backlog.
+        candidates.sort(key=queue_resume_time)
         candidates = self.filter_dispatch_conflicts(candidates, skipped)
         candidates, held_missing_input = self.hold_postprocess_tasks_missing_input(candidates)
         local_candidates = [task for task in candidates if not postprocess_task_needs_worker(task, settings_payload)]
@@ -406,6 +444,11 @@ class TaskQueue:
         if available_slots <= 0:
             queued = 0
             for task in worker_candidates:
+                if queue_resume_time(task):
+                    # A mass resume already recorded a queue event. Avoid writing
+                    # another event per waiting task on every full poll.
+                    queued += 1
+                    continue
                 if not self._still_queued(task):
                     skipped.append({"task_id": task["id"], "reason": "status_changed"})
                     continue
@@ -448,6 +491,8 @@ class TaskQueue:
             except Exception as exc:
                 updated.append(self.rollback_postprocess_dispatch(claimed, exc))
         for task in worker_candidates[available_slots:]:
+            if queue_resume_time(task):
+                continue
             if not self._still_queued(task):
                 skipped.append({"task_id": task["id"], "reason": "status_changed"})
                 deferred -= 1
