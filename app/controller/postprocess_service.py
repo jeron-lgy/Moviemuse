@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..shared.log_service import append_json_log
+from ..shared.transcode_output import file_identity
 from .catalog import canonical_av_id
 
 
@@ -962,6 +963,54 @@ class PostprocessService:
                 ),
             )
         return self.get_version(version_id) or {"id": version_id, "av_id": av_id, "path": path, "status": status}
+
+    def queue_missing_subtitles(
+        self, task_id: str, *, video: Path, identity: dict[str, int], duration: float, jellyfin_item: str,
+    ) -> dict[str, Any]:
+        """Attach a verified AV1 library copy to one resumed download without re-encoding it."""
+        if not jellyfin_item or not math.isfinite(duration) or duration <= 0 or video.resolve() != video:
+            raise ValueError("已有成品的核验信息不完整")
+        version_id = uuid.uuid4().hex
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM postprocess_tasks WHERE id=?", (task_id,)).fetchone()
+            task = row_to_task(row) if row else None
+            if (not task or task["status"] != "ready_to_run" or not queue_resume_time(task)
+                    or not task_in_automation_window(task, self._automation_since(conn))
+                    or task["task_type"] not in {"subscription", "external_qb"}
+                    or task["output_path"] or task["supersede_version_id"] or task_id in _dispatch_conflicts(conn)):
+                raise ValueError("仅可为已恢复且尚未处理的单个下载任务补字幕")
+            data = task["data"]
+            if (file_identity(video) != identity or video.samefile(task["input_path"])
+                    or file_identity(Path(task["input_path"])) != data.get("resume_input")
+                    or any(os.path.lexists(video.with_suffix(ext)) for ext in (".zh-CN.srt", ".zh-CN.vtt"))):
+                raise ValueError("原文件、成品或字幕状态已变化")
+            if conn.execute(
+                "SELECT 1 FROM media_versions WHERE (av_id=? AND status='active') OR path=?",
+                (task["av_id"], str(video)),
+            ).fetchone():
+                raise ValueError("已有登记的成品，请核对版本")
+            now = time.time()
+            conn.execute(
+                """INSERT INTO media_versions
+                   (id,av_id,path,source_type,codec,has_chinese_subtitle,status,generated_by,file_size,file_hash,
+                    mtime,metadata_json,created_at,activated_at,trashed_at)
+                   VALUES (?,?,?,?,'av1',0,'active','existing',?,'',?,?,?,?,0)""",
+                (version_id, task["av_id"], str(video), task["task_type"], identity["size"],
+                 identity["mtime_ns"] / 1e9, json.dumps({"task_id": task_id, "jellyfin_item": jellyfin_item}), now, now),
+            )
+            data.update(
+                version_id=version_id,
+                queue_subtitle_target={"version_id": version_id, "path": str(video), "identity": identity},
+                transcode_validation={"reused": True, "duration": duration, "file_size": identity["size"]},
+                source_trash={"status": "skipped"}, jellyfin_refresh={"status": "skipped"},
+            )
+            conn.execute(
+                """UPDATE postprocess_tasks SET output_path=?, needs_subtitle=1, data_json=?, updated_at=?
+                   WHERE id=?""", (str(video), json.dumps(data, ensure_ascii=False), now, task_id),
+            )
+        self.add_event(task_id, "info", "queue_subtitle_target", "已核对媒体库中的 AV1 成品，保留原视频，仅补中文字幕")
+        return self.get_task(task_id)
 
     def get_version(self, version_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:

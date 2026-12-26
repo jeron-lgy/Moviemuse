@@ -24,6 +24,7 @@ from ..path_mapping import rewrite_proxy_path
 from ..postprocess_service import PostprocessService, queue_resume_time
 from ..worker_binding import binding
 from ..worker_results import guarded_activation, worker_failure_code, worker_online
+from . import repairs
 from .media import (
     MediaProducts,
     build_postprocess_original_output_path,
@@ -110,6 +111,7 @@ class TaskDispatch:
     compute: ComputeGateway
     media_products: MediaProducts
     validate_and_activate_postprocess_task: Callable[..., dict[str, Any]]
+    start_queued_recognition: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
     def worker_is_offline(self) -> bool:
         try:
@@ -131,8 +133,18 @@ class TaskDispatch:
                 unchanged = bool(original) and file_identity(Path(input_path)) == original
             except (OSError, ValueError):
                 unchanged = False
-            if not unchanged or post.active_version(task["av_id"]):
+            version = post.active_version(task["av_id"])
+            existing = task["data"].get("queue_subtitle_target")
+            if existing and unchanged and repairs.target_matches(task, version):
+                video = Path(task["output_path"])
+                if (self.start_queued_recognition and settings_payload.get("auto_subtitle_enabled")
+                        and task.get("needs_subtitle") and video != Path(input_path)
+                        and not any(os.path.lexists(video.with_suffix(ext)) for ext in (".zh-CN.srt", ".zh-CN.vtt"))):
+                    return {"task_id": task_id, **self.start_queued_recognition(task)}
+            if not unchanged or version or existing:
                 reason = "恢复任务后源文件发生变化" if not unchanged else "同号成品已经入库"
+                if existing and unchanged:
+                    reason = "已入库视频或字幕状态发生变化，未覆盖现有文件"
                 held = post.update_task(task_id, expected_status=task["status"], expected_updated_at=task["updated_at"],
                                         status="conflict", error_code="resume_conflict", error_message=reason)
                 if held:

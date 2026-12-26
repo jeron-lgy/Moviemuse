@@ -94,6 +94,109 @@ class ControllerWorkflowTests(unittest.TestCase):
             self.assertEqual(result["status"], "conflict")
             self.assertEqual(post.get_task(old["id"])["error_code"], "resume_conflict")
 
+    def _existing_copy(self):
+        from app.shared.transcode_output import file_identity
+        post = self._cutover()
+        with patch("time.time", return_value=1_999_999_999):
+            old = self._old_download(post, "TEST-444", "a")
+        with patch("time.time", return_value=2_000_000_001):
+            self.main.task_queue.resume_downloaded_task(old["id"])
+        folder = Path(os.environ["MEDIA_DIRS"]).resolve()
+        video = folder / "existing.mkv"
+        video.write_bytes(b"encoded")
+        post.update_settings({"auto_transcode_enabled": True, "auto_subtitle_enabled": True,
+                              "output_dir": str(folder / "processed"), "max_concurrency": 1})
+        self.enterContext(patch.object(self.main, "backend_url", return_value="http://worker"))
+        self.enterContext(patch.object(self.main, "subtitle_backend_status",
+                                       return_value={"online": True, "isolated_subtitle_repair": True}))
+        self.enterContext(patch.object(self.main, "current_subtitle_job_defaults",
+                                       return_value={"translate": True, "translate_backend": "ollama"}))
+        send = self.enterContext(patch.object(self.main, "remote_post_json",
+                                              return_value={"job": {"id": "fresh", "status": "queued"}}))
+        args = dict(video=video, identity=file_identity(video), duration=30.0, jellyfin_item="verified")
+        return post, old, args, send
+
+    def test_existing_library_copy_only_submits_subtitles_and_uses_one_slot(self):
+        from app.controller.postprocessing.repairs import complete_job
+        post, old, args, send = self._existing_copy()
+        video = args["video"]
+        bound = post.queue_missing_subtitles(old["id"], **args)
+        self.assertEqual(bound["input_path"], old["input_path"])
+        result = self.main.api_run_postprocess_task(old["id"])
+        self.assertEqual(result["status"], "subtitle_processing", result)
+        self.assertEqual(post.active_worker_count(), 1)
+        self.assertEqual(send.call_args.args[0], "/api/subtitle/jobs")
+        self.assertEqual(Path(send.call_args.args[1]["output_dir"]).parent,
+                         video.parent / "processed" / ".moviemuse-repairs")
+        self.main.api_run_postprocess_task(old["id"])
+        send.assert_called_once()
+        out = video.parent / "temporary.srt"
+        out.write_text("1\n00:00:01,000 --> 00:00:03,000\n中文\n", encoding="utf-8")
+        job = {"id": "fresh", "status": "completed", "translated_srt": str(out)}
+        done = complete_job(post, result["task"], job, Mock(return_value={"ok": True}))
+        self.assertEqual(done["task"]["error_code"], "")
+        self.assertEqual(post.active_worker_count(), 0)
+        self.assertEqual(video.read_bytes(), b"encoded")
+        self.assertEqual(video.with_suffix(".zh-CN.srt").read_bytes(), out.read_bytes())
+        self.assertIn("中文", video.with_suffix(".zh-CN.vtt").read_text(encoding="utf-8"))
+        self.assertTrue(post.active_version(old["av_id"])["has_chinese_subtitle"])
+        self.assertEqual(len(post.list_versions(old["av_id"])), 1)
+        self.assertEqual(Path(old["input_path"]).read_bytes(), b"video")
+
+    def test_import_rejects_existing_subtitle_or_raced_version_before_claim(self):
+        post, old, args, send = self._existing_copy()
+        video = args["video"]
+        other = video.with_suffix(".zh-CN.srt")
+        other.write_bytes(b"existing")
+        with self.assertRaises(ValueError):
+            post.queue_missing_subtitles(old["id"], **args)
+        self.assertFalse(post.active_version(old["av_id"]))
+        other.unlink()
+        post.queue_missing_subtitles(old["id"], **args)
+        with self.assertRaises(ValueError):
+            post.queue_missing_subtitles(old["id"], **args)
+        video.write_bytes(b"changed version")
+        self.assertEqual(self.main.api_run_postprocess_task(old["id"])["status"], "conflict")
+        send.assert_not_called()
+        self.assertEqual(post.active_worker_count(), 0)
+
+    def test_subtitle_only_vtt_race_does_not_overwrite_or_leave_half_a_pair(self):
+        from app.controller.postprocessing.repairs import complete_job
+        post, old, args, _ = self._existing_copy()
+        post.queue_missing_subtitles(old["id"], **args)
+        task = self.main.api_run_postprocess_task(old["id"])["task"]
+        video = args["video"]
+        vtt = video.with_suffix(".zh-CN.vtt")
+        vtt.write_bytes(b"manual")
+        out = video.parent / "temporary.srt"
+        out.write_text("1\n00:00:01,000 --> 00:00:03,000\n中文\n", encoding="utf-8")
+        job = {"id": "fresh", "status": "completed", "translated_srt": str(out)}
+        done = complete_job(post, task, job, Mock(return_value={"ok": True}))
+        self.assertEqual(done["task"]["error_code"], "subtitle_copy_failed")
+        self.assertEqual(vtt.read_bytes(), b"manual")
+        self.assertFalse(video.with_suffix(".zh-CN.srt").exists())
+        self.assertFalse(post.active_version(old["av_id"])["has_chinese_subtitle"])
+
+    def test_queued_repair_discards_a_result_if_video_changes_during_validation(self):
+        from app.controller.postprocessing.repairs import complete_job
+        post, old, args, _ = self._existing_copy()
+        post.queue_missing_subtitles(old["id"], **args)
+        task = self.main.api_run_postprocess_task(old["id"])["task"]
+        video = args["video"]
+        out = video.parent / "temporary.srt"
+        out.write_text("1\n00:00:01,000 --> 00:00:03,000\n中文\n", encoding="utf-8")
+        job = {"id": "fresh", "status": "completed", "translated_srt": str(out)}
+
+        def replace_during_validation(*_, **kwargs):
+            video.write_bytes(b"another version")
+            return {"ok": True}
+
+        done = complete_job(post, task, job, replace_during_validation)
+        self.assertEqual(done["task"]["error_code"], "subtitle_version_changed")
+        self.assertFalse(video.with_suffix(".zh-CN.srt").exists())
+        self.assertFalse(video.with_suffix(".zh-CN.vtt").exists())
+        self.assertFalse(post.active_version(old["av_id"])["has_chinese_subtitle"])
+
     def test_cutover_survives_restart_and_queue_claim_cannot_bypass_it(self):
         from app.controller.postprocess_service import PostprocessService
         post = self._cutover()

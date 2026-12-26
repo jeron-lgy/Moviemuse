@@ -13,9 +13,10 @@ from typing import Any, Callable
 from fastapi import HTTPException
 
 from ...shared.subtitle_service import read_srt, write_vtt
+from ...shared.transcode_output import file_identity
 from ..dependencies import ComputeGateway
 from ..path_mapping import rewrite_backend_path_to_console
-from ..postprocess_service import PostprocessService
+from ..postprocess_service import PostprocessService, queue_resume_time
 from ..worker_binding import matches_node
 
 
@@ -73,14 +74,29 @@ def target_matches(task: dict[str, Any], version: dict[str, Any] | None) -> bool
     if any(value and value != version["id"] for value in ids):
         return False
     path = Path(task["output_path"])
+    imported = data.get("queue_subtitle_target")
+    if imported:
+        if (not isinstance(imported, dict) or not queue_resume_time(task)
+                or imported.get("version_id") != version["id"] or imported.get("path") != str(path)
+                or not owner or version.get("status") != "active"):
+            return False
+        try:
+            if path.resolve() != path or file_identity(path) != imported.get("identity"):
+                return False
+        except (ValueError, OSError):
+            return False
     return path == Path(version["path"]) and (not target or path == Path(target.get("path") or ""))
 
 
 def begin_repair(post: PostprocessService, task: dict[str, Any], source_id: str, worker_limit: int, *,
-                 owner: dict[str, Any] | None = None) -> dict[str, Any]:
-    with post.subtitle_repair_state(task["id"], worker_limit=worker_limit) as (current, version):
-        if not current or current["status"] != "completed" or current["updated_at"] != task["updated_at"]:
+                 owner: dict[str, Any] | None = None, queued: bool = False) -> dict[str, Any]:
+    # A queue dispatch already claimed one worker slot inside a database transaction.
+    with post.subtitle_repair_state(task["id"], worker_limit=None if queued else worker_limit) as (current, version):
+        expected = "dispatching" if queued else "completed"
+        if not current or current["status"] != expected or current["updated_at"] != task["updated_at"]:
             raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
+        if queued and not (current["data"].get("queue_subtitle_target") and current["data"].get("dispatch_attempt")):
+            raise HTTPException(status_code=409, detail="缺少成品补字幕的队列记录")
         if not target_matches(current, version):
             raise HTTPException(status_code=409, detail="原视频版本已变化或无法确认，未派发字幕补做")
         current.update(status="subtitle_processing", error_code="", error_message="")
@@ -130,6 +146,19 @@ def cancel_worker_job(post: PostprocessService, compute: ComputeGateway, task_id
         return False
 
 
+def _publish_missing(staged: Path | None, destination: Path, staged_vtt: Path | None) -> None:
+    """Link only new sidecars for an imported product. Preserve any concurrent addition."""
+    if not staged or not staged_vtt:
+        raise ValueError("成品补字幕需要完整的新 SRT 和 VTT")
+    os.link(staged, destination)
+    try:
+        os.link(staged_vtt, destination.with_suffix(".vtt"))
+    except OSError:
+        if not destination.is_symlink() and destination.exists() and destination.samefile(staged):
+            destination.unlink()
+        raise
+
+
 def _publish_pair(staged: Path | None, destination: Path, staged_vtt: Path | None) -> None:
     if not staged_vtt:
         if staged:
@@ -175,7 +204,10 @@ def finish_repair(
         if not code:
             if destination is None:
                 raise ValueError("字幕补做缺少目标路径")
-            _publish_pair(staged, destination, staged_vtt)
+            if data.get("queue_subtitle_target"):
+                _publish_missing(staged, destination, staged_vtt)
+            else:
+                _publish_pair(staged, destination, staged_vtt)
             version["has_chinese_subtitle"] = True
             data["subtitle_repair"] = {
                 "status": "completed", "subtitle_job_id": job_id, "path": str(destination),
@@ -246,7 +278,7 @@ def complete_job(
         # Derive the companion from the validated cues, never a second unverified worker path.
         with tempfile.TemporaryDirectory(dir=video.parent, prefix=".moviemuse-repair-") as folder:
             vtt = None
-            if job.get("translated_vtt") or destination.with_suffix(".vtt").exists():
+            if task["data"].get("queue_subtitle_target") or job.get("translated_vtt") or destination.with_suffix(".vtt").exists():
                 vtt = Path(folder) / "translated.vtt"
                 write_vtt(vtt, read_srt(staged or source))
             return finish_repair(post, task, "", "", job=job, staged=staged, destination=destination,

@@ -104,8 +104,8 @@ class PostprocessAPI:
             raise HTTPException(status_code=409, detail="当前任务无需重新识别，请刷新后核对")
         return self.retry_completed_postprocess_subtitle(task, recognition=True)
 
-    def retry_completed_postprocess_subtitle(self, task: dict[str, Any], *, recognition=False) -> dict[str, object]:
-        """Retry only the failed subtitle stage of an otherwise completed postprocess task."""
+    def retry_completed_postprocess_subtitle(self, task: dict[str, Any], *, recognition=False, queued=False) -> dict[str, object]:
+        """Submit a repair or a claimed subtitle-only task without re-activating the video."""
         post = self.services.postprocess()
         task_id = str(task.get("id") or "")
         source_job_id = postprocess_subtitle_retry_job_id(task)
@@ -129,13 +129,14 @@ class PostprocessAPI:
             raise HTTPException(status_code=409, detail="请先确认成品视频存在并开启中文翻译")
         try:
             attempt = repairs.begin_repair(post, task, source_job_id, effective_postprocess_worker_limit(post.get_settings(), status),
-                                           owner=binding(self.compute.backend_url(), status, subtitle=True))
+                                           owner=binding(self.compute.backend_url(), status, subtitle=True), queued=queued)
         except WorkerCapacityFull as exc:
             raise HTTPException(status_code=409, detail="算力端并发已满，字幕补做未提交，请稍后重试") from exc
         try:
             if recognition:
                 video = Path(attempt["output_path"])
-                directory = video.parent / ".moviemuse-repairs" / attempt["data"]["subtitle_repair_attempt"]
+                base = Path(post.get_settings()["output_dir"]) if task["data"].get("queue_subtitle_target") else video.parent
+                directory = base / ".moviemuse-repairs" / attempt["data"]["subtitle_repair_attempt"]
                 payload = {**defaults, "video_path": str(video), "output_dir": str(directory)}
                 if remote:
                     result = self.compute.post("/api/subtitle/jobs", {
@@ -171,6 +172,8 @@ class PostprocessAPI:
             repairs.cancel_worker_job(post, self.compute, task_id, retry_job_id)
             raise HTTPException(status_code=409, detail="字幕派发期间任务或视频版本已变化")
         message = "原文字幕不可用，已单独重新识别并翻译" if recognition else "已复用原文字幕，仅重新执行翻译"
+        if queued:
+            message = "已复用库中视频，仅提交字幕识别和翻译"
         post.add_event(task_id, "info", "subtitle_retry", message, {
             "source_job_id": source_job_id,
             "retry_job_id": retry_job_id,

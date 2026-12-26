@@ -397,6 +397,9 @@ task_dispatch = TaskDispatch(
     compute=compute_gateway,
     media_products=media_products,
     validate_and_activate_postprocess_task=lambda *args, **kwargs: validate_and_activate_postprocess_task(*args, **kwargs),
+    start_queued_recognition=lambda task: postprocess_api.retry_completed_postprocess_subtitle(
+        task, recognition=True, queued=True,
+    ),
 )
 
 downloads = DownloadMonitor(
