@@ -295,7 +295,7 @@ function openDetails(g){detail.value=g;detailBox.value.showModal()}
 function openMaintenance(av){detailBox.value?.close();maintenance.value=av}
 function showVersions(g){
   detailBox.value?.close()
-  change('duplicates')
+  change('duplicates',g.remembered?'remembered':'')
   query.value=g.code
   const index=filtered.value.findIndex(r=>r.key===g.key)
   if(index>=0)page.value=Math.floor(index/limit.value)+1
@@ -342,14 +342,15 @@ function poll(){
   },2800)
 }
 async function load(refresh){
-  const prior=new Map(works.value.map(g=>[g.key,g.version]))
+  const prior=new Map(works.value.map(g=>[g.key,g]))
   const [s,d]=await Promise.all([api('/api/scan?compact=true'),api('/api/library'+(refresh?'?refresh=true':''))])
   scan.value=s
   data.value=d
-  const current=new Map(works.value.map(g=>[g.key,g.version]))
+  const current=new Map(works.value.map(g=>[g.key,g]))
+  advice.value={}
   let removed=0
   for(const key of chosen.value){
-    if(!current.has(key)||prior.get(key)!==current.get(key)){
+    if(!current.has(key)||prior.get(key)?.version!==current.get(key).version||prior.get(key)?.remembered!==current.get(key).remembered){
       toggle({key});removed++
     }
   }
