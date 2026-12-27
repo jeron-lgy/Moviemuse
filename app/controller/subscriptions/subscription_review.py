@@ -164,7 +164,7 @@ def inspect_history(services, rows, report=lambda: None):
             finding = inspect(row, result, hits, index, client, uid, has_tasks=has_tasks,
                               tasks_completed=tasks == {"completed"})
             if audit:
-                history_audit.assess(audit, row, stored.get(row.get("jellyfin_item_id")), finding, client)
+                history_audit.assess(audit, row, stored.get(row.get("jellyfin_item_id")), finding, client, hits)
             results.append(finding)
             report()
         return results

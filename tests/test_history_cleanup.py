@@ -133,6 +133,28 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(self.post.history_audits()[row["id"]]["code"], "unknown")
         self.assertFalse(audit.persist(self.post,[item],[item])[0]["ok"])
 
+    def test_derivative_requires_task_pair_and_duration_not_just_the_number(self):
+        row = self.fixture()
+        task = self.post.list_tasks()[0]
+        path = "/media/processed/TEST-123/result.mp4"
+        self.post.update_task(task["id"], status="completed", input_path=row["jellyfin_path"], output_path=path)
+        with self.post._connect() as c:
+            c.execute("""INSERT INTO media_versions(id,av_id,path,source_type,status,created_at)
+                         VALUES('1','TEST-123',?,'test','active',0)""", (path,))
+            ctx = audit.Context(c)
+        source = dict(Id="b"*32, Path=path, Size=128, MediaStreams=[dict(Type="Video", Codec="av1")])
+        hits = [dict(Id="b"*32, MediaSources=[source], RunTimeTicks=400000000)]
+        args = (ctx, row["id"], row["jellyfin_path"], dict(RunTimeTicks=400000000), [path], hits, Mock())
+        self.assertEqual(audit.derivative(*args)["path"], path)
+        source["RunTimeTicks"] = 500000000
+        self.assertIsNone(audit.derivative(*args))
+        source["RunTimeTicks"] = 400000000
+        self.assertIsNone(audit.derivative(ctx, row["id"], "/media/other.mp4", *args[3:]))
+        ctx.captions[path] = dict(path=str(Path(path).with_suffix(".srt")), file_size=128, mtime=0.0)
+        self.assertIsNotNone(audit.validated_caption(ctx, path))
+        ctx.captions[path]["file_size"] = 129
+        self.assertIsNone(audit.validated_caption(ctx, path))
+
     def test_foreign_owner_stays_in_review(self):
         row = self.fixture()
         other = self.task("TEST-999")

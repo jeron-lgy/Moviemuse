@@ -217,7 +217,8 @@ class TaskCenter:
         for task in tasks:
             receipt = verified.get(task.get("av_id"))
             if (not task.get("standard_progress") and receipt and receipt.get("code") == "ok"
-                    and receipt.get("playable") and receipt.get("path") == task.get("output_path")):
+                    and receipt.get("playable") and task.get("output_path")
+                    and task["output_path"] in (receipt.get("path"), (receipt.get("product") or {}).get("path"))):
                 task["library_verified"] = True
         if self.compute.backend_url():
             subtitle_payload = self.compute.subtitle_jobs(limit=0)
