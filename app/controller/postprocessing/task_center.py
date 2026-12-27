@@ -15,17 +15,18 @@ from ..postprocess_service import TERMINAL_TASK_STATUSES, automation_since, task
 from ..worker_results import cancel_review_attempt, transcode_attempt
 from ..subtitle_cache import normalize_subtitle_job_items
 from ..subscriptions import resident, stages
+from . import task_groups
 from .queue import RUNNABLE_POSTPROCESS_STATUSES
 from .repairs import RETRYABLE_ERRORS, needs_recognition
 
 
 TASK_CENTER_RUNNING_STATUS_KEYS = {"running", "translating"}
 TASK_CENTER_WAITING_STATUS_KEYS = {"queued", "translation_queued"}
-TASK_CENTER_CURRENT_STATUS_KEYS = TASK_CENTER_RUNNING_STATUS_KEYS | TASK_CENTER_WAITING_STATUS_KEYS | {"detached", "failed"}
-TASK_CENTER_HISTORY_STATUS_KEYS = {"completed", "detached", "failed", "cancelled", "paused", "skipped"}
 
 
 def task_center_postprocess_status_key(task: dict[str, Any]) -> str:
+    if task.get("status") in {"paused", "archived"}:
+        return task["status"]
     if task.get("automation_held"):
         return "paused"
     if task.get("standard_progress"):
@@ -114,6 +115,8 @@ def task_center_item(source_type: str, raw: dict[str, Any]) -> dict[str, Any]:
             sort_time = float(raw.get("updated_at") or raw.get("created_at") or 0)
         except (TypeError, ValueError):
             sort_time = 0.0
+    if status_key in {"paused", "archived"}:
+        can_retry = active = False
     standard = raw.get("standard_progress")
     if standard:
         sort_time = max(sort_time, standard["updated"])
@@ -123,7 +126,7 @@ def task_center_item(source_type: str, raw: dict[str, Any]) -> dict[str, Any]:
         "source_type": source_type,
         "status_key": status_key,
         "can_run": (source_type == "postprocess" and not standard and status in RUNNABLE_POSTPROCESS_STATUSES
-                    and not raw.get("dispatch_blocked") and not raw.get("automation_held")),
+                    and not raw.get("dispatch_blocked") and not raw.get("automation_held") and not raw.get("batch_pending")),
         "can_retry": can_retry,
         "retry_recognition": source_type == "postprocess" and status == "completed" and can_retry and needs_recognition(raw),
         "can_cancel_transcode": source_type == "postprocess" and status in {
@@ -175,17 +178,18 @@ class TaskCenter:
             "transcode_completed_count": sum(1 for task in tasks if str(task.get("status") or "") == "completed"),
         }
 
+    def api_task_decision(self, payload: dict):
+        return task_groups.batch_decision(self, payload)
+
     def api_task_center(
         self,
         scope: str = "current",
         category: str = "all",
         page: int = 1,
         page_size: int = 20,
+        origin: str = "all",
+        selection: bool = False,
     ) -> dict[str, object]:
-        normalized_scope = "history" if str(scope or "").lower() == "history" else "current"
-        normalized_category = str(category or "all").lower()
-        if normalized_category not in {"all", "running", "waiting", "detached", "failed", "completed"}:
-            raise HTTPException(status_code=400, detail="不支持的任务状态筛选")
         safe_page_size = max(1, min(100, int(page_size or 20)))
 
         post = self.services.postprocess()
@@ -195,6 +199,8 @@ class TaskCenter:
         tasks = post.list_tasks(limit=None)
         linked_subtitles = stages.attach(tasks, resident.jobs())
         for task in tasks:
+            if (task.get("data") or {}).get("batch_run_at") and task["data"]["batch_run_at"] == task["updated_at"]:
+                task["batch_pending"] = True
             if not task_in_automation_window(task, since):
                 if task["status"] not in TERMINAL_TASK_STATUSES:
                     task["automation_held"] = True
@@ -207,12 +213,29 @@ class TaskCenter:
                 task["dispatch_blocked"] = True
             elif task["status"] in TERMINAL_TASK_STATUSES:
                 task["retry_blocked"] = True
-        postprocess_items = [task_center_item("postprocess", task) for task in tasks]
+        verified = post.history_audits()
+        for task in tasks:
+            receipt = verified.get(task.get("av_id"))
+            if (not task.get("standard_progress") and receipt and receipt.get("code") == "ok"
+                    and receipt.get("playable") and receipt.get("path") == task.get("output_path")):
+                task["library_verified"] = True
         if self.compute.backend_url():
             subtitle_payload = self.compute.subtitle_jobs(limit=0)
             subtitle_jobs = normalize_subtitle_job_items(subtitle_payload.get("jobs"))
         else:
             subtitle_jobs = [job_payload(job) for job in self.compute.subtitles().list_jobs()]
+        # Collapse only a unique explicit parent. A shared number or path is insufficient.
+        parents = {}
+        for task in tasks:
+            sub_id = (task.get("data") or {}).get("subtitle_job_id")
+            if sub_id and not task.get("standard_progress"):
+                parents[sub_id] = None if sub_id in parents else task
+        for sub in subtitle_jobs:
+            parent = parents.get(sub.get("id"))
+            if parent is not None:
+                parent["linked_subtitle"] = {k: sub.get(k) for k in ("id", "status", "partial_success", "updated_at")}
+                linked_subtitles.add(sub["id"])
+        postprocess_items = [task_center_item("postprocess", task) for task in tasks]
         subtitle_items = [
             task_center_item("subtitle", job)
             for job in coalesce_task_center_subtitle_jobs(subtitle_jobs)
@@ -220,36 +243,17 @@ class TaskCenter:
         ]
         all_items = sorted(postprocess_items + subtitle_items, key=lambda item: float(item["sort_time"]), reverse=True)
 
-        counts = {
-            "current": sum(1 for item in all_items if item["status_key"] in TASK_CENTER_CURRENT_STATUS_KEYS),
-            "history": sum(1 for item in all_items if item["status_key"] in TASK_CENTER_HISTORY_STATUS_KEYS),
-            "running": sum(1 for item in all_items if item["status_key"] in TASK_CENTER_RUNNING_STATUS_KEYS),
-            "waiting": sum(1 for item in all_items if item["status_key"] in TASK_CENTER_WAITING_STATUS_KEYS),
-            "detached": sum(1 for item in all_items if item["status_key"] == "detached"),
-            "failed": sum(1 for item in all_items if item["status_key"] == "failed"),
-            "completed": sum(1 for item in all_items if item["status_key"] == "completed"),
-            "total": len(all_items),
-        }
-        if since:
-            counts["paused"] = sum(1 for item in all_items if item["status_key"] == "paused")
-
-        if normalized_scope == "history":
-            filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_HISTORY_STATUS_KEYS]
-        elif normalized_category == "all":
-            filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_CURRENT_STATUS_KEYS]
-        elif normalized_category == "running":
-            filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_RUNNING_STATUS_KEYS]
-        elif normalized_category == "waiting":
-            filtered = [item for item in all_items if item["status_key"] in TASK_CENTER_WAITING_STATUS_KEYS]
-        else:
-            filtered = [item for item in all_items if item["status_key"] == normalized_category]
-
+        filtered, counts, origins = task_groups.group_items(all_items, scope, category, origin)
+        if selection:
+            return {"selection": [task_groups.selection_item(item) for item in filtered]}
         total = len(filtered)
         page_count = max(1, (total + safe_page_size - 1) // safe_page_size)
         safe_page = max(1, min(page_count, int(page or 1)))
         start = (safe_page - 1) * safe_page_size
         return {
-            "items": filtered[start : start + safe_page_size],
+            "items": [dict(item, snapshot=task_groups.selection_item(item))
+                      for item in filtered[start : start + safe_page_size]],
+            "origins": origins,
             "counts": counts,
             "pagination": {
                 "page": safe_page,

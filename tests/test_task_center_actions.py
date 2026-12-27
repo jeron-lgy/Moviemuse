@@ -51,7 +51,7 @@ class TaskCenterTests(unittest.TestCase):
         self.assertEqual(self.post.get_task(failed)["status"], "failed")
         batch = self.queue.run_selected_postprocess_tasks([other["id"]])
         self.assertEqual(batch["results"][0]["reason"], "same_av_conflict")
-        items = self.center.api_task_center()["items"]
+        items = self.center.api_task_center(scope="review")["items"]
         self.assertEqual({i["raw"]["id"] for i in items if i["raw"].get("dispatch_blocked") and not i["can_run"]},
                          {first, other["id"]})
         held = next(i for i in items if i["raw"]["id"] == failed)
@@ -206,15 +206,17 @@ class TaskCenterTests(unittest.TestCase):
         self.task("checking", status="version_validating")
         self.post.update_task(self.task("cancelled"), status="ignored", error_code="user_cancelled")
         current = self.center.api_task_center()
-        self.assertEqual(current["counts"], dict(total=5, current=3, history=3, failed=1, running=1, waiting=1, completed=0, detached=0))
-        failed = self.center.api_task_center(category="failed")["items"]
+        self.assertEqual(current["counts"], dict(total=5, current=2, review=1, history=2, failed=1, running=1,
+                                                 waiting=1, completed=0, detached=0, blocked=0, paused=0, cancelled=2,
+                                                 skipped=0, archived=0))
+        failed = self.center.api_task_center(scope="review", category="failed")["items"]
         self.assertEqual([item["raw"]["id"] for item in failed], ["new"])
         self.assertTrue(failed[0]["can_retry"])
         waiting = self.center.api_task_center(category="waiting")["items"][0]
         self.assertEqual(waiting["status_key"], "translation_queued")
         self.assertTrue(waiting["cancel_before_delete"])
         history = self.center.api_task_center(scope="history")
-        self.assertEqual([item["status_key"] for item in history["items"]], ["cancelled", "cancelled", "failed"])
+        self.assertEqual([item["status_key"] for item in history["items"]], ["cancelled", "cancelled"])
 
     def test_display_category_does_not_decide_cancellation_or_repair_eligibility(self):
         task = {"status": "completed", "error_code": "other;subtitle_failed", "data": {"qb_state": "missingFiles"}}

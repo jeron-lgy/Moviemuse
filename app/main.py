@@ -656,6 +656,7 @@ def create_app() -> FastAPI:
     console.register_media_routes(application)
     register_subscription_pages(application)
     application.add_api_route("/api/task-center", task_center.api_task_center, methods=["GET"])
+    application.add_api_route("/api/task-center/decision", task_center.api_task_decision, methods=["POST"])
     register_task_pages(application)
     postprocess_api.register_routes(application)
     register_log_pages(application)

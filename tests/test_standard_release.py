@@ -78,10 +78,12 @@ print(json.dumps([bool(standard_queue), len([x for x in routes if '/standard/' i
                    library_status="in_library", library_checked_at=10)
         (trial.ROOT / "migration-findings.json").write_text(json.dumps(
             {row["id"]: dict(item="old", path="/old.mp4", checked=10, reason="verify")}))
-        trial.subscription_view(Mock(), [row])
+        services = Mock()
+        services.postprocess.return_value.history_audits.return_value = {}
+        trial.subscription_view(services, [row])
         self.assertEqual(row["presentation"]["key"], "review")
         row["library_checked_at"] += 1
-        trial.subscription_view(Mock(), [row])
+        trial.subscription_view(services, [row])
         self.assertEqual(row["presentation"]["key"], "library")
 
     def test_unnumbered_history_is_not_a_global_reservation(self):

@@ -406,7 +406,7 @@ class ControllerWorkflowTests(unittest.TestCase):
             self.assertEqual(result["queue_auto_run"]["status"], "dispatched")
             self.assertEqual(dispatched, [new["id"]])
             self.assertEqual(post.get_task(old["id"]), old)
-            history = self.main.api_task_center(scope="history")
+            history = self.main.api_task_center(scope="paused")
             self.assertEqual(history["counts"]["paused"], 1)
             self.assertFalse(history["items"][0]["can_run"])
             self.assertEqual(history["items"][0]["raw"]["id"], old["id"])

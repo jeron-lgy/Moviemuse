@@ -169,6 +169,8 @@ def view(services, records, state):
     auto = automatic()
     pending = trial.ROOT / "migration-findings.json"
     findings = json.loads(pending.read_bytes()) if pending.is_file() else {}
+    from .history_audit import presentation
+    audits = services.postprocess().history_audits() if production() else {}
     for row in records:
         job = by_av.get(row["id"])
         row["standard_available"] = not job and trial.existing_allowed(row, state, eligible)
@@ -184,6 +186,8 @@ def view(services, records, state):
             if job["phase"] == "held":
                 row.update(download_status="error", needs_attention=True, standard_resume=job.get("resume") in RESUMABLE)
         finding = current_finding(row)
+        if (not finding or finding.get("previous")) and row["id"] in audits and not row["standard_available"]:
+            finding = presentation(audits[row["id"]])
         prior = findings.get(row["id"])
         if (not finding and prior and prior["item"] == row.get("jellyfin_item_id")
                 and prior.get("path") == row.get("jellyfin_path")

@@ -29,6 +29,7 @@ class Inventory:
         self.by_path = defaultdict(set)
         self.owners = defaultdict(set)
         self.reserved = set(reserved)
+        self.context = None
         for torrent in torrents:
             digest = torrent["hash"].lower()
             for alias in (digest, torrent.get("infohash_v1"), torrent.get("infohash_v2")):
@@ -51,7 +52,10 @@ class Inventory:
         return sorted({h for p in (path, *path.parents) for h in self.by_path.get(p, ())})
 
     def occupied(self, av, item, path, digest):
-        return bool(path in self.reserved or any(
+        reserved = path in self.reserved
+        if reserved and self.context:
+            reserved = bool(self.context.foreign(av, path, item))
+        return bool(reserved or any(
             self.owners.get((key, value), set()) - {av}
             for key, value in (("jellyfin_item_id", item.lower()), ("jellyfin_path", path), ("qb_hash", digest))
             if value))
@@ -104,7 +108,9 @@ def candidate(client, index, row, item):
     busy = index.occupied(av, key, path, digest)
     readable = available(client, key, media_id, size)
     protected = PurePosixPath(path).is_relative_to(MANAGED)
+    own = index.context and path in index.reserved and not busy
     reason = ("受管版本不可改绑" if protected else "存在其他记录占用" if busy else
+              "本片任务已关联，保留原记录" if own else
               "无法确认播放文件" if not readable else "")
     data = item.get("UserData") or {}
     proof = dict(item=key, source=media_id, path=path, size=size, name=item["Name"], codec=codec,

@@ -77,6 +77,9 @@ def present_subscription(row, job=None, *, enrolled=False, finding=None):
         key, note = "review", "洗版异常，原版本保留"
     elif wash in ("requested", "downloading"):
         key, note = "washing", "等待更优资源" if wash == "requested" else "正在获取新版本"
+    elif not managed and finding and finding.get("audit_code"):
+        key = "library" if finding["audit_code"] == "ok" else "review"
+        note = finding["reason"]
     elif tier:
         key = "library" if tier in ("A", "D") and finding.get("playback_verified") else "review"
         note = finding["reason"]
@@ -113,6 +116,10 @@ def present_subscription(row, job=None, *, enrolled=False, finding=None):
             "暂无匹配资源" if download == "not_found" else "等待匹配")
     row["presentation"] = dict(key=key, label=LABELS[key], scope="standard" if standard else "history",
                                note=note, percent=percent if active and type(percent) is int else None)
+    if not managed and finding and finding.get("audit_code"):
+        row["presentation"].update(audit_code=finding["audit_code"], processing=finding.get("processing"),
+                                   needs_transcode=finding.get("needs_transcode"), needs_subtitle=finding.get("needs_subtitle"),
+                                   download_evidence=finding.get("qb"), playback_verified=finding.get("playback_verified"))
     if tier:
         row["presentation"].update(tier=tier, download_evidence=finding.get("qb"),
                                    playback_verified=finding.get("playback_verified", False))

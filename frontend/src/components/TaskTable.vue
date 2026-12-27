@@ -1,5 +1,5 @@
 <template>
-  <div class="task-table" :class="{ managed: jobs.some(row => row.stages) }">
+  <div class="task-table managed">
     <div class="task-row head">
       <span></span>
       <span>#</span>
@@ -288,6 +288,7 @@ function progressWidth(job) {
   background: color-mix(in srgb, var(--mm-muted) 28%, var(--mm-surface));
 }
 
+.progress-cell:has(.progress-track.completed) strong { color: var(--mm-success); }
 .progress-cell strong {
   color: var(--mm-primary);
   font-size: var(--mm-font-size-sm);

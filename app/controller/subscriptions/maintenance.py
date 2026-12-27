@@ -169,9 +169,20 @@ class Maintenance:
             # Cache labels only. Candidate paths, selections and authority expire with the preview.
             _cached = (now + TTL, {r["id"]:(_signature(rows[r["id"]]), {
                                   k:r[k] for k in ("tier", "code", "action", "jellyfin", "exact", "matches",
-                                                   "reason", "qb", "playback_verified") if k in r})
+                                                   "reason", "qb", "playback_verified", "audit_code", "processing", "needs_transcode", "needs_subtitle") if k in r})
                                   for r in records if r["scope"] == "history"})
         return dict(message="只读试算完成，未改写记录或文件")
+
+    def _record(self, selected):
+        from .history_audit import persist
+        global _cached
+        rows, managed, waiting = review.groups(self.services)
+        subset = [rows[r["id"]] for r in selected if r["id"] in rows and r["id"] not in managed | waiting]
+        fresh = review.inspect_history(self.services, subset, self._advance)
+        results = persist(self.services.postprocess(), selected, fresh)
+        _cached = (0, {})
+        count = sum(r["ok"] for r in results)
+        return dict(results=results, message=f"已保存 {count} 条核对结果，{len(results)-count} 条变更未覆盖")
 
     def confirm(self, payload: dict):
         with self.lock:
@@ -183,6 +194,13 @@ class Maintenance:
                 raise HTTPException(409, "缺少有效试算或确认，请重新试算")
             if not isinstance(action, str):
                 raise HTTPException(400, "操作无效")
+            if action == "record":
+                selected = [r for r in plan["subscriptions"] if r.get("_audit")]
+                if not selected or payload.get("ids") != [r["id"] for r in selected]:
+                    raise HTTPException(409, "核对范围已变化，请重新试算")
+                result = self._start(action, lambda: self._record(selected), len(selected))
+                self.plan = None
+                return result
             history = action in history_links.ACTIONS or action == "repair"
             if plan["history_only"] and not history:
                 raise HTTPException(409, "历史订阅试算不包含工作副本操作")

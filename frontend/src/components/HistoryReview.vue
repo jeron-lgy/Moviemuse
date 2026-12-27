@@ -33,18 +33,18 @@
     </template>
     <template v-else>
       <nav aria-label="历史核对分类">
-        <button v-for="t in tiers" :key="t.key" type="button" :aria-pressed="tier === t.key" @click="changeTier(t.key)">
-          <span>{{ t.key }} · {{ t.name }}</span><strong>{{ counts[t.key] || 0 }}</strong>
+        <button v-for="t in tiers.filter(entry => counts[entry.key])" :key="t.key" type="button" :aria-pressed="tier === t.key" @click="changeTier(t.key)">
+          <span>{{ t.name }}</span><strong>{{ counts[t.key] || 0 }}</strong>
         </button>
       </nav>
       <select class="tier-select" aria-label="历史核对分类" :value="tier" @change="changeTier($event.target.value)">
-        <option v-for="t in tiers" :key="t.key" :value="t.key">{{ t.key }} · {{ t.name }}（{{ counts[t.key] || 0 }}）</option>
+        <option v-for="t in tiers.filter(entry => counts[entry.key])" :key="t.key" :value="t.key">{{ t.name }}（{{ counts[t.key] || 0 }}）</option>
       </select>
       <div class="heading filters-row">
         <p class="hint">{{ mode.hint }}</p>
         <div class="filters">
           <select v-if="isManual" v-model="filter" aria-label="手选处理方式">
-            <option value="">全部手选记录</option>
+            <option value="">全部待核对记录</option>
             <option value="choose">可选择版本 · {{ manualCount }}</option>
             <option value="picked">已勾选 · {{ draft.size }}</option>
             <option value="pending">待选版本 · {{ pending.length }}</option>
@@ -84,6 +84,8 @@
             <StatusPill :tone="['conflict', 'incomplete'].includes(current.qb) ? 'danger' : 'neutral'">{{ current.qb_note }}</StatusPill>
           </div>
           <p>{{ current.reason }}</p>
+          <small v-if="current.processing">{{ current.processing }}</small>
+          <p v-for="path in current.active_paths" :key="path">当前生效版本 · {{ path }}</p>
           <div class="prior">
             <strong>原关联 · {{ stateLabel[current.jellyfin] || '未核实' }}</strong>
             <span v-if="current.original_ref">ID {{ current.original_ref }}</span>

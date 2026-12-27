@@ -54,6 +54,10 @@ class StandardQueue:
                     recovery.recover_standard(resident.active())
                     startup = False
                 self.tick()
+                if not self.reload_pending and os.getenv("MOVIEMUSE_ACCEPTANCE") != "1":
+                    request = post.next_manual_run()
+                    if request:
+                        self.run("manual_batch", self.dispatch_requested, *request)
                 if time.monotonic() >= next_backup:
                     next_backup = time.monotonic() + 60
                     self.run("backup", backup_if_due, post.db_file)
@@ -70,6 +74,24 @@ class StandardQueue:
         deadline = time.monotonic() + 4
         for thread in active:
             thread.join(max(0, deadline - time.monotonic()))
+
+    def dispatch_requested(self, task_id, version):
+        from ..worker_results import worker_accepting
+        from ..postprocessing.queue import effective_postprocess_worker_limit
+        from ..postprocess_service import automation_since, task_in_automation_window
+        post = self.services.postprocess()
+        policy = post.get_settings()
+        status = self.compute.status()
+        if not worker_accepting(status) or post.active_worker_count() >= effective_postprocess_worker_limit(policy, status):
+            return
+        task = post.get_task(task_id)
+        if not task or task["updated_at"] != version or task["data"].get("batch_run_at") != version:
+            return
+        if (not task_in_automation_window(task, automation_since(policy)) or task_id in post.dispatch_conflicts()
+                or any(j.get("task") == task_id for j in resident.jobs())):
+            post.update_task(task_id, expected_updated_at=version, data={"batch_run_at": None})
+            return
+        self.dispatch(task_id, expected_version=version)
 
     def collect(self, recovery):
         status = self.compute.status()

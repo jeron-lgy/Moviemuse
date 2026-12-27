@@ -128,7 +128,7 @@ export function taskReport(action, results, selectedIds) {
   const summary = Object.keys(counts).filter(key => counts[key]).map(key => `${labels[key]} ${counts[key]}`).join('，')
   return {
     summary: results.length === 1 && results[0].outcome === 'accepted' && results[0].message
-      ? results[0].message : `${{ run: '运行', retry: '重试', delete: '删除', cancel: '取消', confirmStopped: '核对停止' }[action]}共 ${results.length} 项，${summary}。`,
+      ? results[0].message : `${{ pause: '暂停', archive: '归档', restore: '恢复', run: '运行', retry: '重试', delete: '删除', cancel: '取消', confirmStopped: '核对停止' }[action]}共 ${results.length} 项，${summary}。`,
     failed: counts.failed > 0,
     details
   }

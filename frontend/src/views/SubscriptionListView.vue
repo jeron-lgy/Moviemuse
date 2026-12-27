@@ -51,7 +51,12 @@
         <select v-if="trial?.resident" v-model="scope" class="scope-filter" aria-label="订阅范围" @change="avState = 'all'">
           <option value="all">全部范围</option>
           <option value="standard">标准库</option>
-          <option value="history">历史订阅</option>
+          <option value="history">历史入库与订阅</option>
+          <option value="verified">已核实播放</option>
+          <option value="version">版本不一致</option>
+          <option value="missing">原文件缺失</option>
+          <option value="transcode">待转码</option>
+          <option value="subtitle">未识别中文字幕</option>
         </select>
         <button v-for="state in avStates" :key="state.key" :class="{ active: avState === state.key }" type="button" @click="avState = state.key">
           {{ state.label }} <span>{{ state.count }}</span>
@@ -324,7 +329,13 @@ function searchKey(text) {
 
 const filterKey = computed(() => searchKey(filterText.value))
 const scopedAvs = computed(() => avItems.value.filter((item) => {
-  if (trial.value?.resident && scope.value !== 'all' && item.presentation?.scope !== scope.value) return false
+  if (trial.value?.resident && scope.value !== 'all') {
+    const view = item.presentation || {}
+    const options = { verified: view.audit_code === 'ok', version: view.audit_code === 'version',
+      missing: view.audit_code === 'missing', transcode: view.audit_code === 'ok' && view.needs_transcode,
+      subtitle: view.audit_code === 'ok' && view.needs_subtitle }
+    if (!(scope.value in options ? options[scope.value] : view.scope === scope.value)) return false
+  }
   if (!filterText.value) return true
   return [item.id, item.title, ...actresses(item).map(actor => actor.name)]
     .some(value => searchKey(value).includes(filterKey.value))

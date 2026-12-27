@@ -123,9 +123,14 @@ def groups(services):
 
 def inspect_history(services, rows, report=lambda: None):
     from .history_links import Inventory, inspect
+    from . import history_audit
 
     if not rows:
         return []
+    audit = None
+    if resident.production():
+        with services.postprocess()._connect() as conn:
+            audit = history_audit.Context(conn)
     config = trial.check_settings(services, trial.available_state())
     jf, qb = config["jellyfin"], config["qbittorrent"]
     if not qb.get("api_key"):
@@ -139,6 +144,7 @@ def inspect_history(services, rows, report=lambda: None):
             raise ValueError("下载器清单不可用")
         paths, task_states = services.postprocess().history_reservations()
         index = Inventory(torrents, services.subscriptions().get_subscribed_av(), paths)
+        index.context = audit
     # As in standard_runner.playback, use the configured controller proxy for Jellyfin.
     # qB above stays on its pinned LAN connection.
     with httpx.Client(base_url=jf["url"], headers=jellyfin_auth_headers(jf), timeout=15) as client:
@@ -155,7 +161,10 @@ def inspect_history(services, rows, report=lambda: None):
             has_tasks = bool(tasks)
             result = classify(row, index.by_hash.get(_digest(row)), stored.get(row.get("jellyfin_item_id")),
                               hits, has_tasks)
-            results.append(inspect(row, result, hits, index, client, uid, has_tasks=has_tasks,
-                                   tasks_completed=tasks == {"completed"}))
+            finding = inspect(row, result, hits, index, client, uid, has_tasks=has_tasks,
+                              tasks_completed=tasks == {"completed"})
+            if audit:
+                history_audit.assess(audit, row, stored.get(row.get("jellyfin_item_id")), finding, client)
+            results.append(finding)
             report()
         return results

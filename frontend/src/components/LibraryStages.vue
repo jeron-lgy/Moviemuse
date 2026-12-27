@@ -1,5 +1,5 @@
 <template>
-  <ol class="library-stages" aria-label="标准库阶段进度">
+  <ol class="library-stages" :class="{ legacy: stages.length === 3 }" aria-label="任务阶段进度">
     <li v-for="stage in stages" :key="stage.key" :class="stage.state"
         :aria-current="active === stage.key && stage.state !== 'done' ? 'step' : undefined">
       <div class="stage-mark" aria-hidden="true">
@@ -28,6 +28,7 @@ defineProps({ stages: { type: Array, required: true }, active: String })
   font-size: var(--mm-font-size-sm);
   color: var(--mm-muted);
 }
+.library-stages.legacy { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 li { min-width: 0; }
 .stage-mark {
   background: var(--mm-border);

@@ -6,8 +6,8 @@ export const tiers = [
   { key: 'C', name: '跨目录关联', action: 'relocate', submit: '更新播放关联',
     hint: '已找到其他目录的 AV1。请先核对原路径，再决定是否更改 MovieMuse 的 ID 和路径引用。' },
   { key: 'D', name: '保留原关联', hint: '原关联仍然有效。仅展示已有任务或其他版本，不修改记录。' },
-  { key: 'E', name: '手动选择', action: 'choose',
-    hint: '每部选一个版本，自动勾选该片，最后一起确认。' }
+  { key: 'E', name: '版本核对', action: 'choose',
+    hint: '可选择的条目支持逐片确认。暂缓项会保留原关联，需先核对冲突。' }
 ]
 
 export function visibleHistory(rows, tier, search, mode = '') {

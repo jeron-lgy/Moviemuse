@@ -76,7 +76,7 @@ DEFAULT_POSTPROCESS_SETTINGS: dict[str, Any] = {
 }
 
 
-TERMINAL_TASK_STATUSES = {"completed", "failed", "ignored", "expired", "conflict"}
+TERMINAL_TASK_STATUSES = {"archived", "completed", "failed", "ignored", "expired", "conflict"}
 WORKER_ACTIVE_TASK_STATUSES = {
     "dispatching", "sent_to_worker", "transcoding", "cancel_pending", "worker_done",
     "transcode_validating", "transcode_done", "subtitle_processing", "subtitle_validating",
@@ -288,6 +288,10 @@ class PostprocessService:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("""CREATE TABLE IF NOT EXISTS history_reviews (
+                seq INTEGER PRIMARY KEY, av_id TEXT NOT NULL, batch TEXT NOT NULL,
+                checked REAL NOT NULL, payload TEXT NOT NULL)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS history_review_av ON history_reviews(av_id,seq)")
             # The failure import reads tasks and writes their product records. Acquire the write
             # transaction before opening its cursor so a concurrent poll cannot invalidate the snapshot.
             conn.execute("BEGIN IMMEDIATE")
@@ -475,6 +479,19 @@ class PostprocessService:
                     (key, json.dumps(value, ensure_ascii=False), now),
                 )
         return current
+
+    def next_manual_run(self):
+        # Any subsequent task write invalidates this one-shot request, including a pause.
+        with self._connect() as conn:
+            row = conn.execute("""SELECT id, updated_at FROM postprocess_tasks
+                WHERE status IN ('waiting_worker','ready_to_run')
+                  AND json_extract(data_json,'$.batch_run_at') = updated_at
+                ORDER BY updated_at, id LIMIT 1""").fetchone()
+            return tuple(row) if row else None
+
+    def history_audits(self):
+        from .subscriptions.history_audit import saved
+        return saved(self)
 
     def history_reservations(self) -> tuple[set[str], dict[str, set[str]]]:
         """Read paths and statuses once per review, without fetching task payloads."""

@@ -134,11 +134,13 @@ class TaskQueue:
         )
         return {"task_id": task_id, "status": "ready_to_run", "error": message, "task": task}
 
-    def api_run_postprocess_task(self, task_id: str) -> dict[str, object]:
+    def api_run_postprocess_task(self, task_id: str, *, expected_version=None) -> dict[str, object]:
         post = self.services.postprocess()
         task = post.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if expected_version is not None and task.get("updated_at") != expected_version:
+            return {"status": "skipped", "reason": "status_changed"}
         status = str(task.get("status") or "")
         if status not in RUNNABLE_POSTPROCESS_STATUSES:
             return {"status": "skipped", "reason": "not_runnable", "task": task}

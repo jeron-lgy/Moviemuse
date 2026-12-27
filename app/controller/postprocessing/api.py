@@ -197,6 +197,8 @@ class PostprocessAPI:
         task = post.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="后处理任务不存在")
+        if task["status"] in {"archived", "paused"}:
+            raise HTTPException(409, detail="请先恢复该任务")
         if task["status"] != "completed" and not task_in_automation_window(
             task, automation_since(post.get_settings())
         ):
