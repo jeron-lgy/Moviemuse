@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
 from pathlib import Path
 
 from .catalog import canonical_av_id
@@ -167,5 +168,5 @@ class Inventory:
                       and not (seed and task.get("torrent_hash") == digest)
                       and not (av and task.get("av_id") == av), "存在排队或运行中的任务")
         return dict(av=av, path=str(target), pending=pending, mode=mode, seed=seed,
-                    subscription=(sub or None) if mode == "all" else None,
+                    subscription=deepcopy(sub or None) if mode == "all" else None,
                     files=list(files.values()), block=bool(block and canonical_av_id(av) not in self.blocks))

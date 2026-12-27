@@ -10,7 +10,7 @@ from fastapi.responses import RedirectResponse
 
 from ..shared.runtime import is_relative_to, is_under_any, resolved_roots, settings
 from .scan_state import scan_cache
-from .scanner import ScanResult
+from .scanner import ScanResult, analyze_video, build_scan_result
 from .system_settings import SystemSettingsService
 
 
@@ -63,6 +63,22 @@ def selected_scan_dirs(
     return selected
 
 
+def current_files(result, roots, trash):
+    """Filter stale cached paths without changing the persisted scan or launching a scan."""
+    excluded = exclusions(roots, trash)
+    files = []
+    for item in result.files:
+        for path in (item.path, *map(Path, item.linked_paths)):
+            try:
+                if (not is_under_any(path, roots) or is_under_any(path, excluded)
+                        or not path.is_file() or path.is_symlink()):
+                    continue
+                files.append(item if path == item.path else analyze_video(path))
+            except OSError:
+                continue
+    return build_scan_result(files, list(result.scanned_dirs), list(result.missing_dirs))
+
+
 def scan_dir_identity(path: Path) -> str:
     try:
         return str(path.resolve()).casefold()
@@ -112,7 +128,7 @@ def register_scan_routes(
     app_log: Callable[..., None],
     send_notification_event: Callable[..., Any],
 ) -> None:
-    def saved_duplicate_scan_dirs(media_dirs: list[Path], trash_dir: Path, choices: list[Path]) -> list[Path]:
+    def saved_duplicate_scan_dirs(media_dirs: list[Path], trash_dir: Path) -> list[Path]:
         settings_data = get_system_settings_service().duplicate_scan()
         raw_dirs = settings_data.get("selected_scan_dirs")
         if not isinstance(raw_dirs, list):
@@ -169,9 +185,11 @@ def register_scan_routes(
         scan_alive = scan_cache.scan_alive()
         scan_stale = scan_cache.scan_stale()
         result = snapshot.result or ScanResult(tuple(), 0, 0, tuple(media_dirs), tuple(), tuple())
+        if result.files and snapshot.status == "completed":
+            result = current_files(result, media_dirs, trash_dir)
         duplicate_group_keys = {group.key for group in result.groups}
         scan_choices = selectable_scan_dirs(media_dirs, exclusions(media_dirs, trash_dir))
-        saved_scan_dirs = saved_duplicate_scan_dirs(media_dirs, trash_dir, scan_choices)
+        saved_scan_dirs = saved_duplicate_scan_dirs(media_dirs, trash_dir)
         playback = playback_dirs(media_dirs, trash_dir)
         scan_choices = list(dict.fromkeys(scan_choices + playback + saved_scan_dirs))
         return {

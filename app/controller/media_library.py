@@ -1,7 +1,7 @@
 """Cover catalog, Jellyfin removal inbox and reviewed batch actions."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 import hashlib
 import json
@@ -132,8 +132,7 @@ class MediaLibrary:
                     if not inside(path, roots) or inside(path, exclusions(roots, trash)):
                         continue
                     cards[str(path)] = dict(card_for(path), size=f.size_bytes, group=f.group_key, scan=True,
-                                            physical=str(f.path), links=[str(p) for p in (f.path, *f.linked_paths)
-                                                                        if str(p) != str(path)])
+                                            codec="")
         try:
             for item, source, name in client.catalog(playback):
                 path = Path(name)
@@ -156,17 +155,33 @@ class MediaLibrary:
         except (httpx.HTTPError, Refused) as exc:
             notes.append(error(exc))
             seeds = {}
-        for r in recycle.entries():
-            path = r["path"]
-            if r["mode"] != "source" and r["state"] != "restored" and not Path(path).is_file():
-                cards.pop(path, None)
-        for path, card in cards.items():
+        # Jellyfin and the scan cache can both outlive a file. Derive identity and size
+        # from the mounted file before it becomes selectable, including Jellyfin-only paths.
+        aliases = defaultdict(list)
+        for path, card in list(cards.items()):
+            p = Path(path)
+            try:
+                if not p.is_file() or p.is_symlink():
+                    del cards[path]
+                    continue
+                info = p.stat()
+            except OSError:
+                del cards[path]
+                continue
+            card["size"] = info.st_size
+            identity = (info.st_dev, info.st_ino) if info.st_nlink > 1 and info.st_ino else path
+            aliases[identity].append(path)
             if path in ready:
                 job = ready[path][-1][0]
-                card.update(standard=True, av=job["av"], hash=job["hash"])
+                card.update(standard=True, av=job["av"])
+                if job["hash"] in seeds.values():
+                    card["hash"] = job["hash"]
             elif path in seeds:
                 card["hash"] = seeds[path]
             card["group"] = canonical_av_id(card["av"]) or card["group"] or path
+        for names in aliases.values():
+            for path in names:
+                cards[path].update(physical=names[0], links=[p for p in names if path != p])
         groups = Counter(group for group, _ in {(c["group"], c.get("physical",p)) for p,c in cards.items()})
         for card in cards.values():
             card["versions"] = groups[card["group"]]
@@ -206,6 +221,9 @@ class MediaLibrary:
             path = Path(card["path"])
             if path.resolve() == path and path.is_file():
                 p = find_cover(path)
+                if not p:
+                    p = next((f for f in (path.with_suffix(".jpg"), path.parent / "poster.jpg",
+                                          path.parent / "folder.jpg", path.parent / "cover.jpg") if f.is_file()), None)
                 if p and p.resolve() == p and inside(p, settings()[0]) and p.suffix.lower() in (
                         ".jpg",".jpeg",".webp",".png"):
                     return FileResponse(p, headers=headers)

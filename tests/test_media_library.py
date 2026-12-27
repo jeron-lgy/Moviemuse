@@ -14,7 +14,7 @@ from app.controller.media_clients import MediaClients
 from app.controller.media_library import MediaLibrary
 from app.controller.media_recycle import RETENTION
 from app.controller.postprocessing import standard
-from app.controller.scan import playback_dirs, selected_scan_dirs, exclusions
+from app.controller.scan import current_files, playback_dirs, selected_scan_dirs, exclusions
 from app.controller.scanner import scan_libraries
 from app.controller.subscription_service import SubscriptionService
 from app.controller.subscriptions import resident, trial
@@ -136,6 +136,18 @@ class LibraryTests(unittest.TestCase):
         alias.write_bytes(b"other")
         self.assertEqual(len(scan_libraries(roots, excluded).groups),1)
 
+    def test_missing_cached_file_not_selectable(self):
+        alias = self.root/"study3"/self.target.name
+        alias.parent.mkdir()
+        os.link(self.target, alias)
+        cached = scan_libraries([self.target.parent, alias.parent])
+        self.target.unlink()
+        current = current_files(cached, [self.root], self.trash)
+        self.assertEqual([f.path for f in current.files], [alias])
+        alias.unlink()
+        self.assertFalse(current_files(cached, [self.root], self.trash).files)
+        self.assertFalse(self.library.listing(True)["items"])
+
     def test_cleanup_and_restore(self):
         self.assertEqual(len(self.library.listing()["items"]), 1)
         before = self.subs.get_subscribed_av()
@@ -199,7 +211,7 @@ class LibraryTests(unittest.TestCase):
     def test_pending_requires_both_and_rechecks(self):
         self.target.unlink()
         self.library.poll()
-        self.assertFalse(any(c.get("pending") for c in self.library.listing(True)["items"]))
+        self.assertFalse(self.library.listing(True)["items"])
         self.absent = True
         self.library.poll()
         self.assertTrue(self.library.listing()["items"][0]["pending"])
