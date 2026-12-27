@@ -27,7 +27,7 @@
           <span v-for="s in features(f)" :title="f.sha256 || s" :key="s" class="chip">{{ s }}</span>
         </div>
         <footer class="tools">
-          <span class="grow muted">{{ f.pending?f.reason:f.protected || advice?.priority?.[f.key] || (state(f)==='drop'?(advice?'整文件校验一致':'手动标记'):'') }}</span>
+          <span class="grow muted">{{ f.pending?f.reason:f.busy_reason || f.protected || advice?.priority?.[f.key] || (state(f)==='drop'?(advice?'整文件校验一致':'手动标记'):'') }}</span>
           <template v-if="group.duplicate && !group.remembered">
             <button v-if="state(f)==='drop'" @click="emit('decide',decision.filter(k=>k!==f.key))">改为保留</button>
             <button v-else-if="!f.protected" :disabled="decision.length===group.files.length-1" @click="emit('decide',[...decision,f.key])">标记回收</button>

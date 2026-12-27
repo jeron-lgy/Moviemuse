@@ -35,7 +35,7 @@ export function workList(data, scan) {
     g.bytes=g.files.reduce((s,f)=>s+f.size,0)
     g.duplicate=g.files.length>1
     g.pending=!!first.pending
-    g.conflict=g.files.some(f=>f.blocked || (!f.original && f.binding==='历史转码记录') || /不符|冲突|已变化|多个历史|不可访问/.test(f.reason||''))
+    g.conflict=g.files.some(f=>f.blocked || (f.playback_role!=='archived' && ((!f.original && f.binding==='历史转码记录') || /不符|冲突|已变化|多个历史|不可访问/.test(f.reason||''))))
     g.empty=!g.pending && g.files.some(f=>!f.size)
     g.attention=g.pending || g.conflict || g.empty
     g.status=g.pending?'播放版已移除':g.empty?'空文件':g.conflict?'关联待核对':g.remembered?'已保留多版':g.duplicate?'重复版本':first.ids.length?'已入库':'本地文件'
@@ -63,7 +63,8 @@ export function validPlan(group,plan){
   if(plan.drop.length===0)return true
   const keep=group.files.find(f=>f.key===plan.best)
   return !!keep?.size && !plan.drop.includes(keep.key) && new Set(plan.drop).size===plan.drop.length &&
-    !group.pending && !group.empty && !group.conflict && !group.kinds.some(k=>k==='transcode'||k==='parts') &&
+    !group.pending && !group.empty && !group.conflict && !group.kinds.includes('parts') &&
+    (!group.kinds.includes('transcode') || (keep.playback_role==='playback' && group.files.some(f=>f.seeding && !plan.drop.includes(f.key)))) &&
     plan.drop.every(key=>group.files.some(f=>f.key===key && !f.protected && !f.watched && !f.favorite &&
       (!f.playProgress || (keep.playProgress && plan.priority?.[key])) &&
       !f.subscribed && !f.seeding && !f.busy && !f.shared && !(f.nlink>1) &&

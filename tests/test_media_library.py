@@ -470,12 +470,151 @@ class LibraryTests(unittest.TestCase):
         request = dict(self.request_payload, keys=chosen["drop"], suggested=[self.work_key])
         preview = self.library.preview(request)
         self.assertEqual(len(preview["items"]), 1)
+        self.assertEqual(preview["items"][0]["subtitles"][0]["action"], "reuse")
         self.extra.with_suffix(".srt").write_bytes(b"different")
-        self.assertFalse(advice()["drop"])
-        self.assertFalse(self.library.preview(request)["items"])
+        self.assertEqual(advice()["drop"], chosen["drop"])
         self.assertFalse(self.apply(preview)["done"])
         self.assertTrue(self.original.exists() and self.extra.exists())
         self.assertFalse(list(self.library.recycle().entries()))
+        preview = self.library.preview(request)
+        op, = preview["items"][0]["subtitles"]
+        dest = Path(op["target"])
+        self.assertNotEqual(dest, self.extra.with_suffix(".srt"))
+        self.assertFalse(dest.exists())
+        key, = self.apply(preview)["done"]
+        self.assertEqual(dest.read_bytes(), b"matching")
+        self.assertEqual(self.extra.with_suffix(".srt").read_bytes(), b"different")
+        self.manage("restore", key)
+        self.assertFalse(dest.exists())
+        self.assertEqual(self.original.with_suffix(".srt").read_bytes(), b"matching")
+
+    def test_subtitle_migration_never_overwrites_and_restore_keeps_user_edits(self):
+        rows = self.duplicates()
+        for r in rows:
+            r["ticks"] = 60_000_000
+        source = self.extra.with_suffix(".zh-CN.srt")
+        source.write_bytes(b"subtitles")
+        first = self.library.preview(self.request_payload)
+        op, = first["items"][0]["subtitles"]
+        self.assertEqual(op["action"], "attach")
+        dest = Path(op["target"])
+        self.assertTrue(dest.name.endswith(".zh-CN.srt"))
+        dest.write_bytes(b"existing")
+        self.assertFalse(self.apply(first)["done"])
+        self.assertEqual(dest.read_bytes(), b"existing")
+        dest.unlink()
+        plan = self.library.preview(self.request_payload)
+        key, = self.apply(plan)["done"]
+        self.assertFalse(source.exists())
+        self.assertEqual(dest.read_bytes(), b"subtitles")
+        dest.write_bytes(b"edited by user")
+        self.manage("restore", key)
+        self.assertEqual(dest.read_bytes(), b"edited by user")
+        self.assertEqual(source.read_bytes(), b"subtitles")
+
+    def test_unknown_or_different_runtime_archives_and_purge_keeps_subtitles(self):
+        rows = self.duplicates()
+        sub = self.extra.with_suffix(".vtt")
+        sub.write_bytes(b"captions")
+        for runtimes in [(0,0), (60_000_000,90_000_000)]:
+            for r,ticks in zip(rows,runtimes):
+                r["ticks"] = ticks
+            plan = self.library.preview(self.request_payload)
+            op, = plan["items"][0]["subtitles"]
+            self.assertEqual(op["action"], "archive")
+        dest = Path(op["target"])
+        self.assertIn(".moviemuse-subtitles", dest.parts)
+        self.assertFalse(dest.parent.exists())
+        key, = self.apply(plan)["done"]
+        with patch("app.controller.media_recycle.time.time", return_value=time.time()+RETENTION+1):
+            self.manage("purge", key)
+        self.assertEqual(dest.read_bytes(), b"captions")
+
+    def test_subtitle_rollback_and_changed_source_abort(self):
+        self.duplicates()
+        sub = self.extra.with_suffix(".srt")
+        sub.write_bytes(b"first")
+        plan = self.library.preview(self.request_payload)
+        before = sub.stat()
+        sub.write_bytes(b"other")
+        os.utime(sub, ns=(before.st_atime_ns,before.st_mtime_ns))
+        self.assertFalse(self.apply(plan)["done"])
+        plan = self.library.preview(self.request_payload)
+        dest = Path(plan["items"][0]["subtitles"][0]["target"])
+        with patch("app.controller.media_recycle.move",side_effect=OSError("failed")):
+            self.assertFalse(self.apply(plan)["done"])
+        self.assertTrue(self.extra.exists())
+        self.assertFalse(dest.exists())
+        self.assertEqual(sub.read_bytes(), b"other")
+
+    def test_unbound_download_only_spares_independent_duplicates(self):
+        self.duplicates()
+        self.tasks.append(dict(av_id="ABF-123", status="downloading"))
+        self.library.listing(True)
+        plan = self.library.preview(self.request_payload)
+        self.assertEqual(len(plan["items"]),1)
+        self.assertFalse(self.library.preview(dict(keys=[self.extra_key], mode="playback"))["items"])
+        for key in ("input_path","output_path","supersede_path"):
+            with patch.dict(self.tasks[0], {key:str(self.extra)}):
+                self.assertFalse(self.library.preview(self.request_payload)["items"])
+        self.tasks[0].update(status="transcoding")
+        self.assertFalse(self.apply(plan)["done"])
+        self.assertTrue(self.extra.exists())
+
+    def playback_listing(self, paths):
+        def catalog(client, roots):
+            client.catalog_scope = "test"
+            return [(dict(Id=c*32), dict(RunTimeTicks=500_000_000), str(p))
+                    for c,p in zip("bcd",paths)]
+        with patch.object(MediaClients, "catalog", catalog):
+            return self.library.listing(True)["items"]
+
+    def test_confirmed_seed_and_playback_allow_only_the_third_copy(self):
+        from app.controller import media_library
+        self.duplicates()
+        third = self.original.with_name("ABF-123-720p.mp4")
+        third.write_bytes(b"third")
+        self.seeds.append(dict(self.seed,hash="a"*40,content_path=str(self.original)))
+        self.tasks.append(dict(av_id="ABF-123",status="completed",input_path=str(self.original),
+                               output_path=str(self.extra),torrent_hash="a"*40))
+        media_library.scan_cache.snapshot.return_value.result = scan_libraries([third.parent])
+        rows = self.playback_listing((self.original,self.extra,third))
+        group = self.library.groups[self.work_key]
+        versions = {self.work_key:group["version"]}
+        key = next(r["key"] for r in rows if r["path"] == str(third))
+        advice = self.library.suggest(dict(versions=versions))["plans"][self.work_key]
+        self.assertEqual(advice["best"], self.extra_key)
+        self.assertEqual(advice["drop"], [key])
+        preview = self.library.preview(dict(mode="duplicates",versions=versions,keys=[key],suggested=[self.work_key]))
+        self.assertEqual(len(preview["items"]),1)
+        with patch.dict(self.seeds[-1], {"progress":0.5}):
+            self.assertFalse(self.library.preview(dict(mode="duplicates",versions=versions,keys=[key]))["items"])
+        self.seeds.pop()
+        self.assertFalse(self.apply(preview)["done"])
+        self.assertTrue(all(p.exists() for p in (third,self.original,self.extra)))
+
+    def test_missing_old_hash_allows_playback_only_and_rechecks_original(self):
+        self.duplicates()
+        prior = self.original.with_name("retired.mp4")
+        self.tasks.append(dict(av_id="ABF-123",status="completed",input_path=str(prior),
+                               output_path=str(self.original),torrent_hash="b"*40))
+        self.seeds.append(dict(self.seed,hash="a"*40,content_path=str(self.extra)))
+        def refresh():
+            rows = self.playback_listing((self.original,self.extra))
+            return next(r for r in rows if r["path"] == str(self.original))
+        row = refresh()
+        self.assertEqual(row["playback_role"], "archived")
+        self.assertFalse(row.get("original"))
+        row["height"] = 1080
+        req = dict(self.request_payload,keys=[row["key"]],suggested=[self.work_key])
+        plan = self.library.preview(req)
+        self.assertEqual(len(plan["items"]),1)
+        prior.write_bytes(b"came back")
+        self.assertFalse(self.apply(plan)["done"])
+        self.assertTrue(refresh()["protected"])
+        prior.unlink()
+        self.seeds.append(dict(self.seed,hash="b"*40,content_path=str(prior)))
+        self.assertTrue(refresh()["protected"])
 
     def test_smart_batch_rechecks_remaining_files_after_first_move(self):
         from app.controller import media_library

@@ -43,6 +43,15 @@ def fingerprint(path):
     return h.hexdigest()
 
 
+def subtitle_digest(path):
+    info = stamp(path)
+    check(info["links"] == 1 and 0 < info["size"] <= 16 * 2**20, "字幕为空、过大或存在硬链接")
+    with path.open("rb") as stream:
+        data = stream.read(info["size"] + 1)
+    check(len(data) == info["size"] and stamp(path) == info, "字幕已变化，请重新预览")
+    return hashlib.sha256(data).hexdigest()
+
+
 def related(video, role):
     yield video, role
     peers = list(video.parent.iterdir())
@@ -125,9 +134,49 @@ class Recycle:
             straight(dst)
             yield src, dst, info
 
+    def preserve_subtitles(self, row):
+        for op in row.get("subtitles", []):
+            src, dst = Path(op["source"]), Path(op["target"])
+            check(inside(dst, self.roots) and not inside(dst, [self.bin.parent]), "字幕目标超出范围")
+            straight(dst)
+            check(subtitle_digest(src) == op["sha256"], "源字幕已变化")
+            if op["action"] == "reuse":
+                check(stamp(dst) == op["existing"] and subtitle_digest(dst) == op["sha256"], "保留字幕已变化")
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            straight(dst)
+            temp = dst.parent / (".mm-" + uuid4().hex + ".tmp")
+            out = temp.open("xb")
+            try:
+                with out:
+                    with src.open("rb") as stream:
+                        out.write(stream.read(16 * 2**20 + 1))
+                    out.flush()
+                    os.fsync(out.fileno())
+                check(subtitle_digest(temp) == op["sha256"], "迁移字幕校验失败")
+                os.link(temp, dst, follow_symlinks=False)
+            finally:
+                temp.unlink(missing_ok=True)
+            op["published"] = stamp(dst)
+            self.save(row, "preparing")
+            check(subtitle_digest(dst) == op["sha256"], "目标字幕校验失败")
+
+    def undo_subtitles(self, row):
+        # Never remove existing tracks or a user edit, even after an interrupted restore.
+        for op in row.get("subtitles", []):
+            if op.get("published") and op["action"] != "reuse":
+                dst = Path(op["target"])
+                try:
+                    if (inside(dst, self.roots) and not inside(dst, [self.bin.parent])
+                            and stamp(dst) == op["published"] and subtitle_digest(dst) == op["sha256"]):
+                        dst.unlink()
+                except (OSError, Refused):
+                    continue
+
     def put(self, plan, client):
         seed = plan["seed"]
         row = dict(plan, key=uuid4().hex, created=time.time(), bin=str(self.bin),
+                   subtitles=[dict(op) for op in plan.get("subtitles", [])],
                    files=[dict(f, fingerprint=fingerprint(Path(f["path"]))) for f in plan["files"]])
         pairs = list(self.files(row))
         for src, dst, info in pairs:
@@ -139,6 +188,7 @@ class Recycle:
             write_private(self.dir / (row["key"] + ".torrent"), raw)
         self.save(row, "preparing")
         try:
+            self.preserve_subtitles(row)
             if row["block"]:
                 self.subs.exclude_download(row["av"], row["key"])
             if seed:
@@ -190,6 +240,7 @@ class Recycle:
             self.subs.change_recycled_subscription(row["subscription"], restore=True)
         if row["block"]:
             self.subs.exclude_download(row["av"], row["key"], remove=True)
+        self.undo_subtitles(row)
         self.save(row, "restored")
         self.finish(row)
 

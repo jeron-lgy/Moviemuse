@@ -122,12 +122,18 @@ def recommendation(group, values, playback, *, remembered=False, unavailable=Fal
     first = ordered[0]
     result["best"] = first["key"]
     if "transcode" in group["kinds"]:
-        output = next((r for r in ordered if "转码成品" in r.get("roles", [])), None)
-        result["best"] = output["key"] if output else ""
-        return hold("原片和转码成品分开保留，避免影响做种与播放关联", review="exact" in group["kinds"])
+        outputs = [r for r in rows if "转码成品" in r.get("roles", [])]
+        if len(outputs) != 1 or outputs[0].get("playback_role") != "playback":
+            result["best"] = ""
+            return hold("转码来源无法唯一核实，保留原片和播放版")
+        first, = outputs
+        result["best"] = first["key"]
+        if len(rows) == 2:
+            return hold("做种原片和关联播放版各一份，无多余副本", review=False)
+        ordered = [first] + [r for r in ordered if r is not first]
     if any(r.get("blocked") or (r.get("binding") == "历史转码记录" and not r.get("original"))
            or any(s in (r.get("reason") or "") for s in ("不符", "冲突", "已变化", "多个历史", "不可访问"))
-           for r in rows):
+           for r in rows if r.get("playback_role") != "archived"):
         return hold("关联待核对，先保留现有文件")
     reasons = []
     warnings = []
@@ -159,14 +165,14 @@ def recommendation(group, values, playback, *, remembered=False, unavailable=Fal
             kept_aux = auxiliary(first)
         other = auxiliary(row)
         changed = [k for k, digest in other.items() if kept_aux.get(k) != digest]
-        if any(k.endswith((".srt", ".ass", ".ssa", ".vtt", ".idx", ".sup", ".sub")) for k in changed):
-            reasons.append("外挂字幕有差异，先保留并核对")
-            continue
-        if changed:
+        subs = [k for k in changed if k.endswith((".srt", ".ass", ".ssa", ".vtt", ".idx", ".sup", ".sub"))]
+        if subs:
+            warnings.append("独有字幕将另存到保留版，不覆盖现有字幕")
+        if len(subs) < len(changed):
             warnings.append("封面或 NFO 不同，回收前核对配套文件")
         result["drop"].append(row["key"])
     if len(result["drop"]) > len(result["priority"]):
-        warnings.insert(0, "视频校验一致，待回收版本无独有字幕")
+        warnings.insert(0, "视频校验一致")
     if result["priority"]:
         warnings.append("按策略选版，视频内容可能不同")
     result.update(review=bool(reasons), preserved=not reasons and not result["drop"],

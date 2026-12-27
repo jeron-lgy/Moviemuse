@@ -121,10 +121,11 @@
           <template v-if="tab==='trash'">
             <p>{{ r.state==='recycled'?date(r.purge_at)+' 后可彻底删除':'操作未完成，请复核' }} {{ r.missing?'· 外部已移除播放版':'' }}</p>
             <details><summary>{{ r.files.length }} 个文件</summary><p v-for="f in r.files" :key="f.path">{{ f.role }} · {{ size(f.size) }} · {{ f.path }}</p></details>
+            <details v-if="r.subtitles?.length"><summary>字幕保留清单 · {{ r.subtitles.length }} 份</summary><p v-for="op in r.subtitles" :key="op.source">{{ op.source }} → {{ op.target }}</p></details>
           </template>
         </div>
         <template v-if="tab==='trash'">
-          <BaseButton v-if="r.state!=='purging'" :disabled="!!busy" @click="manage('restore',r,'按原路径恢复文件、订阅和种子？')">恢复</BaseButton>
+          <BaseButton v-if="r.state!=='purging'" :disabled="!!busy" @click="manage('restore',r,r.subtitles?.length?'按原路径恢复文件并撤回本次新增且未修改的字幕副本？已有和编辑过的字幕会保留。':'按原路径恢复文件、订阅和种子？')">恢复</BaseButton>
           <BaseButton variant="danger" :disabled="!!busy || !['recycled','purging'].includes(r.state) || now<r.purge_at" @click="manage('purge',r,'彻底删除回收文件和种子备份？此操作无法撤销。')">彻底删除</BaseButton>
         </template>
         <BaseButton v-if="tab==='blocks'" @click="manage('unblock',r,'解除下载限制？')">解除限制</BaseButton>

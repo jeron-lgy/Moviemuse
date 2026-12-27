@@ -178,6 +178,8 @@ class MediaLinks:
             self.rows[card["key"]] = row
             card.update(av=av, binding=row["binding"], original=row["original"], history=row.get("history", ""),
                         reason=row.get("reason", ""))
+            if row.get("blocked"):
+                card["blocked"] = True
             if row["hash"]:
                 card["hash"] = row["hash"]
 

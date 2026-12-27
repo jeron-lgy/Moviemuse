@@ -26,6 +26,19 @@ test('automatic selection requires a verified copy or a ranked decision and reta
    assert.ok(!validPlan({...g,...props},plan))
  assert.ok(validPlan({...g,conflict:true},{best:'',drop:[],review:true}))
 })
+test('a verified playback and seed pair can spare a third version only',()=>{
+ const source=file('a',{seeding:true,kinds:['transcode'],protected:'做种路径'})
+ const playback=file('b',{playback_role:'playback',protected:'保留关联播放版'})
+ const third=file('c')
+ const plan={best:'b',drop:['c']}
+ assert.ok(validPlan(group(source, playback, third),plan))
+ assert.ok(!validPlan(group(source, file('b'), third),plan))
+ assert.ok(!validPlan(group(source, playback, third),{...plan,drop:['a']}))
+ const old=file('c',{binding:'历史转码记录',reason:'原片或 qB 路径已变化'})
+ assert.ok(group(file('a'),old).conflict)
+ assert.ok(!group(file('a'),{...old,playback_role:'archived'}).conflict)
+ assert.ok(group(file('a'),{...old,playback_role:'archived',blocked:true}).conflict)
+})
 test('directory chips remove overlaps without losing sibling names',()=>{
  assert.deepEqual(toggleDirectory(['/media/a','/media/ab'],'/media/a/x'),['/media/ab','/media/a/x'])
  assert.deepEqual(toggleDirectory(['/media/a/x','/media/a/y'],'/media/a'),['/media/a'])

@@ -24,7 +24,8 @@ from .scanner import VIDEO_EXTS, detect_catalog_number, find_cover, in_recycle_d
 from .media_links import MediaLinks, key_for, policy, set_policy
 from .duplicate_evidence import identity as file_identity
 from .library_organization import Organization, build_groups, check_version, duplicate_guard, validate_survivors
-from . import library_advice
+from .library_subtitles import plan_subtitles
+from . import library_advice, library_roles
 from .subscriptions import release_policy, resident, trial
 from .subscriptions.acquisition import subscription_download_lock
 
@@ -48,7 +49,26 @@ def public(row):
     return dict(av=row["av"], path=row["path"], mode=row["mode"], hash=(row["seed"] or {}).get("hash"),
                 automatic=row.get("automatic", False),
                 block=row["block"], unsubscribe=bool(row["subscription"]), missing=row["pending"],
+                subtitles=[{k:op[k] for k in ("action","source","target")} for op in row.get("subtitles", [])],
                 files=[{k:f[k] for k in ("path","role","size","links")} for f in row["files"]])
+
+
+def duplicate_plan(inv, plan, group, card, survivors, preferred):
+    rows = group["files"]
+    if group.get("pairs"):
+        check(library_roles.evidence(rows, inv.tasks, inv.torrents, inv.roots) == group["pairs"],
+              "原片、转码记录或做种关系已变化，请重新同步")
+    kept = {name for name, _ in survivors}
+    candidates = [r for r in rows if r["path"] in kept]
+    destination = next((r for r in candidates if r["key"] == preferred), None)
+    if destination is None:
+        if len(candidates) == 1:
+            destination = candidates[0]
+        else:
+            playback = [r for r in candidates if r.get("playback_role") == "playback"]
+            if len(playback) == 1:
+                destination, = playback
+    plan.update(preferred=preferred, subtitles=plan_subtitles(plan["files"], card, destination, inv))
 
 
 class MediaLibrary:
@@ -153,7 +173,9 @@ class MediaLibrary:
                 if chinese:
                     card["subtitle"] = "中文字幕"
                     card["embedded_chinese"] = any(s.get("IsExternal") is False for s in chinese)
+                ticks = source.get("RunTimeTicks") or item.get("RunTimeTicks")
                 card.update(name=item.get("Name") or card["name"], date=item.get("DateCreated") or "",
+                            ticks=ticks if isinstance(ticks, int) and ticks > 0 else 0,
                             playProgress=bool(user.get("PlaybackPositionTicks")) or card.get("playProgress", False),
                             watched=card["watched"] or bool(user.get("Played")),
                             favorite=card["favorite"] or bool(user.get("IsFavorite")),
@@ -169,7 +191,7 @@ class MediaLibrary:
             seeds = {t["content_path"]:h for h,t in torrents.items() if t.get("content_path")}
         except (httpx.HTTPError, Refused) as exc:
             notes.append(error(exc))
-            seeds = {}
+            seeds, torrents = {}, {}
         # Jellyfin and the scan cache can both outlive a file. Derive identity and size
         # from the mounted file before it becomes selectable, including Jellyfin-only paths.
         aliases = defaultdict(list)
@@ -229,7 +251,7 @@ class MediaLibrary:
         elif not notes:
             notes.append("未找到匹配的 Jellyfin 播放目录，已暂停删除核对")
         self.notes = notes
-        self.groups = build_groups(cards, scan, tasks, seeds, data)
+        self.groups = build_groups(cards, scan, tasks, seeds, data, torrents=torrents, roots=roots)
         self.cards = {c["key"]:c for c in cards.values()}
         self.last_scan = scan
         self.loaded = time.time()
@@ -336,7 +358,10 @@ class MediaLibrary:
                         survivors = duplicate_guard(group, card, chosen, versions, organization.remembered(group))
                     plan = inv.plan(card, "playback" if survivors else mode,
                                     not survivors and payload.get("block") is True, survivors=survivors)
+                    if survivors:
+                        duplicate_plan(inv, plan, group, card, survivors, fresh.get(group["key"], {}).get("best"))
                     paths = {f["path"] for f in plan["files"]}
+                    paths.update(op["target"] for op in plan.get("subtitles", []) if op["action"] != "reuse")
                     check(not used.intersection(paths), "与已选版本共享文件，请分开核对")
                     item = public(plan)
                     if survivors:
@@ -377,11 +402,14 @@ class MediaLibrary:
                         validate_survivors(survivors)
                         inv = Inventory(self.services, *settings()[:2], client)
                         current = inv.plan(card, plan["mode"], plan["block"], survivors=survivors)
+                        if survivors:
+                            duplicate_plan(inv, current, group, card, survivors, plan["preferred"])
                         check(current == plan, "清单已变化，请重新预览")
                         if automatic:
                             key = group["key"]
                             advice = self._suggest({key: card["version"]}, completed)["plans"][key]
-                            check(card["key"] in advice["drop"], "建议或字幕已变化，请重新整理")
+                            check(card["key"] in advice["drop"] and advice["best"] == plan["preferred"],
+                                  "建议或字幕已变化，请重新整理")
                         validate_survivors(survivors)
                         done.append(recycle.put(plan, client))
                         completed.add(card["key"])

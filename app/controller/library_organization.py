@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 from .catalog import canonical_av_id
+from .library_roles import assign_roles
 from .duplicate_evidence import describe_groups, signature
 from .media_clients import check
 from .media_cleanup import queued_on_survivor, task_paths
@@ -17,7 +18,7 @@ from .postprocess_service import TERMINAL_TASK_STATUSES
 PREFERENCES = ("subtitle", "resolution", "verified")
 
 
-def build_groups(cards, scan, tasks, seeds, data):
+def build_groups(cards, scan, tasks, seeds, data, *, torrents=None, roots=()):
     """Attach evidence to live rows, without inferring equivalence from titles alone."""
     scanned = {}
     if scan:
@@ -78,11 +79,19 @@ def build_groups(cards, scan, tasks, seeds, data):
         for row in rows:
             siblings = paths - {row["path"]}
             numbers = {canonical_av_id(row[k]) for k in ("av", "number")}
-            if any(not queued_on_survivor(t, siblings) for code in numbers for t in by_number.get(code, ())):
-                row["busy"] = True
+            relevant = [t for code in numbers for t in by_number.get(code, ())]
+            if row["busy"]:
+                row["busy_reason"] = "任务直接引用该路径"
+            elif any(not queued_on_survivor(t, siblings) for t in relevant):
+                row.update(busy=True, busy_reason="关联任务正在处理或路径待确认")
+            elif any(not task_paths(t) for t in relevant):
+                row["roles"].append("同番号搜种或下载中 · 无路径占用")
             row["versions"] = len(rows)
             row["version"] = group["version"]
             row["kinds"] = group["kinds"]
+        if len(rows) > 1:
+            assign_roles(group, tasks, torrents or {}, roots)
+        for row in rows:
             row["protected"] = protection(row)
             for alias in row["links"]:
                 if alias in cards:
@@ -99,7 +108,10 @@ def protection(row):
         return "做种路径"
     if row["shared"] or row["links"] or row.get("nlink", 1) > 1:
         return "共用条目或硬链接"
-    if row.get("standard") or row.get("original") or row.get("history") or "任务原片" in row["roles"]:
+    if row.get("playback_role") == "playback":
+        return "保留关联播放版"
+    if (row.get("standard") or row.get("original") or "任务原片" in row["roles"]
+            or (row.get("history") and row.get("playback_role") != "archived")):
         return "关联原片或转码记录"
     return ""
 

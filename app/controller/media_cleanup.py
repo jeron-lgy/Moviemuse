@@ -19,9 +19,12 @@ def task_paths(task):
 
 
 def queued_on_survivor(task, retained):
-    """Only a queued job bound to a retained input can spare its sibling copy."""
-    return (task["status"] in {"ready_to_run", "waiting_worker"}
-            and task.get("input_path") in retained and not task.get("supersede_path"))
+    """Only duplicate cleanup may ignore a number-only match. Always check paths separately."""
+    if not retained or task.get("supersede_path"):
+        return False
+    if task["status"] in {"downloading", "mteam_searching", "mteam_not_found"}:
+        return not task_paths(task) or task_paths(task).issubset(retained)
+    return task["status"] in {"ready_to_run", "waiting_worker"} and task.get("input_path") in retained
 
 
 def finished(jobs):

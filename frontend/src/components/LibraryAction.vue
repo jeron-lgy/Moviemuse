@@ -15,7 +15,14 @@
         <p v-if="mode==='duplicates'">保留 {{ groups.reduce((s,g)=>s+g.files.length,0)-review.items.length }} 版 · 仅回收列出的版本及配套文件，保留种子和订阅。</p>
         <template v-if="mode==='duplicates'">
           <p v-if="distinctCount" class="amber">{{ distinctCount }} 份未确认内容相同。不同版本的画面、时长和字幕可能不同。</p>
-          <p v-if="subtitleCount" class="amber">随版本回收 {{ subtitleCount }} 个外挂字幕文件，不会自动合并到保留版。</p>
+          <template v-if="subtitleCount">
+            <div class="subtitle-summary">
+              <strong>保留 {{ subtitleCount }} 个外挂字幕文件</strong>
+              <span v-for="(title,k) in actions" :key="k">{{ title }} {{ subtitleStats[k] }}</span>
+            </div>
+            <p>原字幕随视频进入回收站。新字幕单独保存，不覆盖原有字幕。时长接近也可能错轴，请在播放时确认。</p>
+            <p v-if="subtitleStats.archive" class="amber">不适合直接挂载的字幕会放到保留版旁的 .moviemuse-subtitles 目录。展开影片查看路径。</p>
+          </template>
         </template>
         <p v-if="hidden" class="warn">当前选择包含 {{ hidden }} 部筛选外的影片。请核对下方清单。</p>
       </template>
@@ -50,12 +57,13 @@
         <details v-for="i in review.items" :key="i.path" class="record">
           <summary>{{ i.av || filename(i.path) }} · {{ i.files.length }} 个文件 {{ i.hash?'· 移除种子':'' }} {{ i.unsubscribe?'· 取消订阅':'' }} {{ i.block?'· 不再下载':'' }}
             <template v-if="mode==='duplicates'">
-              <span class="muted">{{ i.selection_reason || '手动标记' }} · 配套字幕 {{ i.files.filter(isSubtitle).length }} 份</span>
+              <span class="muted">{{ i.selection_reason || '手动标记' }} · 保留字幕 {{ i.subtitles?.length || 0 }} 份</span>
               <span v-for="p in kept[i.path]" :key="p" class="green">保留　{{ p }}</span>
               <span class="amber">回收　{{ i.path }}</span>
             </template>
           </summary>
           <p v-if="i.hash">先备份再移除 qB 种子 · {{ i.hash }}</p>
+          <p v-for="op in i.subtitles" :key="op.source" class="green">{{ actions[op.action] }} · {{ filename(op.source) }} → {{ op.target }}</p>
           <p v-for="f in i.files" :key="f.path">{{ f.role }} · {{ size(f.size) }} {{ f.links>1?'· 硬链接':'' }} · {{ f.path }}</p>
         </details>
       </template>
@@ -90,8 +98,13 @@ const ready=computed(()=>{
 })
 const totals=computed(()=>tally(review.value.items))
 const distinctCount=computed(()=>review.value.items.filter(i=>!i.identical).length)
-const isSubtitle=f=>/\.(srt|ass|ssa|vtt|sub|idx|sup)$/i.test(f.path)
-const subtitleCount=computed(()=>review.value.items.reduce((n,i)=>n+i.files.filter(isSubtitle).length,0))
+const actions={attach:'另存到播放版',reuse:'复用已有字幕',archive:'单独归档'}
+const subtitleStats=computed(()=>{
+  const counts={attach:0,reuse:0,archive:0}
+  for(const item of review.value.items)for(const op of item.subtitles||[])counts[op.action]++
+  return counts
+})
+const subtitleCount=computed(()=>Object.values(subtitleStats.value).reduce((a,b)=>a+b,0))
 const kept=computed(()=>{
   const drops=new Set(review.value.items.map(i=>i.path))
   const result={}
@@ -140,6 +153,7 @@ async function proceed(){
 }
 </script>
 <style scoped>
+.subtitle-summary{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;padding:12px 14px;border:1px solid var(--mm-border);border-radius:var(--mm-radius-md);background:var(--mm-card-bg)}
 .choices,.totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:8px;margin:14px 0}
 .choices label,.totals span{padding:10px;border-radius:10px;border:1px solid var(--mm-border);display:flex;align-items:center;gap:6px}
 .choices label:has(:checked){border-color:var(--mm-primary);background:var(--mm-primary-soft)}
