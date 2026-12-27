@@ -9,11 +9,18 @@ from unittest.mock import patch
 
 from app.controller.scan_state import SCAN_STALE_SECONDS, ScanCache, ScanSnapshot
 from app.controller.scanner import ScanResult
-from app.controller.duplicate_evidence import describe_groups, segments
+from app.controller.duplicate_evidence import describe_groups, segments, volume
 from app.controller.scan import scan_group_payload, selected_scan_dirs, current_files
 
 
 class DuplicateScanCacheTest(unittest.TestCase):
+    def test_unraid_disk_identity(self):
+        with patch("app.controller.duplicate_evidence.os.getxattr", create=True, return_value=b"disk2") as attr:
+            self.assertEqual(volume(Path("movie.mp4")),b"disk2")
+            attr.assert_called_once_with(Path("movie.mp4"), "system.LOCATION")
+            attr.side_effect = OSError
+            self.assertEqual(volume(Path("movie.mp4")), b"")
+
     def test_verified_duplicates_history_parts_and_legacy_recycle(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

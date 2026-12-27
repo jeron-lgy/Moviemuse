@@ -191,6 +191,7 @@ class MediaLibrary:
             ledger.observe(cards, jobs, recycle.subs.get_subscribed_av(),
                            self.services.postprocess().list_tasks(limit=None), torrents, roots, client)
             self.coverage = dict(observed=sum(bool(c["ids"]) for c in cards.values()),
+                                 history=sum(bool(c.get("history")) for c in cards.values()),
                                  linked=sum(bool(c.get("original")) for c in cards.values()),
                                  armed=sum(bool(ledger.rows.get(c["key"], {}).get("armed"))
                                            for c in cards.values() if c["ids"]))

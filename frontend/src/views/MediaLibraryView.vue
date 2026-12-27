@@ -19,7 +19,7 @@
     <section class="sync bar" aria-label="Jellyfin 删除联动">
       <div class="flexible">
         <strong>Jellyfin 删除联动</strong>
-        <p v-if="data.coverage?.observed != null">已跟踪 {{ data.coverage.observed }} 条播放路径 · 关联独立原片 {{ data.coverage.linked }} 条<span v-if="data.automatic"> · 纳入自动核对 {{ data.coverage.armed }} 条</span></p>
+        <p v-if="data.coverage?.observed != null">已跟踪 {{ data.coverage.observed }} 条播放路径 · 有历史转码记录 {{ data.coverage.history }} 条 · 关联独立原片 {{ data.coverage.linked }} 条<span v-if="data.automatic"> · 纳入自动核对 {{ data.coverage.armed }} 条</span></p>
         <p>{{ data.automatic ? '每 5 分钟核对。仅处理启用后已跟踪且两次确认缺失的唯一原片和种子。' : '当前只生成待清理记录。同步媒体库会补齐可核实的历史关联。' }}关联不明的记录需手动核对。</p>
       </div>
       <button role="switch" :aria-checked="!!data.automatic" aria-label="自动回收原片和移除 qB 种子" class="auto-switch" :disabled="!!busy || data.automatic == null" @click="setAutomatic">
@@ -36,7 +36,7 @@
           <option value="">全部状态</option><option value="standard">标准库</option><option value="hash">有关联种子记录</option>
           <option value="watched">已看</option><option value="unseen">未看</option><option value="favorite">已收藏</option>
           <option value="scan">本地扫描</option><option value="av1">AV1</option><option value="selected">已勾选</option>
-          <option value="original">已关联独立原片</option><option value="reason">需手动核对</option>
+          <option value="original">已关联独立原片</option><option value="history">历史转码记录</option><option value="reason">需手动核对</option>
         </select>
         <select v-model="order" aria-label="排序">
           <option value="date">最新入库</option><option value="size">文件从大到小</option><option value="av">按番号分组</option>
@@ -77,6 +77,7 @@
         <details><summary>{{ c.pending ? '已移除播放版' : c.links.length ? '路径与硬链接' : '文件详情' }}</summary>
           <p>{{ c.path }}</p><p v-for="link in c.links" :key="link">同一文件 · {{ link }}</p>
           <p v-if="c.original">关联原片 · {{ c.original }}</p>
+          <p v-if="c.history && c.history !== c.original">历史输入 · {{ c.history }}（仅供核对）</p>
           <p v-if="c.reason">{{ c.reason }}</p>
           <p v-if="c.hash">qB · {{ c.hash }}</p>
           <button v-if="c.av" :disabled="!!busy" @click="manage('block', c, '将 ' + c.av + ' 加入不再下载名单？')">不再下载</button>

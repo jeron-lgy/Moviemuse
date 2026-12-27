@@ -44,7 +44,7 @@ def candidates(files):
 def volume(path):
     # Keep one sequential reader per Unraid disk. Other file systems use one reader.
     try:
-        return os.getxattr(path, "user.LOCATION")
+        return os.getxattr(path, "system.LOCATION")
     except (OSError, AttributeError):
         return b""
 

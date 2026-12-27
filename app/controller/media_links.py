@@ -139,6 +139,15 @@ class MediaLinks:
                     if raw and name != raw:
                         candidates[digest, raw] = "订阅记录"
             row = dict(path=name, ids=ids, av=av, hash="", original="", binding="仅播放记录")
+            # Keep the old input visible for diagnosis. A historical path is not authority
+            # to recycle whatever happens to occupy it today.
+            history = {t["input_path"] for t in outputs[name] if t["input_path"] != name}
+            if len(history) == 1:
+                previous = Path(next(iter(history)))
+                if inside(previous, roots) and not in_recycle_dir(previous):
+                    row.update(history=str(previous), binding="历史转码记录")
+            if direct[name]:
+                row.update(binding="直接做种")
             try:
                 check(len(ids) == 1 and uses[ids[0]] == 1, "多路径或共用 Jellyfin 条目")
                 check(len(candidates) <= 1 and len(ready.get(name, ())) <= 1 and len(subscriptions[name]) <= 1,
@@ -167,7 +176,8 @@ class MediaLinks:
                 row["reason"] = str(exc) if isinstance(exc, Refused) else "原片不可访问"
                 row["blocked"] = bool(problem or len(candidates) > 1 or len(ids) != 1)
             self.rows[card["key"]] = row
-            card.update(av=av, binding=row["binding"], original=row["original"], reason=row.get("reason", ""))
+            card.update(av=av, binding=row["binding"], original=row["original"], history=row.get("history", ""),
+                        reason=row.get("reason", ""))
             if row["hash"]:
                 card["hash"] = row["hash"]
 

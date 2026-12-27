@@ -425,6 +425,18 @@ class LibraryTests(unittest.TestCase):
             self.assertTrue(self.source.exists() and self.seeds)
             self.assertTrue(self.preview()["items"])
 
+    def test_historical_task_without_seed_is_visible_but_not_authority(self):
+        self.subs.unsubscribe_av(AV)
+        self.tasks.append(dict(av_id=AV,status="completed",torrent_hash=HASH,
+                               input_path=str(self.source),output_path=str(self.target)))
+        self.seeds.clear()
+        with patch.object(resident, "jobs", return_value=[]):
+            self.library.automatic(dict(enabled=True,confirm=True))
+            data = self.library.listing(True)
+            self.assertEqual(data["coverage"],dict(observed=1,history=1,linked=0,armed=0))
+            self.assertEqual(data["items"][0]["history"],str(self.source))
+            self.assertFalse(data["items"][0]["original"])
+
     def test_returning_path_or_live_item_prevents_recycle(self):
         self.enable()
         self.target.unlink()
