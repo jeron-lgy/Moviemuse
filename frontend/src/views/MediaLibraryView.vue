@@ -1,309 +1,398 @@
 <template>
-  <section class="library">
-    <header class="bar">
-      <div class="flexible">
-        <h1>封面媒体库</h1>
-        <p>合并 Jellyfin 与最近一次本地扫描 · 同一路径只显示一次</p>
-      </div>
-      <RouterLink to="/duplicates">重复视频扫描</RouterLink>
-      <BaseButton :disabled="!!busy" @click="load(true)"><RefreshCw :size="15" /> 同步媒体库</BaseButton>
-    </header>
-    <nav class="bar tabs" aria-label="媒体范围">
-      <button v-for="(label, key) in tabs" :key="key" :aria-pressed="tab === key" @click="change(key)">
-        {{ label }} <b>{{ counts[key] }}</b>
+  <section class="media-hub">
+    <PageHeader title="媒体库">
+      <template #actions>
+        <BaseButton :disabled="!!busy || !ready" @click="settingsOpen=true"><Settings2 :size="16"/>整理设置</BaseButton>
+        <BaseButton :disabled="!!busy" @click="refresh(true)"><RefreshCw :size="15"/>同步媒体库</BaseButton>
+        <BaseButton v-if="running" variant="danger" @click="cancelScan">终止扫描</BaseButton>
+        <BaseButton v-else variant="primary" :disabled="!!busy || !ready" @click="runScan('incremental')"><ScanSearch :size="16"/>扫描媒体库</BaseButton>
+      </template>
+    </PageHeader>
+    <nav class="hub-tabs" aria-label="媒体库功能">
+      <button v-for="(label,id) in tabs" :key="id" :aria-pressed="tab===id" @click="tab=id">{{ label }}
+        <b v-if="id!=='media' && records[id].length">{{ records[id].length }}</b>
       </button>
     </nav>
-    <NoticeBanner v-for="n in data.notes" :key="n">{{ n }}</NoticeBanner>
-    <NoticeBanner v-if="notice">{{ notice }}</NoticeBanner>
     <NoticeBanner v-if="failure" tone="error">{{ failure }}</NoticeBanner>
-    <section class="sync bar" aria-label="Jellyfin 删除联动">
-      <div class="flexible">
-        <strong>Jellyfin 删除联动</strong>
-        <p v-if="data.coverage?.observed != null">已跟踪 {{ data.coverage.observed }} 条播放路径 · 有历史转码记录 {{ data.coverage.history }} 条 · 关联独立原片 {{ data.coverage.linked }} 条<span v-if="data.automatic"> · 纳入自动核对 {{ data.coverage.armed }} 条</span></p>
-        <p>{{ data.automatic ? '每 5 分钟核对。仅处理启用后已跟踪且两次确认缺失的唯一原片和种子。' : '当前只生成待清理记录。同步媒体库会补齐可核实的历史关联。' }}关联不明的记录需手动核对。</p>
+    <NoticeBanner v-if="notice">{{ notice }}</NoticeBanner>
+    <NoticeBanner v-for="n in data.notes" :key="n" tone="error">{{ n }}</NoticeBanner>
+    <template v-if="tab==='media'">
+      <div class="hub-scope tools">
+        <FolderOpen :size="17"/>
+        <button :disabled="!ready" @click="settingsOpen=true" :title="scan.selected_scan_dirs.join('\n')">{{ scopeLabel }} <ChevronDown :size="14"/></button>
+        <span class="muted grow">{{ running?'扫描中 · '+scan.processed_files+' / '+scan.scan_total_files:scopeDirty?'目录已调整，需重新扫描':'最近扫描 '+date(scan.finished_at) }}</span>
+        <button :disabled="!ready" @click="settingsOpen=true"><i :class="{on:data.automatic}"></i>自动回收 · {{ data.automatic?'已开':'已关' }}</button>
+        <button v-if="!running" :disabled="!!busy || !ready" @click="runScan('full')">全量扫描</button>
+        <button @click="openMaintenance('')">入库核对与副本</button>
       </div>
-      <button role="switch" :aria-checked="!!data.automatic" aria-label="自动回收原片和移除 qB 种子" class="auto-switch" :disabled="!!busy || data.automatic == null" @click="setAutomatic">
-        <i aria-hidden="true"></i>自动回收原片和移除 qB 种子 · {{ data.automatic ? '已开' : '已关' }}
-      </button>
-    </section>
-    <div v-if="tab === 'pending'" class="info">每 5 分钟核对已关联的播放文件与 Jellyfin 条目。两者都消失才列入这里。保留原片可忽略这次记录，清理前会再次核实。</div>
-    <div v-if="tab === 'trash'" class="info">移入回收站不会释放磁盘空间。保留至少 7 天，之后可手动彻底删除。恢复会尝试重新添加原种并保持停止。Jellyfin 已自行删除的文件无法从这里恢复。</div>
-    <div v-if="tab === 'blocks'" class="info">按番号拦截新订阅、自动下载和洗版。解除后可重新订阅，不会立即发起下载。</div>
-    <div class="bar">
-      <label class="search flexible"><Search :size="16" /><input v-model.trim="query" placeholder="搜索番号、片名或路径" type="search" /></label>
-      <template v-if="media">
-        <select v-model="filter" aria-label="筛选影片">
-          <option value="">全部状态</option><option value="standard">标准库</option><option value="hash">有关联种子记录</option>
-          <option value="watched">已看</option><option value="unseen">未看</option><option value="favorite">已收藏</option>
-          <option value="scan">本地扫描</option><option value="av1">AV1</option><option value="selected">已勾选</option>
-          <option value="original">已关联独立原片</option><option value="history">历史转码记录</option><option value="reason">需手动核对</option>
+      <div v-if="running" class="scan-progress">
+        <progress max="1" :value="scan.progress"></progress>
+        <small>{{ scan.current_path || '正在读取目录…' }}</small>
+      </div>
+      <NoticeBanner v-if="scan.error || scan.missing_dirs?.length" tone="error">{{ scan.error || '不可访问的目录 · '+scan.missing_dirs.join('、') }}</NoticeBanner>
+      <div class="hub-stats">
+        <button v-for="m in metrics" :key="m.name" :class="m.tone" @click="change(m.view,m.filter)">
+          <span>{{ m.name }}<component :is="m.icon" :size="17"/></span>
+          <strong>{{ ready?m.value.toLocaleString():'—' }}</strong><small>{{ m.unit }}</small>
+        </button>
+      </div>
+      <div class="tools primary-row">
+        <div class="segmented" aria-label="影片范围">
+          <button v-for="(name,k) in scopes" :key="k" :aria-pressed="scope===k" @click="change(k)">{{ name }} <b>{{ counts[k] }}</b></button>
+        </div>
+        <div class="grow"></div>
+        <BaseButton v-if="scope==='duplicates'" :disabled="!filtered.length||!!busy" @click="suggest"><WandSparkles :size="15"/>生成整理建议</BaseButton>
+        <div class="segmented">
+          <button title="封面视图" aria-label="封面视图" :aria-pressed="!compare" @click="compare=false"><LayoutGrid :size="16"/>封面</button>
+          <button title="版本对比" aria-label="版本对比" :aria-pressed="compare" @click="compare=true"><Columns2 :size="16"/>版本对比</button>
+        </div>
+      </div>
+      <div class="tools hub-filters">
+        <select v-model="filter" aria-label="状态筛选">
+          <option value="">全部状态</option>
+          <option v-for="(name,k) in filters" :value="k" :key="k">{{ name }}{{ kindCounts[k]!=null?' · '+kindCounts[k]:'' }}</option>
         </select>
+        <select v-model="folder" aria-label="目录筛选"><option value="">全部目录</option><option v-for="p in folders" :key="p" :value="p">{{ p }}</option></select>
+        <select v-model="codec" aria-label="编码筛选"><option value="">全部编码</option><option v-for="c in codecs" :key="c">{{ c }}</option></select>
         <select v-model="order" aria-label="排序">
-          <option value="date">最新入库</option><option value="size">文件从大到小</option><option value="av">按番号分组</option>
+          <option value="date">最近入库</option><option value="code">按番号</option><option value="size">文件从大到小</option><option value="count">版本最多</option>
         </select>
+        <label class="hub-search grow"><Search :size="16"/><input v-model.trim="query" type="search" placeholder="搜索番号、片名或路径" aria-label="搜索影片"/></label>
+      </div>
+      <p v-if="filter==='pending'" class="muted">播放文件及 Jellyfin 条目已消失。可核对原片与种子，也可在详情选择忽略并保留。</p>
+      <p v-if="scope==='duplicates' && filter!=='remembered' && validKeeps" class="muted">已隐藏保留名单中的 {{ validKeeps }} 组。<button @click="filter='remembered'">查看已保留版本</button></p>
+    </template>
+    <label v-else class="hub-search"><Search :size="16"/><input v-model.trim="recordQuery" type="search" aria-label="搜索记录" placeholder="搜索番号或路径"/></label>
+    <div class="hub-pages tools">
+      <span>{{ filtered.length?'第 '+(offset+1)+'–'+(offset+visible.length)+' '+unit+' / 共 '+filtered.length+' '+unit:'共 0 '+unit }}</span>
+      <button :disabled="page<=1" aria-label="上一页" @click="page--"><ChevronLeft :size="17"/></button>
+      <span>{{ page }} / {{ pages }}</span>
+      <button :disabled="page>=pages" aria-label="下一页" @click="page++"><ChevronRight :size="17"/></button>
+      <template v-if="tab==='media'">
+        <span>已选 <b>{{ chosen.size }}</b> 部</span><span class="grow"></span>
+        <button :disabled="!visible.length" @click="choose(visible)">全选本页 ({{ visible.length }})</button>
+        <button :disabled="!visible.length" @click="visible.forEach(toggle)">反选本页</button>
+        <button :disabled="!filtered.length" @click="choose(filtered)">全选当前筛选 ({{ filtered.length }})</button>
       </template>
     </div>
-    <div v-if="media" class="bar actions">
-      <BaseButton size="sm" :disabled="!!busy || !visible.length" @click="choose(visible)">全选本页</BaseButton>
-      <BaseButton size="sm" :disabled="!!busy || !matches.length" @click="choose(matches)">全选筛选结果 ({{ matches.length }})</BaseButton>
-      <button :disabled="!!busy" @click="chosen.clear()">清空</button>
-      <strong class="flexible">已选 {{ chosen.size }} 项</strong>
-      <select v-model="mode" aria-label="清理范围" :disabled="!!busy || tab === 'pending'">
-        <option value="playback">仅移除播放版</option>
-        <option value="source">保留成品，清理原片和种子</option>
-        <option value="all">整部清理，含原片和种子</option>
-      </select>
-      <label><input type="checkbox" v-model="block" :disabled="!!busy"> 不再下载</label>
-      <BaseButton variant="danger" :disabled="!!busy || !chosen.size" @click="preview">预览清理</BaseButton>
-    </div>
     <p v-if="busy" class="empty" role="status">{{ busy }}</p>
-    <p v-else-if="!matches.length" class="empty">{{ empty }}</p>
-    <div v-if="media" class="gallery">
-      <article v-for="c in visible" :key="c.key" :class="{ selected: chosen.has(c.key) }">
-        <button class="pick" :aria-pressed="chosen.has(c.key)" :aria-label="'选择 ' + (c.av || c.name)" :disabled="!!busy" @click="toggle(c)">
-          <div class="art">
-            <ImageOff :size="32" />
-            <img v-if="!c.pending" loading="lazy" :src="'/api/library/cover/' + c.key" alt="" @error="$event.target.hidden = true">
-            <span class="mark"><Check v-if="chosen.has(c.key)" :size="17" /></span>
-            <span v-if="c.watched || c.favorite" class="watched">{{ c.favorite ? '收藏' : '已看' }}</span>
-            <span v-if="c.versions > 1" class="versions">{{ c.versions }} 个版本</span>
-          </div>
-          <strong>{{ c.av || c.name }}</strong>
-          <div class="line" :title="c.name">{{ c.name }}</div>
-          <div class="line">{{ [c.standard && '标准库', c.hash && 'qB', c.codec?.toUpperCase(), size(c.size)].filter(Boolean).join(' · ') }}</div>
-          <div v-if="c.binding" class="line" :title="c.reason || c.binding">{{ c.binding }}{{ c.reason && !c.pending ? ' · 手动核对' : '' }}</div>
-          <p v-if="c.pending" class="warn">{{ c.reason }}</p>
-        </button>
-        <details><summary>{{ c.pending ? '已移除播放版' : c.links.length ? '路径与硬链接' : '文件详情' }}</summary>
-          <p>{{ c.path }}</p><p v-for="link in c.links" :key="link">同一文件 · {{ link }}</p>
-          <p v-if="c.original">关联原片 · {{ c.original }}</p>
-          <p v-if="c.history && c.history !== c.original">历史输入 · {{ c.history }}（仅供核对）</p>
-          <p v-if="c.reason">{{ c.reason }}</p>
-          <p v-if="c.hash">qB · {{ c.hash }}</p>
-          <button v-if="c.av" :disabled="!!busy" @click="manage('block', c, '将 ' + c.av + ' 加入不再下载名单？')">不再下载</button>
-          <button v-if="c.pending" :disabled="!!busy" @click="manage('dismiss', c, '保留原片和种子，忽略这条删除记录？')">忽略并保留</button>
-        </details>
-      </article>
-    </div>
-    <template v-else>
-      <article v-for="r in visible" :key="r.key || r.av" class="record bar">
-        <div class="flexible">
-          <strong>{{ r.av || r.path }} · {{ date(r.created) }}</strong>
-          <template v-if="tab === 'trash'">
-            <p v-if="r.automatic">Jellyfin 删除联动 · 已自动回收原片和备份种子</p>
-            <p>{{ r.path }}</p>
-            <p>{{ r.state === 'recycled' ? date(r.purge_at) + ' 后可彻底删除' : '操作中断，请复核' }} {{ r.hash ? ' · 含种子备份' : '' }} {{ r.missing ? ' · 播放版已在外部删除' : '' }}</p>
-            <details><summary>共 {{ r.files.length }} 个文件</summary><p v-for="f in r.files" :key="f.path">{{ f.role }} · {{ f.path }}</p></details>
+    <p v-else-if="!visible.length" class="empty">{{ empty }}</p>
+    <template v-else-if="tab==='media'">
+      <div v-if="compare" class="compare-list">
+        <LibraryVersions v-for="g in visible" :key="g.key" :group="g" :selected="chosen.has(g.key)" :decision="decisions[g.key]"
+          :planned="!!decisions[g.key]" :advice="advice[g.key]" @select="toggle(g)" @decide="setDecision(g,$event)" @remember="remember(g)" @details="openDetails(g)"/>
+      </div>
+      <div v-else class="cover-grid">
+        <article class="media-tile" v-for="g in visible" :key="g.key" :class="{selected:chosen.has(g.key)}">
+          <SubscriptionMovieCard variant="compact" :item="{id:g.code, title:g.title,date:g.date?.slice(0,10)||'—'}" :show-actors="false"
+            :cover-url="g.pending?'':'/api/library/cover/'+g.cover.key" :cover-placeholder="g.pending?'播放版已移除':'暂无封面'" @detail="openDetails(g)">
+            <template #actions>
+              <BaseButton size="sm" @click="openDetails(g)">查看详情</BaseButton>
+              <BaseButton v-if="g.duplicate" size="sm" variant="primary" @click="showVersions(g)">对比版本</BaseButton>
+            </template>
+            <template #status>
+              <div class="tools brief-tags">
+                <span class="chip" v-for="tag in features(g.cover).slice(0,3)" :key="tag">{{ tag }}</span>
+              </div>
+              <div class="tools tile-status">
+                <strong :class="g.attention?'warn':g.duplicate?'amber':'green'">{{ decisions[g.key]?.length?'待回收 '+decisions[g.key].length+' 版':g.status }}</strong>
+                <span v-if="!g.pending">{{ size(g.bytes) }}</span>
+              </div>
+            </template>
+          </SubscriptionMovieCard>
+          <label class="tile-check"><input type="checkbox" :aria-label="'选择 '+g.code" :checked="chosen.has(g.key)" @change="toggle(g)"/></label>
+          <button v-if="g.duplicate" class="number" @click="showVersions(g)">{{ g.files.length }} 版本</button>
+        </article>
+      </div>
+    </template>
+    <div v-else class="hub-records">
+      <p class="muted" v-if="tab==='trash'">回收不会立即释放空间。满 7 天后可手动彻底删除。恢复种子后保持停止。</p>
+      <p class="muted" v-if="tab==='blocks'">已按番号限制新订阅、自动下载与洗版。解除限制不会立即发起下载。</p>
+      <article v-for="(r,i) in visible" :key="r.key||i" class="record tools">
+        <div class="grow">
+          <strong>{{ tab==='events'?(events[r.action]||r.action)+' · '+(prefs[r.label]||r.label):r.av||r.path }}</strong>
+          <p>{{ date(r.at||r.created) }} {{ r.automatic?'· Jellyfin 自动回收':'' }} {{ r.seed||r.hash?'· 涉及种子':'' }}</p>
+          <p v-if="r.path">{{ r.path }}</p>
+          <template v-if="tab==='trash'">
+            <p>{{ r.state==='recycled'?date(r.purge_at)+' 后可彻底删除':'操作未完成，请复核' }} {{ r.missing?'· 外部已移除播放版':'' }}</p>
+            <details><summary>{{ r.files.length }} 个文件</summary><p v-for="f in r.files" :key="f.path">{{ f.role }} · {{ size(f.size) }} · {{ f.path }}</p></details>
           </template>
         </div>
-        <template v-if="tab === 'trash'">
-          <BaseButton v-if="r.state !== 'purging'" :disabled="!!busy" @click="manage('restore', r, '按原路径恢复清单中的文件和相关订阅，并尝试恢复原种？')">恢复</BaseButton>
-          <BaseButton v-if="['recycled','purging'].includes(r.state)" variant="danger" :disabled="!!busy || data.at < r.purge_at" @click="manage('purge', r, '彻底删除回收文件和种子备份，无法撤销。确认继续？')">彻底删除</BaseButton>
+        <template v-if="tab==='trash'">
+          <BaseButton v-if="r.state!=='purging'" :disabled="!!busy" @click="manage('restore',r,'按原路径恢复文件、订阅和种子？')">恢复</BaseButton>
+          <BaseButton variant="danger" :disabled="!!busy || !['recycled','purging'].includes(r.state) || now<r.purge_at" @click="manage('purge',r,'彻底删除回收文件和种子备份？此操作无法撤销。')">彻底删除</BaseButton>
         </template>
-        <BaseButton v-else :disabled="!!busy" @click="manage('unblock', r, '解除 ' + r.av + ' 的下载限制？')">解除</BaseButton>
+        <BaseButton v-if="tab==='blocks'" @click="manage('unblock',r,'解除下载限制？')">解除限制</BaseButton>
       </article>
-    </template>
-    <footer class="bar">
-      <span class="flexible">{{ matches.length }} 项</span>
-      <BaseButton :disabled="page <= 1" @click="page--">上一页</BaseButton>{{ page }} / {{ pages }}
-      <BaseButton :disabled="page >= pages" @click="page++">下一页</BaseButton>
-    </footer>
-    <dialog ref="dialog" @cancel="busy && $event.preventDefault()" aria-label="核对清理清单">
-      <header><h2>{{ review.token ? '核对清理清单' : '清理结果' }}</h2>
-        <p v-if="review.token">将回收 {{ review.items.length }} 项。种子先备份再移除，订阅和不再下载规则以清单为准。硬链接仍可能占用空间。</p>
-        <p v-else>已回收 {{ review.done?.length }} 项 {{ review.warning }}</p>
-        <p v-if="review.skipped?.length">跳过 {{ review.skipped.length }} 项</p>
-      </header>
-      <div class="sheet">
-        <p v-for="s in review.skipped" :key="s.path" class="warn">{{ s.reason }} · {{ s.path }}</p>
-        <section v-for="i in review.items" :key="i.path">
-          <strong>{{ i.av || i.path }} · {{ i.files.length }} 个文件</strong>
-          <p v-if="i.hash">移除 qB 种子 {{ i.hash }}</p>
-          <p v-if="i.unsubscribe || i.block">{{ i.unsubscribe ? '取消对应订阅' : '' }} {{ i.block ? '加入不再下载' : '' }}</p>
-          <p v-if="i.missing">Jellyfin 已删除的播放版无法恢复</p>
-          <p v-for="f in i.files" :key="f.path">{{ f.role }} · {{ size(f.size) }} {{ f.links > 1 ? ' · 硬链接 ' + f.links : '' }} · {{ f.path }}</p>
-        </section>
+    </div>
+    <div class="tools hub-end" v-if="pages>1"><BaseButton :disabled="page===1" @click="jump(-1)">上一页</BaseButton>{{ page }} / {{ pages }}<BaseButton :disabled="page>=pages" @click="jump(1)">下一页</BaseButton></div>
+    <aside v-if="tab==='media' && chosen.size" class="tray" aria-label="批量操作">
+      <div class="tools" aria-live="polite">
+        <strong>已选 {{ chosen.size }} 部</strong><span>涉及 {{ selectedFiles }} 份</span>
+        <span v-if="hidden" class="amber">筛选外 {{ hidden }} 部</span>
+        <span v-if="plannedCount" class="green">保留 {{ plannedCount-dropRows.length }} 版</span>
+        <span v-if="dropRows.length" class="amber">待回收 {{ dropRows.length }} 版 · {{ size(dropBytes) }}</span>
+        <span class="grow"></span><button @click="change('selected')">查看已选</button><button @click="clear">清空选择</button>
       </div>
-      <footer class="bar">
-        <span class="flexible">{{ busy || failure }}</span>
-        <BaseButton :disabled="!!busy" @click="dialog.close()">关闭</BaseButton>
-        <BaseButton v-if="review.token && review.items.length" variant="danger" :disabled="!!busy" @click="commit">确认回收 {{ review.items.length }} 项</BaseButton>
-      </footer>
+      <div class="tools actions">
+        <BaseButton size="sm" :disabled="!!busy" @click="act('subtitle')">生成字幕</BaseButton>
+        <BaseButton size="sm" :disabled="!!busy" @click="act('block')">不再下载</BaseButton>
+        <BaseButton v-if="selected.some(g=>g.duplicate)" size="sm" @click="suggestSelected">整理已选重复版本</BaseButton>
+        <span class="grow"></span>
+        <BaseButton :disabled="!!busy" @click="act(selected.every(g=>g.pending)?'all':'playback')">清理影片 <ChevronRight :size="15"/></BaseButton>
+        <BaseButton v-if="dropRows.length" :disabled="!!busy" variant="primary" @click="act('duplicates')">预览回收 {{ dropRows.length }} 份</BaseButton>
+      </div>
+    </aside>
+    <dialog class="library-dialog" ref="detailBox" @close="detail=null" aria-label="影片详情">
+      <template v-if="detail">
+        <header><h2>{{ detail.code }} · {{ detail.status }}</h2><button aria-label="关闭详情" @click="detailBox.close()"><X :size="20"/></button></header>
+        <main>
+          <h3>{{ detail.title }}</h3>
+          <section v-for="f in detail.files" :key="f.key" class="record">
+            <strong>{{ filename(f.path) }} · {{ size(f.size) }}</strong><p>{{ f.path }}</p>
+            <p>{{ features(f).join(' · ') }}</p>
+            <p v-if="f.binding">{{ f.binding }} · {{ f.reason || '已关联' }}</p>
+            <p v-if="f.original">独立原片 · {{ f.original }}</p>
+            <p v-if="f.history && f.history!==f.original">历史输入（仅供核对） · {{ f.history }}</p>
+            <p v-if="f.hash">qB · {{ f.hash }}</p>
+            <p v-if="f.sha256">SHA-256 · {{ f.sha256 }}</p>
+            <p v-for="p in f.links" :key="p">同一文件 · {{ p }}</p>
+            <BaseButton v-if="f.pending" @click="manage('dismiss',f,'忽略此次记录，保留原片和种子？')">忽略并保留</BaseButton>
+          </section>
+        </main>
+        <footer>
+          <BaseButton v-if="detail.cover.av" @click="openMaintenance(detail.cover.av)">入库核对与副本</BaseButton>
+          <BaseButton v-if="detail.duplicate" @click="showVersions(detail)">版本对比</BaseButton>
+          <BaseButton variant="primary" @click="toggle(detail);detailBox.close()">{{ chosen.has(detail.key)?'取消选择':'选择影片' }}</BaseButton>
+        </footer>
+      </template>
     </dialog>
+    <LibraryAction v-if="action" v-bind="action" @close="action=null" @changed="changed"/>
+    <LibrarySettings v-if="settingsOpen" :data="data" :scan="scan" @close="settingsOpen=false" @refresh="reloadSettings"/>
+    <MaintenanceReview v-if="maintenance!==null" :initial-search="maintenance" @close="maintenance=null" @refresh="refresh(true)"/>
   </section>
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
-import { Check, ImageOff, RefreshCw, Search } from '@lucide/vue'
-import { api, postJson } from '../lib/api'
-
-const tabs = { all: '全部影片', duplicates: '重复版本', pending: 'Jellyfin 待清理', trash: '回收站', blocks: '不再下载' }
-const tab = ref('all'), data = ref({ items: [], blocks: [], trash: [] }), query = ref(''), filter = ref(''), order = ref('date')
-const busy = ref(''), failure = ref(''), notice = ref(''), page = ref(1), chosen = ref(new Set())
-const block = ref(false), mode = ref('playback'), dialog = ref(null), review = ref({})
-const media = computed(() => !['trash','blocks'].includes(tab.value))
-const groups = computed(() => {
-  const all = data.value.items.filter(c => !c.pending)
-  return { all, duplicates: all.filter(c => c.versions > 1), pending: data.value.items.filter(c => c.pending),
-    trash: data.value.trash, blocks: data.value.blocks }
+import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick, defineAsyncComponent, shallowRef } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Settings2, RefreshCw, ScanSearch, FolderOpen, ChevronDown, ChevronLeft, ChevronRight, Search, X, WandSparkles, LayoutGrid, Columns2, Film, Layers3, Files, CircleAlert } from '@lucide/vue'
+import { BaseButton, PageHeader, NoticeBanner } from '../components/ui'
+import SubscriptionMovieCard from '../components/SubscriptionMovieCard.vue'
+import LibraryAction from '../components/LibraryAction.vue'
+import LibrarySettings from '../components/LibrarySettings.vue'
+import LibraryVersions from '../components/LibraryVersions.vue'
+import { prefs,kinds,events,size,date,filename,features,workList,byStatus,suggestion,targets } from '../lib/library.mjs'
+import { api,postJson } from '../lib/api'
+const MaintenanceReview=defineAsyncComponent(()=>import('../components/MaintenanceReview.vue'))
+const route=useRoute(), router=useRouter()
+const tabs={media:'影片管理',trash:'回收站',blocks:'不再下载',events:'操作记录'}
+const scopes={all:'全部影片',duplicates:'重复版本',attention:'待处理',selected:'已选择'}
+const filters={...kinds,pending:'播放版已移除',conflict:'关联待核对',empty:'空文件',local:'仅本地文件',remembered:'已保留多版',scan:'本地扫描',changed:'本次新增或变更',seeding:'做种路径',hardlink:'硬链接',history:'有转码记录',original:'已关联独立原片',standard:'标准库',watched:'已看',unseen:'未看',favorite:'收藏',nosub:'未识别字幕',busy:'任务占用'}
+const tab=ref('media'), scope=ref(route.query.view==='duplicates'?'duplicates':'all'), compare=ref(scope.value==='duplicates')
+const query=ref(''), recordQuery=ref(''), filter=ref(''), codec=ref(''), folder=ref(''), order=ref(compare.value?'code':'date')
+const page=ref(1), ready=ref(false), failure=ref(''), notice=ref(''), busy=ref(''), now=ref(Date.now()/1000)
+const data=shallowRef({items:[],blocks:[],trash:[],events:[],remembered:[],notes:[],coverage:{}})
+const scan=shallowRef({selected_scan_dirs:[],selectable_scan_dirs:[],playback_dirs:[]})
+const settingsOpen=ref(false), detailBox=ref(null),detail=shallowRef(null),maintenance=ref(null),action=shallowRef(null)
+const chosen=ref(new Set()), decisions=ref({}), advice=ref({})
+const works=computed(()=>workList(data.value,scan.value))
+const records=computed(()=>({trash:data.value.trash,blocks:data.value.blocks,events:data.value.events}))
+const selected=computed(()=>works.value.filter(g=>chosen.value.has(g.key)))
+const selectedFiles=computed(()=>selected.value.reduce((s,g)=>s+g.files.length,0))
+const plannedCount=computed(()=>selected.value.reduce((s,g)=>s+(decisions.value[g.key]?g.files.length:0),0))
+const dropRows=computed(()=>targets(selected.value,'duplicates',decisions.value))
+const dropBytes=computed(()=>dropRows.value.reduce((s,f)=>s+f.size,0))
+const hidden=computed(()=>chosen.value.size-filtered.value.filter(g=>chosen.value.has(g.key)).length)
+const validKeeps=computed(()=>data.value.remembered.filter(r=>r.valid).length)
+const counts=computed(()=>({all:works.value.length,duplicates:works.value.filter(g=>g.duplicate&&!g.remembered).length,attention:works.value.filter(g=>g.attention).length,selected:chosen.value.size}))
+const kindCounts=computed(()=>Object.fromEntries(Object.keys(kinds).map(k=>[k,works.value.filter(g=>!g.remembered&&g.kinds.includes(k)).length])))
+const metrics=computed(()=>[
+  {name:'扫描视频',value:scan.value.total_files || 0,unit:'份',view:'all',filter:'scan',icon:Film},
+  {name:'重复分组',value:counts.value.duplicates,unit:'组',view:'duplicates',icon:Layers3},
+  {name:'完全重复',value:kindCounts.value.exact,unit:'组',view:'duplicates',filter:'exact',tone:'amber',icon:Files},
+  {name:'待处理',value:counts.value.attention,unit:'部',view:'attention',tone:'accent',icon:CircleAlert}
+])
+const codecs=computed(()=>[...new Set(data.value.items.map(f=>f.codec?.toUpperCase()).filter(Boolean))].sort())
+const folders=computed(()=>[...new Set([...scan.value.selected_scan_dirs,...scan.value.playback_dirs])])
+const sameDirs=(a,b)=>a.length===b.length&&a.every(d=>b.includes(d))
+const scopeLabel=computed(()=>!scan.value.selected_scan_dirs.length?'选择扫描目录':(sameDirs(scan.value.selected_scan_dirs,scan.value.playback_dirs)?'全部播放库':'自定义范围')+' · '+scan.value.selected_scan_dirs.length+' 个目录')
+const scopeDirty=computed(()=>!sameDirs(scan.value.selected_scan_dirs,scan.value.scanned_dirs||[]))
+const running=computed(()=>scan.value.status==='running')
+const filtered=computed(()=>{
+  if(tab.value!=='media')return records.value[tab.value].filter(r=>!recordQuery.value||[r.av,r.label,r.path,events[r.action]].join(' ').toLowerCase().includes(recordQuery.value.toLowerCase()))
+  const rows=works.value.filter(g=>{
+    if(scope.value==='selected'&&!chosen.value.has(g.key))return false
+    if(scope.value==='duplicates'&&g.remembered&&filter.value!=='remembered')return false
+    if(scope.value==='duplicates'&&!g.duplicate || scope.value==='attention'&&!g.attention)return false
+    if(!byStatus(g,filter.value)||!g.text.includes(query.value.toLowerCase()))return false
+    return g.files.some(f=>(!codec.value||f.codec?.toUpperCase()===codec.value)&&(!folder.value||[f.path,...f.links].some(p=>p.startsWith(folder.value+'/')||p.startsWith(folder.value+'\\'))))
+  })
+  return rows.sort((a,b)=>(order.value==='size'?b.bytes-a.bytes:order.value==='count'?b.files.length-a.files.length:order.value==='date'?b.date.localeCompare(a.date):0)||a.code.localeCompare(b.code))
 })
-const counts = computed(() => Object.fromEntries(Object.entries(groups.value).map(([k,v]) => [k,v.length])))
-const matches = computed(() => {
-  const q = query.value.toLowerCase()
-  const items = groups.value[tab.value].filter(c => {
-    if (q && ![c.av,c.path,c.name].join(' ').toLowerCase().includes(q)) return false
-    if (filter.value === 'av1') return c.codec === 'av1'
-    if (filter.value === 'selected') return chosen.value.has(c.key)
-    if (filter.value === 'unseen') return c.ids.length && !c.watched
-    return !filter.value || c[filter.value]
-  })
-  if (!media.value) return items
-  return items.sort((a,b) => order.value === 'size' ? b.size-a.size : order.value === 'av' ?
-    a.group.localeCompare(b.group) || b.size-a.size : b.date.localeCompare(a.date))
-})
-const visible = computed(() => matches.value.slice((page.value-1)*40, page.value*40))
-const pages = computed(() => Math.max(1,Math.ceil(matches.value.length / 40)))
-const empty = computed(() => query.value || filter.value ? '没有符合条件的记录' :
-  ({ all: '请先同步 Jellyfin 或在重复视频中扫描播放库', duplicates: '未发现重复版本', pending: '没有待核对的删除记录', trash: '回收站为空', blocks: '尚未限制下载' })[tab.value])
-watch([filter,query,order], () => { page.value = 1 })
-watch(pages, n => { page.value = Math.min(n, page.value) })
-const size = n => n ? (n >= 1073741824 ? (n/1073741824).toFixed(2)+' GB' : Math.ceil(n/1024/1024)+' MB') : ''
-const date = t => new Date(t*1000).toLocaleString()
-function choose(items) { for (const c of items) chosen.value.add(c.key) }
-function toggle(c) { if (!chosen.value.delete(c.key)) chosen.value.add(c.key) }
-function change(key) {
-  if (busy.value) return
-  tab.value = key
+const limit=computed(()=>tab.value!=='media'||compare.value?20:40)
+const unit=computed(()=>tab.value!=='media'?'条':scope.value==='duplicates'?'组':'部')
+const pages=computed(()=>Math.max(1,Math.ceil(filtered.value.length/limit.value)))
+const offset=computed(()=>(page.value-1)*limit.value)
+const visible=computed(()=>filtered.value.slice(offset.value,offset.value+limit.value))
+const empty=computed(()=>tab.value!=='media'?'暂无符合条件的记录':!ready.value?'正在读取媒体库…':!works.value.length?'选择扫描目录或同步 Jellyfin 后，在此查看影片。':scope.value==='selected'?'尚未选择影片':scope.value==='attention'?'没有符合条件的待处理影片':'没有符合条件的影片')
+watch([tab,query,recordQuery,filter,codec,folder,order,compare],()=>{page.value=1},{flush:'sync'})
+watch(tab,()=>{recordQuery.value='';notice.value=''})
+watch(pages,n=>{page.value=Math.min(page.value,n)})
+watch(()=>route.query.view,v=>{if(v==='duplicates'&&scope.value!=='duplicates')change('duplicates');else if(!v&&scope.value==='duplicates')change('all')})
+function jump(step){page.value+=step;document.querySelector('.hub-pages')?.scrollIntoView({block:'start'})}
+function change(id,status=''){
+  tab.value='media'
+  scope.value=id
+  filter.value=status
+  query.value=codec.value=folder.value=''
+  if(id!=='selected')compare.value=id==='duplicates'
+  order.value=compare.value?'code':'date'
+  page.value=1
+  if((id==='duplicates')!== (route.query.view==='duplicates'))router.replace({path:'/library',query:id==='duplicates'?{view:id}:{}})
+}
+function choose(rows){for(const g of rows)chosen.value.add(g.key)}
+function toggle(g){
+  if(chosen.value.delete(g.key)){delete decisions.value[g.key];delete advice.value[g.key]}
+  else chosen.value.add(g.key)
+}
+function clear(){
   chosen.value.clear()
-  query.value = filter.value = notice.value = ''
-  order.value = key === 'duplicates' ? 'av' : 'date'
-  page.value = 1
-  mode.value = key === 'pending' ? 'all' : 'playback'
-  block.value = false
+  decisions.value={}
+  advice.value={}
+  notice.value=''
+  if(scope.value==='selected')change('all')
 }
-async function run(label, action) {
-  if (busy.value) return
-  failure.value = ''
-  busy.value = label
-  try { await action() } catch (e) { failure.value = e.message }
-  finally { busy.value = '' }
+function setDecision(g,drop){
+  choose([g])
+  decisions.value[g.key]=drop
+  delete advice.value[g.key]
 }
-async function reload(refresh) {
-  data.value = await api('/api/library' + (refresh ? '?refresh=true' : ''))
-  chosen.value.clear()
+function suggest(){
+  const rows=filtered.value.filter(g=>g.duplicate&&!g.remembered)
+  let changed=0,marked=0
+  for(const g of rows){
+    if(decisions.value[g.key])continue
+    const rec=suggestion(g,data.value.preference)
+    advice.value[g.key]=rec.message
+    if(rec.drop.length){
+      decisions.value[g.key]=rec.drop
+      choose([g])
+      changed++
+      marked+=rec.drop.length
+    }
+  }
+  compare.value=true
+  notice.value='已核对当前筛选的 '+rows.length+' 组，新增建议 '+changed+' 组、待回收 '+marked+' 份。已保留手动选择，尚未移动任何文件。'
 }
-function load(refresh) { return run('正在读取媒体和做种记录…', () => reload(refresh)) }
-function setAutomatic() {
-  const enabled = !data.value.automatic
-  if (enabled && !window.confirm('确认启用自动回收？\n仅处理此后跟踪到的唯一关联。播放文件消失且 Jellyfin 条目持续不存在时，会备份并移除 qB 种子，将原片移入回收站。移动文件或在其他应用删除也可能触发。\n保留订阅、工作副本和配套文件。历史待清理记录仍需手动确认。')) return
-  return run('正在保存删除联动设置…', async () => {
-    const result = await postJson('/api/library/automatic', { enabled, confirm:true })
-    data.value.automatic = result.automatic
-    notice.value = enabled ? '已启用，将从本次同步开始跟踪。' : '自动回收已关闭。'
-    await reload(true)
+function suggestSelected(){
+  change('selected')
+  compare.value=true
+  suggest()
+  notice.value=notice.value.replace('当前筛选','已选择')
+}
+function openDetails(g){detail.value=g;detailBox.value.showModal()}
+function openMaintenance(av){detailBox.value?.close();maintenance.value=av}
+function showVersions(g){
+  detailBox.value?.close()
+  change('duplicates')
+  query.value=g.code
+  const index=filtered.value.findIndex(r=>r.key===g.key)
+  if(index>=0)page.value=Math.floor(index/limit.value)+1
+  nextTick(()=>document.querySelector('.hub-pages')?.scrollIntoView({block:'start'}))
+}
+function act(initial){
+  if(!selected.value.length||busy.value)return
+  action.value={initial,groups:[...selected.value],hidden:hidden.value,decisions:{...decisions.value}}
+}
+async function run(label,fn){
+  if(busy.value)return
+  failure.value=notice.value=''
+  busy.value=label
+  try{await fn()}catch(e){failure.value=e.message}finally{busy.value=''}
+}
+function remember(g){
+  if(!confirm(g.remembered?'移出保留名单并重新参与整理？':'保留 '+g.code+' 的全部版本，并记住本次选择？文件变化后将重新核对。'))return
+  return run('正在保存保留名单…',async()=>{
+    await postJson('/api/library/organize',{action:g.remembered?'forget':'remember',keys:[g.key],versions:{[g.key]:g.version},confirm:true})
+    if(chosen.value.has(g.key))toggle(g)
+    await load(false)
   })
 }
-function preview() {
-  return run('正在核对路径、任务和种子…', async () => {
-    review.value = await postJson('/api/library/preview', { keys: [...chosen.value], mode: mode.value, block: block.value })
-    dialog.value.showModal()
+function manage(op,row,message){
+  if(!confirm(message+'\n'+(row.path||row.av)))return
+  return run('正在核实记录…',async()=>{
+    const r=await postJson('/api/library/manage',{action:op,key:row.key||row.av,origin:row.origin,confirm:true})
+    detailBox.value?.close()
+    await load(false)
+    notice.value=r.warning||'操作完成'
   })
 }
-function commit() {
-  return run('正在逐项复核并回收，请勿重复操作…', async () => {
-    review.value = await postJson('/api/library/commit', { token: review.value.token, confirm: true })
-    await reload(true)
+let timer,clock,disposed=false
+function poll(){
+  clearTimeout(timer)
+  if(!running.value||disposed)return
+  timer=setTimeout(async()=>{
+    if(busy.value)return poll()
+    try{
+      scan.value=await api('/api/scan?compact=true')
+      if(!running.value)await refresh(false)
+    }catch(e){failure.value=e.message}
+    poll()
+  },2800)
+}
+async function load(refresh){
+  const prior=new Map(works.value.map(g=>[g.key,g.version]))
+  const [s,d]=await Promise.all([api('/api/scan?compact=true'),api('/api/library'+(refresh?'?refresh=true':''))])
+  scan.value=s
+  data.value=d
+  const current=new Map(works.value.map(g=>[g.key,g.version]))
+  let removed=0
+  for(const key of chosen.value){
+    if(!current.has(key)||prior.get(key)!==current.get(key)){
+      toggle({key});removed++
+    }
+  }
+  if(removed)notice.value=removed+' 部影片发生变化，已取消对应选择。'
+  ready.value=true
+  poll()
+}
+function refresh(force=false){return run('正在同步扫描结果、播放库和种子…',()=>load(force))}
+function reloadSettings(message){return run('正在更新设置…',async()=>{await load(false);notice.value=message||''})}
+function changed(message,reload){
+  clear()
+  return run('正在更新媒体库…',async()=>{await load(reload);notice.value=message})
+}
+function runScan(mode){
+  if(!scan.value.selected_scan_dirs.length){settingsOpen.value=true;return}
+  return run('正在启动扫描…',async()=>{
+    const body=new FormData()
+    body.set('mode',mode)
+    scan.value.selected_scan_dirs.forEach(p=>body.append('paths',p))
+    await api('/api/scan/run',{method:'POST',body})
+    scan.value={...scan.value,status:'running',processed_files:0,scan_total_files:0,progress:0,current_path:''}
+    poll()
   })
 }
-function manage(action, r, prompt) {
-  if (!window.confirm([prompt, r.path].filter(Boolean).join('\n'))) return
-  return run('正在处理…', async () => {
-    const result = await postJson('/api/library/manage', { action, key:r.key || r.av, origin:r.origin, confirm:true })
-    notice.value = result.warning || '操作完成'
-    await reload(false)
-  })
+function cancelScan(){
+  if(!confirm('终止本次扫描并保留上一次结果？'))return
+  return run('正在终止扫描…',async()=>{await api('/api/scan/cancel',{method:'POST'});await load(false)})
 }
-onMounted(async () => {
-  const params = new URLSearchParams(window.location.search)
-  await load(params.has('scan'))
-  if (params.has('scan') && sessionStorage.reviewPaths) {
-    const paths = new Set(JSON.parse(sessionStorage.reviewPaths))
-    choose(groups.value.all.filter(c => paths.has(c.path)))
-    filter.value = 'selected'
-    notice.value = '已带入扫描选择 ' + chosen.value.size + ' / ' + paths.size + ' 项。请核对清理范围。'
-    sessionStorage.removeItem('reviewPaths')
-  } else if (params.has('item')) {
-    choose(groups.value.all.filter(c => c.ids.includes(params.get('item'))))
-    filter.value = 'selected'
+onMounted(async()=>{
+  clock=setInterval(()=>{now.value=Date.now()/1000},30000)
+  await refresh(false)
+  if(route.query.item){
+    choose(works.value.filter(g=>g.files.some(f=>f.ids.includes(route.query.item))))
+    change('selected')
+  }else if(route.query.scan&&sessionStorage.reviewPaths){
+    try{
+      const paths=new Set(JSON.parse(sessionStorage.reviewPaths))
+      choose(works.value.filter(g=>g.files.some(f=>paths.has(f.path))))
+      change('selected')
+    }finally{sessionStorage.removeItem('reviewPaths')}
   }
 })
+onBeforeUnmount(()=>{disposed=true;clearTimeout(timer);clearInterval(clock)})
 </script>
 
-<style scoped>
-.sync { background:var(--mm-surface); padding:14px 16px; border-radius:var(--mm-radius-md); }
-.sync p { color:var(--mm-muted); font-size:13px; margin-top:4px; }
-.auto-switch { display:flex; gap:9px; align-items:center; font-size:13px; }
-.auto-switch i { flex:none; background:var(--mm-muted); width:36px; height:21px; padding:3px; border-radius:16px; }
-.auto-switch i::before { content:""; display:block; width:15px; height:15px; border-radius:50%; background:white; }
-.auto-switch[aria-checked=true] i { background:var(--mm-primary); }
-.auto-switch[aria-checked=true] i::before { transform:translateX(15px); }
-.library { display:grid; gap:18px; min-width:0; font-size:14px; color:var(--mm-text); }
-.bar { display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
-.flexible { flex:1; min-width:120px; overflow-wrap:anywhere; }
-h1,h2 { font-size:24px; font-weight:700; }
-p,.line,summary { font-size:13px; line-height:1.6; color:var(--mm-muted); overflow-wrap:anywhere; }
-a,details button,.actions>button:not([class]) { color:var(--mm-primary); }
-button,summary { cursor:pointer; }
-button:disabled { opacity:.55; cursor:default; }
-.tabs { border-bottom:1px solid var(--mm-border); gap:22px; }
-.tabs button { padding:10px 0; font-weight:600; border-bottom:3px solid transparent; }
-.tabs [aria-pressed=true] { color:var(--mm-primary); border-color:currentColor; }
-.tabs b { margin-left:5px; font-size:12px; }
-select,.search,.record,article { background:var(--mm-card-bg); border:1px solid var(--mm-border); border-radius:var(--mm-radius-md); }
-select,.search { padding:9px 13px; border-radius:var(--mm-radius-sm); }
-.search { display:flex; align-items:center; gap:8px; }
-.search input { width:100%; min-width:0; outline:none; }
-.search:focus-within { border-color:var(--mm-primary); }
-.actions,.info { padding:12px; background:var(--mm-surface); border-radius:var(--mm-radius-md); }
-.actions { position:sticky; top:8px; z-index:2; box-shadow:var(--mm-shadow-soft); }
-input { accent-color:var(--mm-primary); }
-.gallery { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,204px),1fr)); gap:16px; align-items:start; }
-.gallery article { overflow:hidden; min-width:0; }
-.selected { box-shadow:0 0 0 2px var(--mm-primary); background:var(--mm-primary-soft); }
-.pick { display:block; text-align:left; width:100%; }
-.art { position:relative; aspect-ratio:1.48; background:var(--mm-image-bg); display:grid; place-items:center; color:var(--mm-muted); }
-.art img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
-.mark,.watched,.versions { position:absolute; color:white; background:#14141acc; border-radius:6px; padding:3px 6px; font-size:12px; }
-.mark { display:grid; place-items:center; left:9px; top:9px; width:23px; height:23px; padding:0; border:2px solid white; }
-.selected .mark { background:var(--mm-primary); }
-.watched { top:9px; right:9px; }
-.versions { bottom:9px; right:9px; }
-.pick strong,.line,details { display:block; padding:0 12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
-.pick strong { margin:10px 0 3px; }
-details { white-space:normal; padding:9px 12px; }
-details button { display:block; padding-top:6px; }
-.record { padding:14px; }
-.empty { text-align:center; padding:36px; color:var(--mm-muted); }
-dialog { margin:auto; color:var(--mm-text); background:var(--mm-card-bg); width:min(760px,94vw); border-radius:16px; padding:22px; }
-dialog[open] { display:grid; gap:18px; max-height:86vh; grid-template-rows:auto 1fr auto; }
-dialog::backdrop { background:var(--mm-overlay-bg); }
-.sheet { min-height:0; overflow:auto; }
-.sheet section,.sheet .warn { padding:12px 0; border-bottom:1px solid var(--mm-border); }
-.warn { color:var(--mm-danger); }
-@media(max-width:650px) {
-  .library > header p { display:none; }
-  .library > header a { display:none; }
-  .bar { gap:8px; }
-  .tabs { gap:15px; flex-wrap:nowrap; overflow-x:auto; white-space:nowrap; }
-  .tabs button { padding:5px 0; }
-  h1 { font-size:20px; }
-  .actions { position:static; padding:8px; }
-  .actions strong { min-width:60px; font-size:12px; }
-  .actions select { flex:1; max-width:100%; }
-  select,.search { font-size:12px; padding:6px; }
-  .search { min-width:100%; }
-  .gallery { grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }
-  .library { gap:12px; }
-}
-</style>
+<style src="../styles/media-library.css"></style>

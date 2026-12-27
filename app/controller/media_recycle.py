@@ -111,6 +111,8 @@ class Recycle:
             yield self.read(path.stem)
 
     def save(self, row, state):
+        if state in {"recycled", "restored", "purged", "review"}:
+            row.setdefault("events", []).append(dict(at=time.time(), state=state))
         row.update(state=state)
         save_json(self.dir / (row["key"] + ".json"), row)
 

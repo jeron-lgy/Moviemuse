@@ -16,6 +16,7 @@ MovieMuse 是一个面向 NAS / Unraid 媒体库的整理控制台，重点解�
 ## 实现功能
 - [x] 扫描 NAS 媒体目录，按番号/标题识别重复视频和不同版本。
 - [x] [封面选片与回收站](docs/releases/v3.2.2.md)支持跨页清理、Jellyfin 删除核对、关联种子备份和不再下载。
+- [x] [统一媒体库](docs/releases/v3.2.4.md)支持封面选片、版本对比、跨页批量操作和回收预览。
 - [x] [重复分组与 Jellyfin 删除联动](docs/releases/v3.2.3.md)支持原片关联、整文件比对和可选的自动回收。
 - [x] 管理番号订阅、下载状态、洗版任务和后处理队列。
 - [x] 把字幕任务发送到 Windows GPU 主机，用 Whisper / faster-whisper 生成字幕。

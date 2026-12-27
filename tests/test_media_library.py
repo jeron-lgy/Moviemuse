@@ -437,6 +437,78 @@ class LibraryTests(unittest.TestCase):
             self.assertEqual(data["items"][0]["history"],str(self.source))
             self.assertFalse(data["items"][0]["original"])
 
+    def duplicates(self):
+        folder = self.root / "study3"
+        folder.mkdir(exist_ok=True)
+        self.original = folder / "ABF-123.mp4"
+        self.extra = folder / "ABF-123-4K.mp4"
+        for path in (self.original, self.extra):
+            path.write_bytes(b"synthetic")
+        from app.controller import media_library
+        media_library.scan_cache.snapshot.return_value.result = scan_libraries([folder])
+        rows = [c for c in self.library.listing(True)["items"] if c["work"] and c["versions"] == 2]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len({c["work"] for c in rows}),1)
+        self.work_key = rows[0]["work"]
+        self.versions = {self.work_key:rows[0]["version"]}
+        self.extra_key = next(r["key"] for r in rows if r["path"] == str(self.extra))
+        self.request_payload = dict(keys=[self.extra_key], mode="duplicates", versions=self.versions)
+        return rows
+
+    def test_duplicate_guard_keeps_survivor_and_tracks_restore(self):
+        rows = self.duplicates()
+        bad = self.library.preview(dict(self.request_payload, keys=[r["key"] for r in rows]))
+        self.assertEqual(len(bad["skipped"]), 2)
+        self.assertFalse(bad["items"])
+        plan = self.library.preview(self.request_payload)
+        self.assertEqual([r["path"] for r in plan["items"]], [str(self.extra)])
+        key, = self.apply(plan)["done"]
+        self.assertTrue(self.original.exists())
+        self.assertFalse(self.extra.exists())
+        self.assertTrue(self.seeds)
+        self.manage("restore",key)
+        self.assertTrue(self.extra.exists())
+        self.assertEqual([e["action"] for e in self.library.listing()["events"]],["restored","recycled"])
+
+    def test_lost_survivor_aborts_duplicate_commit(self):
+        self.duplicates()
+        plan = self.library.preview(self.request_payload)
+        self.original.unlink()
+        self.assertTrue(self.apply(plan)["skipped"])
+        self.assertTrue(self.extra.exists())
+
+    def test_preserved_versions_require_confirmation_and_expire(self):
+        self.duplicates()
+        req = dict(keys=[self.work_key], action="remember", versions=self.versions)
+        plan = self.library.preview(self.request_payload)
+        with self.assertRaises(HTTPException):
+            self.library.organize(req)
+        self.library.organize(dict(req,confirm=True))
+        self.assertTrue(self.library.listing()["remembered"][0]["valid"])
+        self.assertTrue(self.apply(plan)["skipped"])
+        self.assertTrue(self.library.preview(self.request_payload)["skipped"])
+        self.extra.write_bytes(b"other version")
+        self.assertFalse(self.library.listing(True)["remembered"][0]["valid"])
+        self.assertTrue(self.library.preview(self.request_payload)["skipped"])
+        self.library.organize(dict(req,action="forget",confirm=True))
+        self.assertFalse(self.library.listing()["remembered"])
+
+    def test_library_preference_and_block_are_persisted_without_moving_files(self):
+        rows = self.duplicates()
+        self.library.organize(dict(action="preference", value="verified", confirm=True))
+        self.library.organize(dict(action="block",keys=[self.work_key,self.work_key],confirm=True))
+        result = self.library.listing()
+        self.assertEqual(result["preference"], "verified")
+        self.assertEqual([r["av"] for r in result["blocks"]], ["ABF-123"])
+        self.assertTrue(self.original.exists() and self.extra.exists())
+        keys = [r["key"] for r in rows]
+        self.assertEqual(len(self.library.subtitle_paths(dict(keys=keys+keys,confirm=True))),2)
+        self.extra.unlink()
+        with self.assertRaises(HTTPException):
+            self.library.subtitle_paths(dict(keys=keys,confirm=True))
+        self.assertFalse(any(method=="POST" for method,_ in self.logged))
+
+
     def test_returning_path_or_live_item_prevents_recycle(self):
         self.enable()
         self.target.unlink()

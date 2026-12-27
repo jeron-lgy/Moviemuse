@@ -14,7 +14,10 @@ import time
 
 
 def identity(s):
-    return (s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino)
+    # On Windows lstat and fstat may expose different meanings for st_ctime.
+    # Use the explicit creation time on both handles and paths.
+    change = getattr(s, "st_birthtime_ns", s.st_ctime_ns) if os.name == "nt" else s.st_ctime_ns
+    return (s.st_size, s.st_mtime_ns, change, s.st_dev, s.st_ino)
 
 
 def signature(path):

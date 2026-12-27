@@ -1,0 +1,36 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { workList, byStatus, suggestion, targets, tally } from '../src/lib/library.mjs'
+
+const file=(key,props={})=>({key,path:'/media/'+key,ids:[],name:key,av:'ABC-101',work:'abc',size:10,roles:[],links:[],kinds:['exact'],sha256:'same',...props})
+const group=(...items)=>workList({items}, {})[0]
+test('one cover per work, hard links are aliases',()=>{
+ const g=group(file('a'),file('b'),file('link',{physical:'/media/a'}))
+ assert.equal(g.files.length,2)
+ assert.ok(g.duplicate)
+ assert.ok(byStatus(g,'exact'))
+})
+test('only matching whole hashes, protect existing subtitles and viewing history',()=>{
+ const g=group(file('a',{subtitle:'中文字幕'}),file('b'),file('c',{sha256:'other'}),file('d',{watched:true}))
+ assert.deepEqual(suggestion(g,'subtitle').drop,['b'])
+ assert.deepEqual(suggestion({...g,remembered:true},'subtitle').drop,[])
+ assert.deepEqual(suggestion({...g,kinds:['parts','exact']},'subtitle').drop,[])
+ assert.deepEqual(suggestion({...g,kinds:['transcode','exact']},'subtitle').drop,[])
+})
+test('selection by itself is not an instruction to recycle',()=>{
+ const g=group(file('a'),file('b'))
+ assert.deepEqual(targets([g],'duplicates',{}),[])
+ assert.deepEqual(targets([g],'duplicates',{abc:['a']}).map(f=>f.key),['a'])
+ assert.equal(targets([g],'all',{}).length,2)
+ assert.equal(targets([g],'source',{}).length,0)
+})
+test('Jellyfin missing is a state with no playable input',()=>{
+ const g=group(file('a',{pending:true}))
+ assert.ok(byStatus(g,'pending')&&g.attention)
+ assert.equal(targets([g],'subtitle',{}).length,0)
+ assert.equal(targets([g],'playback',{}).length,0)
+})
+test('impact includes each file, seeds, copies and sidecars',()=>{
+ const items=[{files:[{role:'播放版',size:17},{role:'做种原片',size:55},{role:'配套文件',size:2}],hash:'one',unsubscribe:true}]
+ assert.deepEqual(tally(items),{play:1,raw:1,copies:0,side:1,seeds:1,subscriptions:1,blocks:0,bytes:74})
+})

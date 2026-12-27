@@ -35,7 +35,7 @@
             <ListChecks :size="15" />查看任务
           </BaseButton>
           <BaseButton as="RouterLink" to="/duplicates" size="sm">
-            <Copy :size="15" />重复视频
+            <Copy :size="15" />媒体库 · 重复版本
           </BaseButton>
           <BaseButton as="RouterLink" to="/system" size="sm">
             <Settings :size="15" />系统设置
@@ -356,7 +356,7 @@ async function refreshDashboard() {
 
 async function runScan() {
   if (!scanDirs.value.length) {
-    actionError.value = '没有可扫描目录，请先到重复视频页面选择扫描范围。'
+    actionError.value = '没有可扫描目录，请先到媒体库的整理设置选择扫描范围。'
     return
   }
   scanning.value = true

@@ -635,7 +635,7 @@ def create_app() -> FastAPI:
                 "standard": resident.enabled(), "production": bool(standard_queue)}
 
     console.register_dashboard(application)
-    MediaLibrary(controller_services).register(application, standard_queue)
+    MediaLibrary(controller_services).register(application, standard_queue, batches.submit_paths)
     register_scan_routes(
         application,
         completed_tasks=lambda: controller_services.postprocess().list_tasks(limit=None),

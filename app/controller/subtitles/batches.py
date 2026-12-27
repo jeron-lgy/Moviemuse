@@ -25,11 +25,16 @@ class SubtitleBatches:
     def create_subtitle_jobs_from_scan(self, paths: list[str] = Form(default=[])) -> RedirectResponse:
         if not paths:
             return RedirectResponse("/subtitles", status_code=303)
+        result = self.submit_paths(paths)
+        return RedirectResponse(f"/subtitles?submitted={result['submitted']}&failed={result['failed']}", status_code=303)
+
+    def submit_paths(self, paths: list[str]) -> dict:
         unique_paths = list(dict.fromkeys(paths))
-        payloads = [self.submission.subtitle_job_payload_for_path(path) for path in unique_paths]
+        template = self.submission.subtitle_job_payload_for_path(unique_paths[0])
+        payloads = [dict(template, video_path=path) for path in unique_paths]
         if remote.backend_url():
             threading.Thread(target=self.submission.submit_subtitle_jobs_bulk_background, args=(payloads,), daemon=True).start()
-            return RedirectResponse(f"/subtitles?submitted={len(payloads)}&failed=0", status_code=303)
+            return dict(submitted=len(payloads), failed=0, background=True)
         try:
             result = self.submission.submit_subtitle_jobs_bulk(payloads)
             submitted = int(result.get("submitted") or 0)
@@ -38,7 +43,7 @@ class SubtitleBatches:
             print(f"[MovieMuse] failed to submit subtitle jobs: {exc}", flush=True)
             submitted = 0
             failed = len(payloads)
-        return RedirectResponse(f"/subtitles?submitted={submitted}&failed={failed}", status_code=303)
+        return dict(submitted=submitted, failed=failed, background=False)
 
     def create_subtitle_job_from_form(
         self,

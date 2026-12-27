@@ -1,7 +1,7 @@
 """Cover catalog, Jellyfin removal inbox and reviewed batch actions."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
 import os
 from pathlib import Path
@@ -22,6 +22,8 @@ from .scan import exclusions, playback_dirs
 from .scan_state import scan_cache
 from .scanner import VIDEO_EXTS, detect_catalog_number, find_cover, in_recycle_dir
 from .media_links import MediaLinks, key_for, policy, set_policy
+from .duplicate_evidence import identity as file_identity
+from .library_organization import Organization, build_groups, check_version, duplicate_guard, validate_survivors
 from .subscriptions import resident, trial
 from .subscriptions.acquisition import subscription_download_lock
 
@@ -54,6 +56,7 @@ class MediaLibrary:
         self.connect = connect
         self.lock = threading.RLock()
         self.cards = {}
+        self.groups = {}
         self.tokens = {}
         self.loaded = 0
         self.last_scan = None
@@ -73,6 +76,7 @@ class MediaLibrary:
             raise HTTPException(400, "请明确确认自动回收设置")
         with self.lock:
             set_policy(settings()[2], enabled)
+            Organization(settings()[2]).record("automatic", "开启" if enabled else "关闭")
             self.loaded = 0
         return dict(automatic=enabled)
 
@@ -138,7 +142,16 @@ class MediaLibrary:
                     continue
                 card = cards.setdefault(name, card_for(path))
                 user = item.get("UserData") or {}
+                streams = source.get("MediaStreams") or []
+                video = next((s for s in streams if s.get("Type") == "Video"), {})
+                width, height = video.get("Width") or 0, video.get("Height") or 0
+                if height:
+                    card.update(height=height, resolution="4K" if width >= 3800 or height >= 2100 else f"{height}p")
+                if any(s.get("Type") == "Subtitle" and str(s.get("Language")).lower() in
+                       {"chi","zho","zh","chs","cht","zh-cn","zh-tw"} for s in streams):
+                    card["subtitle"] = "中文字幕"
                 card.update(name=item.get("Name") or card["name"], date=item.get("DateCreated") or "",
+                            playProgress=bool(user.get("PlaybackPositionTicks")) or card.get("playProgress", False),
                             watched=card["watched"] or bool(user.get("Played")),
                             favorite=card["favorite"] or bool(user.get("IsFavorite")),
                             size=source.get("Size") or card["size"],
@@ -168,6 +181,7 @@ class MediaLibrary:
                 del cards[path]
                 continue
             card["size"] = info.st_size
+            card["stamp"] = str(file_identity(info))
             card["nlink"] = info.st_nlink
             identity = (info.st_dev, info.st_ino) if info.st_nlink > 1 and info.st_ino else path
             aliases[identity].append(path)
@@ -182,14 +196,12 @@ class MediaLibrary:
         for names in aliases.values():
             for path in names:
                 cards[path].update(physical=names[0], links=[p for p in names if path != p])
-        groups = Counter(group for group, _ in {(c["group"], c.get("physical",p)) for p,c in cards.items()})
-        for card in cards.values():
-            card["versions"] = groups[card["group"]]
+        tasks = self.services.postprocess().list_tasks(limit=None)
         self.coverage = {}
         if not notes and client.catalog_scope:
             ledger = MediaLinks(data)
             ledger.observe(cards, jobs, recycle.subs.get_subscribed_av(),
-                           self.services.postprocess().list_tasks(limit=None), torrents, roots, client)
+                           tasks, torrents, roots, client)
             self.coverage = dict(observed=sum(bool(c["ids"]) for c in cards.values()),
                                  history=sum(bool(c.get("history")) for c in cards.values()),
                                  linked=sum(bool(c.get("original")) for c in cards.values()),
@@ -208,6 +220,7 @@ class MediaLibrary:
         elif not notes:
             notes.append("未找到匹配的 Jellyfin 播放目录，已暂停删除核对")
         self.notes = notes
+        self.groups = build_groups(cards, scan, tasks, seeds, data)
         self.cards = {c["key"]:c for c in cards.values()}
         self.last_scan = scan
         self.loaded = time.time()
@@ -218,12 +231,24 @@ class MediaLibrary:
             if refresh or self.loaded < time.time() - 300 or scan_cache.snapshot().result is not self.last_scan:
                 with closing(self.client()) as client:
                     self.collect(client, recycle)
+            records = list(recycle.entries())
             trash = [dict(public(r), key=r["key"], state=r["state"], created=r["created"],
-                          purge_at=r["created"]+RETENTION) for r in recycle.entries()
+                          purge_at=r["created"]+RETENTION) for r in records
                      if r["state"] not in {"restored","purged"}]
             return dict(items=list(self.cards.values()), trash=sorted(trash,key=lambda r:-r["created"]),
+                        **Organization(recycle.dir.parent).result(self.groups, records),
                         automatic=bool(policy(recycle.dir.parent)), coverage=self.coverage,
                         blocks=list(recycle.subs.download_exclusions().values()), notes=self.notes, at=self.loaded)
+
+    def organize(self, payload: dict):
+        if payload.get("confirm") is not True:
+            raise HTTPException(400, "请确认整理操作")
+        with self.lock:
+            try:
+                count = Organization(settings()[2]).change(payload, self.groups, self.services.subscriptions())
+            except (OSError, Refused, ValueError, TypeError, AttributeError) as exc:
+                raise HTTPException(409, error(exc)) from exc
+            return dict(ok=True, count=count)
 
     def cover(self, key: str):
         card = self.cards.get(key)
@@ -254,6 +279,11 @@ class MediaLibrary:
             raise HTTPException(400, "请选择影片")
         plans, skipped, used = [], [], set()
         with self.lock, closing(self.client()) as client:
+            chosen = set(keys)
+            organization = Organization(settings()[2])
+            versions = payload.get("versions") or {}
+            if not isinstance(versions, dict):
+                raise HTTPException(400, "无效的版本选择")
             try:
                 inv = Inventory(self.services, *settings()[:2], client)
             except Exception as exc:
@@ -262,17 +292,25 @@ class MediaLibrary:
                 card = self.cards.get(key)
                 try:
                     check(card, "选片已失效，请刷新")
-                    plan = inv.plan(card, mode, payload.get("block") is True)
+                    group = self.groups[card["work"]]
+                    check(not organization.remembered(group), "已在保留名单，请先解除")
+                    if versions:
+                        check(versions.get(group["key"]) == group["version"], "版本已变化，请重新同步")
+                    survivors = []
+                    if mode == "duplicates":
+                        survivors = duplicate_guard(group, card, chosen, versions, organization.remembered(group))
+                    plan = inv.plan(card, "playback" if survivors else mode,
+                                    not survivors and payload.get("block") is True)
                     paths = {f["path"] for f in plan["files"]}
                     check(not used.intersection(paths), "与已选版本共享文件，请分开核对")
                     used.update(paths)
-                    plans.append((card, plan))
+                    plans.append((card, plan, survivors))
                 except Exception as exc:
                     skipped.append(dict(path=(card or {}).get("path",key), reason=error(exc)))
             token = uuid4().hex
             self.tokens = {k:v for k,v in list(self.tokens.items())[-10:] if v[0]>time.time()}
             self.tokens[token] = (time.time()+600, plans)
-            return dict(token=token, items=[public(p) for _,p in plans], skipped=skipped)
+            return dict(token=token, items=[public(p) for _,p,_ in plans], skipped=skipped)
 
     def commit(self, payload: dict):
         if payload.get("confirm") is not True:
@@ -283,12 +321,18 @@ class MediaLibrary:
                 raise HTTPException(409, "清单已失效，请重新预览")
             recycle = self.recycle()
             done, skipped = [], []
-            for card, plan in plans:
+            organization = Organization(settings()[2])
+            for card, plan, survivors in plans:
                 try:
                     with subscription_download_lock(card["av"]), trial.LOCK:
+                        group = self.groups.get(card["work"])
+                        check(group and group["version"] == card["version"] and not organization.remembered(group),
+                              "保留设置或分组已变化，请重新预览")
+                        validate_survivors(survivors)
                         inv = Inventory(self.services, *settings()[:2], client)
                         current = inv.plan(card, plan["mode"], plan["block"])
                         check(current == plan, "清单已变化，请重新预览")
+                        validate_survivors(survivors)
                         done.append(recycle.put(plan, client))
                 except Exception as exc:
                     skipped.append(dict(path=plan["path"], reason=error(exc)))
@@ -335,10 +379,33 @@ class MediaLibrary:
                             raise Refused("未知操作")
             except Exception as exc:
                 raise HTTPException(409, error(exc)) from exc
+            if op in {"unblock","block","dismiss"}:
+                Organization(recycle.dir.parent).record(op, key if op == "unblock" else card["av"] or card["path"])
             self.loaded = 0
             return dict(ok=True, warning=self.refresh(client) if op == "restore" else "")
 
-    def register(self, app, queue):
+    def subtitle_paths(self, payload):
+        keys = payload.get("keys")
+        if (payload.get("confirm") is not True or not isinstance(keys, list) or not keys
+                or not all(isinstance(k, str) for k in keys)):
+            raise HTTPException(400, "请确认字幕文件清单")
+        with self.lock:
+            paths = []
+            try:
+                for k in dict.fromkeys(keys):
+                    row = self.cards.get(k)
+                    check(row and not row.get("pending"), "选择已失效，请重新同步")
+                    check_version(row)
+                    paths.append(row["path"])
+            except (Refused, OSError) as exc:
+                raise HTTPException(409, error(exc)) from exc
+            return paths
+
+    def register(self, app, queue, submit_paths=None):
+        if submit_paths:
+            @app.post("/api/library/subtitles")
+            def library_subtitles(payload: dict):
+                return submit_paths(self.subtitle_paths(payload))
         if queue:
             queue.check_deletions = self.poll
         app.get("/api/library")(self.listing)
@@ -346,4 +413,5 @@ class MediaLibrary:
         app.post("/api/library/preview")(self.preview)
         app.post("/api/library/commit")(self.commit)
         app.post("/api/library/manage")(self.manage)
+        app.post("/api/library/organize")(self.organize)
         app.post("/api/library/automatic")(self.automatic)

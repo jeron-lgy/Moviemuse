@@ -180,7 +180,7 @@ def register_scan_routes(
             app_log("error", "notification", "扫描完成通知失败", {"error": str(exc)})
 
     @app.get("/api/scan")
-    def api_scan() -> dict[str, object]:
+    def api_scan(compact: bool = False) -> dict[str, object]:
         media_dirs, trash_dir, data_dir = settings()
         scan_cache.configure(data_dir)
         snapshot = scan_cache.snapshot()
@@ -189,9 +189,9 @@ def register_scan_routes(
         result = snapshot.result or ScanResult(tuple(), 0, 0, tuple(media_dirs), tuple(), tuple())
         if snapshot.status == "running":
             result = ScanResult((), 0, 0, snapshot.scanned_dirs)
-        elif result.files:
+        elif result.files and not compact:
             result = current_files(result, media_dirs, trash_dir)
-        groups = [scan_group_payload(group) for group in result.groups]
+        groups = [] if compact else [scan_group_payload(group) for group in result.groups]
         if groups:
             describe_groups(groups, data_dir, completed_tasks())
         duplicate_group_keys = {group.key for group in result.groups}
@@ -227,9 +227,9 @@ def register_scan_routes(
             "duplicate_files": result.duplicate_files,
             "scanned_dirs": [str(path) for path in result.scanned_dirs],
             "missing_dirs": [str(path) for path in result.missing_dirs],
-            "files": [scan_file_payload(file) for file in result.files],
+            "files": [] if compact else [scan_file_payload(file) for file in result.files],
             "groups": groups,
-            "single_files": [
+            "single_files": [] if compact else [
                 scan_file_payload(file)
                 for file in result.files
                 if file.group_key not in duplicate_group_keys

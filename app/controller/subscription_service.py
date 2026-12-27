@@ -668,6 +668,16 @@ class SubscriptionService:
             return conn.execute("INSERT OR IGNORE INTO download_exclusions VALUES(?,?,?)",
                                 (av, origin, time.time())).rowcount
 
+    def exclude_downloads(self, numbers):
+        from uuid import uuid4
+        from .catalog import canonical_av_id
+        names = {canonical_av_id(n) for n in numbers}
+        if not names or "" in names:
+            raise ValueError("缺少有效番号")
+        with self._lock, self._connect() as conn:
+            conn.executemany("INSERT OR IGNORE INTO download_exclusions VALUES(?,?,?)",
+                             [(n, uuid4().hex, time.time()) for n in names])
+
     def download_blocked(self, number):
         from .catalog import canonical_av_id
         with self._connect() as conn:
