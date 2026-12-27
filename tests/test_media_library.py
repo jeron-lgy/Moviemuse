@@ -498,7 +498,7 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(len(result["done"]), 2)
         self.assertTrue(self.extra.exists())
 
-    def test_smart_uses_subscription_order_and_protects_unverified_versions(self):
+    def test_smart_preselects_lower_edition_and_rechecks_policy_at_commit(self):
         from app.controller.subscriptions import release_policy
         rows = self.duplicates()
         for r in rows:
@@ -512,11 +512,67 @@ class LibraryTests(unittest.TestCase):
         self.assertNotEqual(advice(preset="balanced")["best"], self.extra_key)
         self.assertNotEqual(advice(preset="custom", order=list(reversed(release_policy.TIERS)))["best"], self.extra_key)
         self.assertFalse(advice(protect=["ABF-123"])["best"])
-        self.assertFalse(advice()["drop"])
+        self.assertEqual(advice()["drop"], [r["key"] for r in rows if r["key"] != self.extra_key])
+        request = dict(self.request_payload, keys=advice()["drop"], suggested=[self.work_key])
+        plan = self.library.preview(request)
+        self.assertEqual(plan["items"][0]["path"], str(self.original))
+        self.assertFalse(plan["items"][0]["identical"])
+        self.assertIn("优先级", plan["items"][0]["selection_reason"])
+        self.assertTrue(self.original.exists())
+        with patch.object(release_policy, "load", return_value=dict(settings=release_policy.validate(dict(preset="balanced")))):
+            self.assertFalse(self.apply(plan)["done"])
+        self.assertTrue(self.original.exists() and self.extra.exists())
         self.library.groups[self.work_key]["kinds"] = ["parts"]
         self.assertFalse(advice()["best"])
         with self.assertRaises(HTTPException):
             self.library.suggest({"versions": {self.work_key: "stale"}})
+
+    def test_smart_only_exempts_queue_bound_to_the_retained_version(self):
+        self.duplicates()
+        self.tasks.append(dict(av_id="ABF-123",status="ready_to_run",input_path=str(self.extra)))
+        rows = self.library.listing(True)["items"]
+        row = next(r for r in rows if r["path"] == str(self.original))
+        self.assertFalse(row["busy"])
+        self.assertTrue(next(r for r in rows if r["key"] == self.extra_key)["busy"])
+        self.assertTrue(self.library.suggest({"versions": self.versions})["plans"][self.work_key]["review"])
+        row["height"] = 1080
+        row["playProgress"] = True
+        self.assertFalse(self.library.suggest({"versions": self.versions})["plans"][self.work_key]["drop"])
+        next(r for r in rows if r["key"] == self.extra_key)["playProgress"] = True
+        chosen = self.library.suggest({"versions": self.versions})["plans"][self.work_key]
+        self.assertEqual(chosen["drop"], [row["key"]])
+        self.assertIn("续播进度不会合并", chosen["priority"][row["key"]])
+        request = dict(self.request_payload, keys=chosen["drop"], suggested=[self.work_key])
+        self.assertTrue(self.library.preview(dict(keys=chosen["drop"], mode="playback"))["skipped"])
+        preview = self.library.preview(request)
+        self.assertEqual(len(preview["items"]), 1)
+        for update in (dict(status="transcoding"),dict(output_path=str(self.original)),
+                       dict(supersede_path=str(self.original)),dict(input_path="")):
+            with patch.dict(self.tasks[0], update):
+                self.assertFalse(self.library.preview(request)["items"])
+        self.tasks[0]["input_path"] = str(self.original)
+        self.assertFalse(self.apply(preview)["done"])
+        self.assertTrue(self.original.exists() and self.extra.exists())
+
+    def test_smart_tiebreak_and_protection(self):
+        from app.controller.subscriptions import release_policy
+        rows = self.duplicates()
+        for r in rows:
+            r.update(height=1080, size=12 if r["key"] == self.extra_key else 8, subtitle="外挂字幕")
+        def plan(preset="smart"):
+            with patch.object(release_policy, "load", return_value=dict(settings=release_policy.validate(dict(preset=preset)))):
+                return self.library.suggest({"versions": self.versions})["plans"][self.work_key]
+        self.assertEqual(plan()["best"], self.extra_key)
+        self.assertIn("体积较小", next(iter(plan()["priority"].values())))
+        self.assertEqual(plan("compact")["drop"], [self.extra_key])
+        other = next(r for r in rows if r["key"] != self.extra_key)
+        other.update(protected="做种路径")
+        self.assertFalse(plan()["drop"])
+        self.assertTrue(plan()["preserved"])
+        self.assertFalse(plan()["review"])
+        other.update(protected="", size=12)
+        self.assertFalse(plan()["drop"])
+        self.assertTrue(plan()["review"])
 
     def test_smart_handles_pending_and_guarded_files(self):
         rows = self.duplicates()

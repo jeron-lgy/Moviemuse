@@ -12,7 +12,11 @@
           <span v-for="(title,k) in labels" :key="k">{{ title }} <strong>{{ totals[k] }}</strong></span>
         </div>
         <p>涉及文件 {{ size(totals.bytes) }}，移入回收站不会立即释放空间。保护期至少 7 天。</p>
-        <p v-if="mode==='duplicates'">保留 {{ groups.reduce((s,g)=>s+g.files.length,0)-review.items.length }} 版 · 仅回收列出的副本及配套文件，保留种子和订阅。</p>
+        <p v-if="mode==='duplicates'">保留 {{ groups.reduce((s,g)=>s+g.files.length,0)-review.items.length }} 版 · 仅回收列出的版本及配套文件，保留种子和订阅。</p>
+        <template v-if="mode==='duplicates'">
+          <p v-if="distinctCount" class="amber">{{ distinctCount }} 份未确认内容相同。不同版本的画面、时长和字幕可能不同。</p>
+          <p v-if="subtitleCount" class="amber">随版本回收 {{ subtitleCount }} 个外挂字幕文件，不会自动合并到保留版。</p>
+        </template>
         <p v-if="hidden" class="warn">当前选择包含 {{ hidden }} 部筛选外的影片。请核对下方清单。</p>
       </template>
       <template v-else>
@@ -27,7 +31,7 @@
           <label v-if="mode==='all'"><input type="checkbox" v-model="block">同时加入不再下载</label>
         </template>
         <p class="warn" v-if="excluded">{{ excluded }} 部没有符合此范围的文件，将不参与操作。</p>
-        <p v-if="mode==='all'" class="warn">整部清理包含已选影片的所有版本，包括本次对比中拟保留的文件。仅移除多余版本请返回并选择预览回收。</p>
+        <p v-if="mode==='all'" class="warn">整部清理包含已选影片的所有版本，包括拟保留的文件。仅移除多余版本请返回版本对比，标记后选择「移入回收站」。</p>
         <div v-if="mode==='block'" class="record">{{ groups.map(g=>g.code).join('、') }}</div>
         <template v-else>
           <label v-if="editable && rows.length" class="pick-all"><input type="checkbox" :checked="ready.length===rows.length" @change="picked=$event.target.checked?rows.map(f=>f.key):[]">全选以下文件（{{ rows.length }}）</label>
@@ -46,6 +50,7 @@
         <details v-for="i in review.items" :key="i.path" class="record">
           <summary>{{ i.av || filename(i.path) }} · {{ i.files.length }} 个文件 {{ i.hash?'· 移除种子':'' }} {{ i.unsubscribe?'· 取消订阅':'' }} {{ i.block?'· 不再下载':'' }}
             <template v-if="mode==='duplicates'">
+              <span class="muted">{{ i.selection_reason || '手动标记' }} · 配套字幕 {{ i.files.filter(isSubtitle).length }} 份</span>
               <span v-for="p in kept[i.path]" :key="p" class="green">保留　{{ p }}</span>
               <span class="amber">回收　{{ i.path }}</span>
             </template>
@@ -84,6 +89,9 @@ const ready=computed(()=>{
   return editable.value?rows.value.filter(f=>keys.has(f.key)):rows.value
 })
 const totals=computed(()=>tally(review.value.items))
+const distinctCount=computed(()=>review.value.items.filter(i=>!i.identical).length)
+const isSubtitle=f=>/\.(srt|ass|ssa|vtt|sub|idx|sup)$/i.test(f.path)
+const subtitleCount=computed(()=>review.value.items.reduce((n,i)=>n+i.files.filter(isSubtitle).length,0))
 const kept=computed(()=>{
   const drops=new Set(review.value.items.map(i=>i.path))
   const result={}
@@ -96,7 +104,7 @@ const kept=computed(()=>{
 })
 const skipped=computed(()=>result.value?.skipped||review.value?.skipped||[])
 const disabled=computed(()=>review.value?!review.value.items.length:mode.value==='block'?props.groups.some(g=>!g.cover.av):!ready.value.length)
-const cta=computed(()=>review.value?'确认回收 '+review.value.items.length+' 项':mode.value==='block'?(disabled.value?'包含无法识别的番号':'确认限制 '+props.groups.length+' 部'):mode.value==='subtitle'?'确认发送 '+ready.value.length+' 份':'预览清理 '+ready.value.length+' 项')
+const cta=computed(()=>review.value?'确认移入回收站 '+review.value.items.length+' 项':mode.value==='block'?(disabled.value?'包含无法识别的番号':'确认限制 '+props.groups.length+' 部'):mode.value==='subtitle'?'确认发送 '+ready.value.length+' 份':'预览清理 '+ready.value.length+' 项')
 watch(mode,()=>{
   error.value=''
   block.value=false

@@ -10,10 +10,17 @@ test('one cover per work, hard links are aliases',()=>{
  assert.ok(g.duplicate)
  assert.ok(byStatus(g,'exact'))
 })
-test('automatic selection can only target matching whole hashes and must retain the preferred copy',()=>{
+test('automatic selection requires a verified copy or a ranked decision and retains the preferred version',()=>{
  const g=group(file('a',{subtitle:'中文字幕'}),file('b'),file('c',{sha256:'other'}),file('d',{watched:true}))
  const plan={best:'a',drop:['b']}
  assert.ok(validPlan(g,plan))
+ const ranked={best:'a',drop:['c'],priority:{c:'清晰度较低'},labels:{a:'1 · LTX中字',c:'10 · 普通'}}
+ assert.ok(validPlan(g,ranked))
+ assert.ok(!validPlan(g,{...ranked,labels:{}}))
+ assert.ok(!validPlan(g,{...ranked,drop:['c','c']}))
+ for(const protectedField of ['busy','seeding','favorite','shared','subscribed','playProgress','protected']){
+  assert.ok(!validPlan(group(file('a'),file('c',{sha256:'other',[protectedField]:true})),ranked))
+ }
  for(const key of ['a','c','d','missing'])assert.ok(!validPlan(g,{...plan,drop:[key]}))
  for(const props of [{remembered:true},{conflict:true},{kinds:['parts','exact']},{kinds:['transcode','exact']}])
    assert.ok(!validPlan({...g,...props},plan))

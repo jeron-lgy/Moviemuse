@@ -9,6 +9,7 @@ import time
 from .catalog import canonical_av_id
 from .duplicate_evidence import describe_groups, signature
 from .media_clients import check
+from .media_cleanup import queued_on_survivor, task_paths
 from .media_links import key_for, read
 from .media_recycle import save_json
 from .postprocess_service import TERMINAL_TASK_STATUSES
@@ -23,10 +24,13 @@ def build_groups(cards, scan, tasks, seeds, data):
         for f in scan.files:
             for name in (str(f.path), *f.linked_paths):
                 scanned[name] = f
-    active = {p for t in tasks if t["status"] not in TERMINAL_TASK_STATUSES
-              for p in (t.get("input_path"), t.get("output_path")) if p}
-    active_ids = {canonical_av_id(t["av_id"]) for t in tasks if t.get("av_id")
-                  and t["status"] not in TERMINAL_TASK_STATUSES}
+    active = set()
+    by_number = defaultdict(list)
+    for task in tasks:
+        if task["status"] not in TERMINAL_TASK_STATUSES:
+            active.update(task_paths(task))
+            if task.get("av_id"):
+                by_number[canonical_av_id(task["av_id"])].append(task)
     ids = Counter(i for row in cards.values() for i in row["ids"])
     works = defaultdict(list)
     for name, row in cards.items():
@@ -52,7 +56,7 @@ def build_groups(cards, scan, tasks, seeds, data):
         row["scan_title"] = meta.title if meta else ""
         row["number"] = (meta.catalog_number.upper() if meta and meta.catalog_number else row["av"])
         row["seeding"] = any(str(p) in seeds for p in (Path(name), *Path(name).parents))
-        row["busy"] = name in active or number in active_ids
+        row["busy"] = name in active
         row["shared"] = any(ids[i] > 1 for i in row["ids"])
         works[row["work"]].append(row)
 
@@ -69,8 +73,13 @@ def build_groups(cards, scan, tasks, seeds, data):
         describe_groups(duplicate_groups, data, tasks)
     for group in groups.values():
         rows = group["files"]
+        paths = {r["path"] for r in rows if r["size"] > 0}
         group["version"] = key_for(json.dumps(sorted((r["path"], r.get("stamp"), sorted(r["links"])) for r in rows)))
         for row in rows:
+            siblings = paths - {row["path"]}
+            numbers = {canonical_av_id(row[k]) for k in ("av", "number")}
+            if any(not queued_on_survivor(t, siblings) for code in numbers for t in by_number.get(code, ())):
+                row["busy"] = True
             row["versions"] = len(rows)
             row["version"] = group["version"]
             row["kinds"] = group["kinds"]

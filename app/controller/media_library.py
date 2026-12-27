@@ -305,7 +305,7 @@ class MediaLibrary:
         keys, mode = payload.get("keys"), payload.get("mode")
         if not isinstance(keys, list) or not keys or not all(isinstance(k,str) for k in keys):
             raise HTTPException(400, "请选择影片")
-        plans, skipped, used = [], [], set()
+        plans, skipped, used, items = [], [], set(), []
         with self.lock, closing(self.client()) as client:
             chosen = set(keys)
             organization = Organization(settings()[2])
@@ -335,17 +335,27 @@ class MediaLibrary:
                             check(key in fresh[group["key"]]["drop"], "建议或字幕已变化，请重新整理")
                         survivors = duplicate_guard(group, card, chosen, versions, organization.remembered(group))
                     plan = inv.plan(card, "playback" if survivors else mode,
-                                    not survivors and payload.get("block") is True)
+                                    not survivors and payload.get("block") is True, survivors=survivors)
                     paths = {f["path"] for f in plan["files"]}
                     check(not used.intersection(paths), "与已选版本共享文件，请分开核对")
+                    item = public(plan)
+                    if survivors:
+                        kept = {name for name, _ in survivors}
+                        identical = bool(card.get("sha256")) and any(
+                            f["path"] in kept and f["size"] == card["size"] and f.get("sha256") == card["sha256"]
+                            for f in group["files"])
+                        reason = fresh.get(group["key"], {}).get("priority", {}).get(key)
+                        item.update(identical=identical,
+                                    selection_reason=reason or ("整文件校验一致" if identical else "手动标记"))
                     used.update(paths)
+                    items.append(item)
                     plans.append((card, plan, survivors, group["key"] in automatic))
                 except Exception as exc:
                     skipped.append(dict(path=(card or {}).get("path",key), reason=error(exc)))
             token = uuid4().hex
             self.tokens = {k:v for k,v in list(self.tokens.items())[-10:] if v[0]>time.time()}
             self.tokens[token] = (time.time()+600, plans)
-            return dict(token=token, items=[public(p) for _,p,_,_ in plans], skipped=skipped)
+            return dict(token=token, items=items, skipped=skipped)
 
     def commit(self, payload: dict):
         if payload.get("confirm") is not True:
@@ -366,7 +376,7 @@ class MediaLibrary:
                               "保留设置或分组已变化，请重新预览")
                         validate_survivors(survivors)
                         inv = Inventory(self.services, *settings()[:2], client)
-                        current = inv.plan(card, plan["mode"], plan["block"])
+                        current = inv.plan(card, plan["mode"], plan["block"], survivors=survivors)
                         check(current == plan, "清单已变化，请重新预览")
                         if automatic:
                             key = group["key"]

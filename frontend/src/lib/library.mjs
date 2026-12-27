@@ -2,7 +2,7 @@ export const kinds = {exact:'完全重复', transcode:'原片与转码', parts:'
 export const prefs = { subtitle:'中文字幕优先', resolution:'高分辨率优先', verified:'已验收成品优先' }
 export const modes = { duplicates:'整理重复版本', playback:'仅回收播放版', source:'保留成品，清理原片和种子', all:'整部清理，含原片和种子' }
 export const modeHelp = {
-  duplicates:'仅回收标为待回收的副本和配套文件。每组至少保留一份，做种和分段文件受保护。',
+  duplicates:'仅回收标记的版本和配套文件。每组至少保留一份，做种和分段文件受保护。',
   playback:'仅处理下方勾选的播放文件及配套文件。保留独立原片、种子和订阅。',
   source:'保留播放版。核对独立原片、工作副本及配套文件，备份并移除关联种子。',
   all:'核对全部所选版本、原片、工作副本、配套文件、种子和订阅。无法确认的项目会跳过。'
@@ -14,7 +14,7 @@ export const filename = p => p.split(/[\\/]/).pop()
 export const dir = p => p.slice(0,p.length-filename(p).length-1)
 export function features(f) {
   return [...new Set([f.codec?.toUpperCase(), f.resolution, f.subtitle, f.standard && '标准库', f.seeding && 'qB 做种',
-    f.busy && '任务占用', f.nlink>1 && '硬链接', f.favorite && '收藏', f.watched && '已看', ...(f.roles || [])].filter(Boolean))]
+    f.busy && '任务占用', f.nlink>1 && '硬链接', f.favorite && '收藏', f.watched && '已看', f.playProgress && '有续播进度', ...(f.roles || [])].filter(Boolean))]
 }
 export function workList(data, scan) {
   const works = new Map()
@@ -62,10 +62,13 @@ export function validPlan(group,plan){
   if(!plan || !Array.isArray(plan.drop) || group.remembered)return false
   if(plan.drop.length===0)return true
   const keep=group.files.find(f=>f.key===plan.best)
-  return !!keep?.size && !!keep.sha256 && !plan.drop.includes(keep.key) &&
+  return !!keep?.size && !plan.drop.includes(keep.key) && new Set(plan.drop).size===plan.drop.length &&
     !group.pending && !group.empty && !group.conflict && !group.kinds.some(k=>k==='transcode'||k==='parts') &&
     plan.drop.every(key=>group.files.some(f=>f.key===key && !f.protected && !f.watched && !f.favorite &&
-      !f.playProgress && !f.subscribed && f.size===keep.size && f.sha256===keep.sha256))
+      (!f.playProgress || (keep.playProgress && plan.priority?.[key])) &&
+      !f.subscribed && !f.seeding && !f.busy && !f.shared && !(f.nlink>1) &&
+      ((keep.sha256 && f.size===keep.size && f.sha256===keep.sha256) ||
+        (plan.priority?.[key] && plan.labels?.[key] && plan.labels?.[keep.key]))))
 }
 export function targets(groups, mode, decisions) {
   return groups.flatMap(g=>{

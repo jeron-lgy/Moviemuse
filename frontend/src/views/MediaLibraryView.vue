@@ -54,6 +54,7 @@
         <select v-model="filter" aria-label="状态筛选">
           <option value="">全部状态</option>
           <option v-if="reviewCount" value="review">智能整理待核对 · {{ reviewCount }}</option>
+          <option v-if="preservedCount" value="preserved">智能整理已保护 · {{ preservedCount }}</option>
           <option v-for="(name,k) in filters" :value="k" :key="k">{{ name }}{{ kindCounts[k]!=null?' · '+kindCounts[k]:'' }}</option>
         </select>
         <select v-model="folder" aria-label="目录筛选"><option value="">全部目录</option><option v-for="p in folders" :key="p" :value="p">{{ p }}</option></select>
@@ -130,17 +131,18 @@
       </article>
     </div>
     <div class="tools hub-end" v-if="pages>1"><BaseButton :disabled="page===1" @click="jump(-1)">上一页</BaseButton>{{ page }} / {{ pages }}<BaseButton :disabled="page>=pages" @click="jump(1)">下一页</BaseButton></div>
-    <aside v-if="tab==='media' && (chosen.size||reviewCount)" class="tray" aria-label="批量操作">
+    <aside v-if="tab==='media' && (chosen.size||reviewCount||preservedCount||Object.keys(decisions).length)" class="tray" aria-label="批量操作">
       <div class="tray-stats tools" aria-live="polite">
         <strong>已选 {{ chosen.size }} 部</strong>
         <span v-if="hidden" class="amber">筛选外 {{ hidden }} 部</span>
         <span v-if="plannedCount" class="green">保留 <b>{{ plannedCount-dropRows.length }}</b> 版</span>
         <span v-else-if="chosen.size">涉及 {{ selectedFiles }} 份</span>
         <span v-if="dropRows.length" class="amber">待回收 <b>{{ dropRows.length }}</b> 版 · {{ size(dropBytes) }}</span>
-        <button v-if="reviewCount" class="review-link" @click="showReview">需核对 {{ reviewCount }} 部 <ChevronRight :size="14"/></button>
+        <button v-if="preservedCount" class="review-link" @click="showReview('preserved')">已保护 {{ preservedCount }} 部 <ChevronRight :size="14"/></button>
+        <button v-if="reviewCount" class="review-link" @click="showReview('review')">需核对 {{ reviewCount }} 部 <ChevronRight :size="14"/></button>
         <span class="grow"></span>
         <button v-if="chosen.size" @click="change('selected')">查看已选</button>
-        <button @click="clear">{{ chosen.size?'清空选择':'清除建议' }}</button>
+        <button @click="clear">{{ chosen.size?'清空选择':'清除整理标记' }}</button>
       </div>
       <div v-if="chosen.size" class="tools actions">
         <BaseButton v-if="selected.some(g=>g.duplicate||g.attention)" size="sm" :disabled="!!busy||running" @click="suggest(true)"><WandSparkles :size="15"/>整理已选</BaseButton>
@@ -149,8 +151,8 @@
         <span class="grow"></span>
         <BaseButton v-if="!dropRows.length" :disabled="!!busy" @click="act(selected.every(g=>g.pending)?'all':'playback')">清理影片 <ChevronRight :size="15"/></BaseButton>
         <template v-else>
-          <small>仅回收已标记副本 · 需确认</small>
-          <BaseButton :disabled="!!busy" variant="primary" @click="act('duplicates')"><Archive :size="16"/>预览回收 {{ dropRows.length }} 份</BaseButton>
+          <small>仅处理已勾选版本 · 下一步确认</small>
+          <BaseButton :disabled="!!busy" variant="primary" @click="act('duplicates')"><Archive :size="16"/>移入回收站 {{ dropRows.length }} 份</BaseButton>
         </template>
       </div>
     </aside>
@@ -209,6 +211,7 @@ const scan=shallowRef({selected_scan_dirs:[],selectable_scan_dirs:[],playback_di
 const paths=ref(null),settingsOpen=ref(false), detailBox=ref(null),detail=shallowRef(null),maintenance=ref(null),action=shallowRef(null)
 const chosen=ref(new Set()), decisions=ref({}), advice=ref({})
 const reviewCount=computed(()=>Object.values(advice.value).filter(a=>a.review).length)
+const preservedCount=computed(()=>Object.values(advice.value).filter(a=>a.preserved).length)
 const works=computed(()=>workList(data.value,scan.value))
 const records=computed(()=>({trash:data.value.trash,blocks:data.value.blocks,events:data.value.events}))
 const selected=computed(()=>works.value.filter(g=>chosen.value.has(g.key)))
@@ -238,7 +241,7 @@ const filtered=computed(()=>{
     if(scope.value==='selected'&&!chosen.value.has(g.key))return false
     if(scope.value==='duplicates'&&g.remembered&&filter.value!=='remembered')return false
     if(scope.value==='duplicates'&&!g.duplicate || scope.value==='attention'&&!g.attention)return false
-    if(filter.value==='review'?!advice.value[g.key]?.review:!byStatus(g,filter.value))return false
+    if(['review','preserved'].includes(filter.value) ? !advice.value[g.key]?.[filter.value] : !byStatus(g,filter.value))return false
     if(!g.text.includes(query.value.toLowerCase()))return false
     return g.files.some(f=>(!codec.value||f.codec?.toUpperCase()===codec.value)&&(!folder.value||[f.path,...f.links].some(p=>p.startsWith(folder.value+'/')||p.startsWith(folder.value+'\\'))))
   })
@@ -252,6 +255,7 @@ const visible=computed(()=>filtered.value.slice(offset.value,offset.value+limit.
 const empty=computed(()=>tab.value!=='media'?'暂无符合条件的记录':!ready.value?'正在读取媒体库…':!works.value.length?'选择扫描目录或同步 Jellyfin 后，在此查看影片。':scope.value==='selected'?'尚未选择影片':scope.value==='attention'?'没有符合条件的待处理影片':'没有符合条件的影片')
 watch([tab,query,recordQuery,filter,codec,folder,order,compare],()=>{page.value=1},{flush:'sync'})
 watch(reviewCount,n=>{if(!n && filter.value==='review')filter.value=''})
+watch(preservedCount,n=>{if(!n && filter.value==='preserved')filter.value=''})
 watch(tab,()=>{recordQuery.value='';notice.value=''})
 watch(pages,n=>{page.value=Math.min(page.value,n)})
 watch(()=>route.query.view,v=>{if(v==='duplicates'&&scope.value!=='duplicates')change('duplicates');else if(!v&&scope.value==='duplicates')change('all')})
@@ -277,15 +281,16 @@ function clear(){
   advice.value={}
   notice.value=''
   if(scope.value==='selected')change('all')
-  if(filter.value==='review')filter.value=''
+  if(['review','preserved'].includes(filter.value))filter.value=''
 }
 function setDecision(g,drop){
-  choose([g])
+  if(drop.length)choose([g])
+  else chosen.value.delete(g.key)
   decisions.value[g.key]=drop
   delete advice.value[g.key]
 }
-function showReview(){
-  change('all','review')
+function showReview(status){
+  change('all',status)
   compare.value=true
   nextTick(()=>document.querySelector('.hub-pages')?.scrollIntoView({block:'start'}))
 }
@@ -295,24 +300,30 @@ async function suggest(onlySelected){
   await run('正在核对版本、字幕和保护条件…',async()=>{
     const request=Object.fromEntries(rows.map(g=>[g.key,g.version]))
     const result=await postJson('/api/library/suggest',{versions:request})
-    let reviewed=0,marked=0,manual=0
+    let reviewed=0,marked=0,manual=0,preserved=0
     if(rows.some(g=>!validPlan(g,result.plans?.[g.key])))throw Error('整理结果与当前文件不一致，请同步媒体库后重试。')
     data.value={...data.value,strategy:result.strategy}
+    for(const key of Object.keys(advice.value)){
+      if(decisions.value[key])chosen.value.delete(key)
+      delete decisions.value[key]
+    }
+    advice.value={}
     for(const g of rows){
       if(decisions.value[g.key]&&!advice.value[g.key]){manual++;continue}
       const plan=result.plans[g.key]
       advice.value[g.key]=plan
       if(plan.review)reviewed++
+      if(plan.preserved)preserved++
       if(plan.drop.length){
         decisions.value[g.key]=plan.drop
         choose([g])
         marked+=plan.drop.length
-      }else delete decisions.value[g.key]
+      }else chosen.value.delete(g.key)
     }
-    if(onlySelected)change('selected')
+    if(onlySelected && marked)change('selected')
     compare.value=true
     page.value=1
-    notice.value=result.strategy.name+' · 核对 '+rows.length+' 部，标记 '+marked+' 份待回收，'+reviewed+' 部需核对。'+(manual?'保留 '+manual+' 部手动选择。':'')+'尚未移动任何文件。'
+    notice.value=result.strategy.name+' · 已勾选 '+marked+' 份待回收，'+preserved+' 部已保护，'+reviewed+' 部需核对。'+(manual?'保留 '+manual+' 部手动选择。':'')+'尚未移动任何文件。'
     await nextTick()
     document.querySelector('.primary-row')?.scrollIntoView({block:'start'})
   })

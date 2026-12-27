@@ -7,7 +7,8 @@
         <p>与标准库选种和智能洗版共用优先级。{{ data.strategy?.resolution_first?'先比清晰度，再比版本。':'先比版本，再比清晰度。' }}外挂和生成字幕单独核对。</p>
         <ol class="tiers"><li v-for="(tier,i) in data.strategy?.order" :key="tier"><span>{{ i+1 }}</span>{{ tier }}</li></ol>
         <RouterLink to="/system?tab=strategy" @click="box.close()">前往订阅与洗版调整优先级 →</RouterLink>
-        <p>只自动标记整文件校验相同、无独有字幕的副本。做种、硬链接、分段及关联异常会保留。移动文件仍需预览确认。</p>
+        <p>同一番号自动勾选优先级较低的版本。同级同清晰度时{{ data.strategy?.name==='节省空间'?'优先保留较小文件':'优先保留较大文件' }}。不同版本的画面和字幕可能不同，确认后才移入回收站。</p>
+        <p>做种文件、硬链接、分段、任务使用中的文件和受保护版本会保留。完全相同的视频如有独有外挂字幕，仍留待核对。</p>
       </section>
       <section>
         <h3>Jellyfin 删除联动</h3>

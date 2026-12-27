@@ -14,6 +14,16 @@ from .scanner import VIDEO_EXTS, in_recycle_dir
 from .subscriptions import resident
 
 
+def task_paths(task):
+    return {task[key] for key in ("input_path", "output_path", "supersede_path") if task.get(key)}
+
+
+def queued_on_survivor(task, retained):
+    """Only a queued job bound to a retained input can spare its sibling copy."""
+    return (task["status"] in {"ready_to_run", "waiting_worker"}
+            and task.get("input_path") in retained and not task.get("supersede_path"))
+
+
 def finished(jobs):
     by_path = defaultdict(list)
     for job in jobs:
@@ -60,7 +70,7 @@ class Inventory:
                 continue
         return matches
 
-    def plan(self, card, mode, block):
+    def plan(self, card, mode, block, *, survivors=()):
         check(mode in {"playback", "source", "all"}, "请选择清理范围")
         target, av = Path(card["path"]), card["av"]
         ids = set(card["ids"])
@@ -77,7 +87,11 @@ class Inventory:
                   "请重新同步 Jellyfin 删除记录")
         else:
             check(target.is_file(), "播放文件已不存在")
-        check(not any(j["phase"] not in resident.TERMINAL and j["av"] == av for j in self.jobs),
+        numbers = {canonical_av_id(av)}
+        if survivors:
+            numbers.add(canonical_av_id(card.get("number")))
+        numbers.discard("")
+        check(not any(j["phase"] not in resident.TERMINAL and canonical_av_id(j["av"]) in numbers for j in self.jobs),
               "仍有在途任务，暂不可清理")
         rows = [r for r in self.subs if r.get("jellyfin_path") == str(target)]
         check(len(rows) <= 1, "多个订阅使用同一播放文件")
@@ -168,11 +182,13 @@ class Inventory:
             if row != sub:
                 check(row.get("jellyfin_path") not in paths and not (seed and row.get("qb_hash") == digest),
                       "其他订阅也在使用该文件或种子")
+        retained = {p for p, _ in survivors} if mode == "playback" else set()
         for task in self.tasks:
             if task["status"] not in TERMINAL_TASK_STATUSES:
-                check(not ({task.get("input_path"), task.get("output_path")} & paths)
+                check(not (task_paths(task) & paths)
                       and not (seed and task.get("torrent_hash") == digest)
-                      and not (av and task.get("av_id") == av), "存在排队或运行中的任务")
-        return dict(av=av, path=str(target), pending=pending, mode=mode, seed=seed,
+                      and not (canonical_av_id(task.get("av_id")) in numbers
+                               and not queued_on_survivor(task, retained)), "存在排队或运行中的任务")
+        return dict(av=(card.get("number") or av) if survivors else av, path=str(target), pending=pending, mode=mode, seed=seed,
                     subscription=deepcopy(sub or None) if mode == "all" else None,
                     files=list(files.values()), block=bool(block and canonical_av_id(av) not in self.blocks))

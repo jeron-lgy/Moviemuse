@@ -4,6 +4,7 @@
       <label><input type="checkbox" :checked="selected" :aria-label="'选择 '+group.code" @change="emit('select')">{{ group.code }}</label>
       <span class="muted">{{ summary }}</span>
       <b v-if="advice?.review" class="review-tag">需核对</b>
+      <span v-else-if="advice?.preserved" class="chip">已保护</span>
       <span v-for="k in group.kinds" :key="k" class="chip">{{ kinds[k] }}</span>
       <span class="grow"></span>
       <button v-if="group.duplicate" @click="emit('decide',[])">全部保留</button>
@@ -26,7 +27,7 @@
           <span v-for="s in features(f)" :title="f.sha256 || s" :key="s" class="chip">{{ s }}</span>
         </div>
         <footer class="tools">
-          <span class="grow muted">{{ f.pending?f.reason:f.protected || (state(f)==='drop'?'预览后再确认':'') }}</span>
+          <span class="grow muted">{{ f.pending?f.reason:f.protected || advice?.priority?.[f.key] || (state(f)==='drop'?(advice?'整文件校验一致':'手动标记'):'') }}</span>
           <template v-if="group.duplicate && !group.remembered">
             <button v-if="state(f)==='drop'" @click="emit('decide',decision.filter(k=>k!==f.key))">改为保留</button>
             <button v-else-if="!f.protected" :disabled="decision.length===group.files.length-1" @click="emit('decide',[...decision,f.key])">标记回收</button>
@@ -51,7 +52,7 @@ const summary=computed(()=>{
 })
 function state(f){
   if(props.advice?.best===f.key)return 'keep'
-  if(!props.planned&&!props.group.remembered)return 'undecided'
+  if(!props.planned&&!props.group.remembered&&!props.advice?.preserved)return 'undecided'
   return props.decision.includes(f.key)?'drop':'keep'
 }
 function canKeep(f){return f.size>0 && props.group.files.every(r=>r===f || !r.protected)}
