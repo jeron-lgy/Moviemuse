@@ -53,31 +53,19 @@ export function byStatus(g, filter) {
   if(filter==='nosub') return g.files.some(f=>!f.subtitle)
   return !!g[filter] || g.files.some(f=>!!f[filter])
 }
-function rank(f, pref) {
-  const s = /中文|中字/.test(f.subtitle||'') ? 2 : f.subtitle ? 1 : 0
-  const res=f.height || ({'8K':4320,'4K':2160}[f.resolution] || parseInt(f.resolution) || 0)
-  const score={subtitle:s*1e6, resolution:res*100, verified:f.standard?1e5:0}
-  return (f.protected?1e10:0) + (f.favorite||f.watched?1e9:0) + score[pref]*100 + Object.values(score).reduce((a,b)=>a+b,0)
+export function toggleDirectory(paths,path){
+  if(paths.includes(path))return paths.filter(p=>p!==path)
+  const inside=(child,parent)=>child.startsWith(parent+'/')||child.startsWith(parent+'\\')
+  return [...paths.filter(p=>!inside(path,p)&&!inside(p,path)),path]
 }
-export function suggestion(g,pref) {
-  const drop = []
-  let message='版本有差异，请对比后手动决定'
-  if(g.remembered) return {drop,message:'保留名单 · 当前版本全部保留'}
-  if(g.kinds.includes('parts')) return {drop,message:'疑似分段或特典，保留整组'}
-  if(g.kinds.includes('transcode')) return {drop,message:'原片与转码成品用途不同，建议保留'}
-  if(g.conflict || g.empty) return {drop,message:'关联或文件异常，先核对详情'}
-  const sorted=[...g.files].sort((a,b)=>rank(b,pref)-rank(a,pref))
-  const known=new Map()
-  for(const f of sorted) {
-    if(!f.sha256 || !f.size) continue
-    const kept=known.get(f.sha256)
-    if(!kept) known.set(f.sha256,f)
-    else if(!f.protected && !f.watched && !f.favorite && !f.playProgress && !f.subtitle && kept.size===f.size) drop.push(f.key)
-  }
-  if(drop.length) message='视频完全一致，保留有字幕、受保护或排序靠前的版本。另核对封面与 NFO'
-  else if(g.kinds.includes('exact')) message='存在字幕、观看记录或关联保护，请逐版核对'
-  else if(sorted.length>1 && rank(sorted[0],pref)>rank(sorted[1],pref)) message='建议保留 '+filename(sorted[0].path)+' · '+(sorted[0].protected || (sorted[0].watched || sorted[0].favorite?'有观看或收藏记录':prefs[pref]))
-  return {drop,message}
+export function validPlan(group,plan){
+  if(!plan || !Array.isArray(plan.drop) || group.remembered)return false
+  if(plan.drop.length===0)return true
+  const keep=group.files.find(f=>f.key===plan.best)
+  return !!keep?.size && !!keep.sha256 && !plan.drop.includes(keep.key) &&
+    !group.pending && !group.empty && !group.conflict && !group.kinds.some(k=>k==='transcode'||k==='parts') &&
+    plan.drop.every(key=>group.files.some(f=>f.key===key && !f.protected && !f.watched && !f.favorite &&
+      !f.playProgress && !f.subscribed && f.size===keep.size && f.sha256===keep.sha256))
 }
 export function targets(groups, mode, decisions) {
   return groups.flatMap(g=>{

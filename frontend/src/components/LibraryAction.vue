@@ -12,7 +12,7 @@
           <span v-for="(title,k) in labels" :key="k">{{ title }} <strong>{{ totals[k] }}</strong></span>
         </div>
         <p>涉及文件 {{ size(totals.bytes) }}，移入回收站不会立即释放空间。保护期至少 7 天。</p>
-        <p v-if="mode==='duplicates'">保留 {{ groups.reduce((s,g)=>s+g.files.length,0)-review.items.length }} 版 · 仅处理下列副本及配套文件。</p>
+        <p v-if="mode==='duplicates'">保留 {{ groups.reduce((s,g)=>s+g.files.length,0)-review.items.length }} 版 · 仅回收列出的副本及配套文件，保留种子和订阅。</p>
         <p v-if="hidden" class="warn">当前选择包含 {{ hidden }} 部筛选外的影片。请核对下方清单。</p>
       </template>
       <template v-else>
@@ -44,7 +44,12 @@
       <div class="record warn" v-for="s in skipped" :key="s.path">{{ s.reason }} · {{ s.path }}</div>
       <template v-if="review && !result">
         <details v-for="i in review.items" :key="i.path" class="record">
-          <summary>{{ i.av || filename(i.path) }} · {{ i.files.length }} 个文件 {{ i.hash?'· 移除种子':'' }} {{ i.unsubscribe?'· 取消订阅':'' }} {{ i.block?'· 不再下载':'' }}</summary>
+          <summary>{{ i.av || filename(i.path) }} · {{ i.files.length }} 个文件 {{ i.hash?'· 移除种子':'' }} {{ i.unsubscribe?'· 取消订阅':'' }} {{ i.block?'· 不再下载':'' }}
+            <template v-if="mode==='duplicates'">
+              <span v-for="p in kept[i.path]" :key="p" class="green">保留　{{ p }}</span>
+              <span class="amber">回收　{{ i.path }}</span>
+            </template>
+          </summary>
           <p v-if="i.hash">先备份再移除 qB 种子 · {{ i.hash }}</p>
           <p v-for="f in i.files" :key="f.path">{{ f.role }} · {{ size(f.size) }} {{ f.links>1?'· 硬链接':'' }} · {{ f.path }}</p>
         </details>
@@ -53,7 +58,7 @@
     <footer>
       <span class="warn">{{ error || busy }}</span>
       <BaseButton :disabled="!!busy" @click="box.close()">{{ result?'完成':'取消' }}</BaseButton>
-      <BaseButton v-if="review && !result" :disabled="!!busy" @click="review=null;error=''">返回调整</BaseButton>
+      <BaseButton v-if="review && !result && mode!=='duplicates'" :disabled="!!busy" @click="review=null;error=''">返回调整</BaseButton>
       <BaseButton v-if="!result" :disabled="!!busy || disabled" :variant="review?'danger':'primary'" @click="proceed">{{ cta }}</BaseButton>
     </footer>
   </dialog>
@@ -64,7 +69,7 @@ import { X } from '@lucide/vue'
 import { BaseButton } from './ui'
 import { postJson } from '../lib/api'
 import { modes,modeHelp,targets,tally,size,filename } from '../lib/library.mjs'
-const props=defineProps({groups:Array,decisions:Object,initial:String,hidden:Number})
+const props=defineProps({groups:Array,decisions:Object,initial:String,hidden:Number,suggested:Array})
 const emit=defineEmits(['close','changed'])
 const box=ref(null),busy=ref(''),error=ref(''),mode=ref(props.initial),block=ref(false)
 const picked=ref([]),review=ref(null),result=ref(null)
@@ -79,6 +84,16 @@ const ready=computed(()=>{
   return editable.value?rows.value.filter(f=>keys.has(f.key)):rows.value
 })
 const totals=computed(()=>tally(review.value.items))
+const kept=computed(()=>{
+  const drops=new Set(review.value.items.map(i=>i.path))
+  const result={}
+  for(const g of props.groups){
+    const paths=g.files.map(f=>f.path)
+    const keep=paths.filter(p=>!drops.has(p))
+    for(const path of paths)if(drops.has(path))result[path]=keep
+  }
+  return result
+})
 const skipped=computed(()=>result.value?.skipped||review.value?.skipped||[])
 const disabled=computed(()=>review.value?!review.value.items.length:mode.value==='block'?props.groups.some(g=>!g.cover.av):!ready.value.length)
 const cta=computed(()=>review.value?'确认回收 '+review.value.items.length+' 项':mode.value==='block'?(disabled.value?'包含无法识别的番号':'确认限制 '+props.groups.length+' 部'):mode.value==='subtitle'?'确认发送 '+ready.value.length+' 份':'预览清理 '+ready.value.length+' 项')
@@ -87,7 +102,10 @@ watch(mode,()=>{
   block.value=false
   picked.value=rows.value.filter(f=>mode.value==='subtitle'?!f.subtitle:mode.value==='source'||f.versions===1).map(f=>f.key)
 },{immediate:true})
-onMounted(()=>box.value.showModal())
+onMounted(()=>{
+  box.value.showModal()
+  if(mode.value==='duplicates')proceed()
+})
 async function proceed(){
   if(busy.value||disabled.value)return
   busy.value='正在核对…'
@@ -107,7 +125,7 @@ async function proceed(){
       emit('changed','已回收 '+result.value.done.length+' 项，跳过 '+result.value.skipped.length+' 项',true)
     }else{
       review.value=await postJson('/api/library/preview',{keys:ready.value.map(f=>f.key),mode:mode.value,
-        versions:Object.fromEntries(props.groups.map(g=>[g.key,g.version])),block:block.value})
+        versions:Object.fromEntries(props.groups.map(g=>[g.key,g.version])),block:block.value,suggested:props.suggested})
       box.value.querySelector('main').scrollTop=0
     }
   }catch(e){error.value=e.message}finally{busy.value=''}
@@ -118,6 +136,7 @@ async function proceed(){
 .choices label,.totals span{padding:10px;border-radius:10px;border:1px solid var(--mm-border);display:flex;align-items:center;gap:6px}
 .choices label:has(:checked){border-color:var(--mm-primary);background:var(--mm-primary-soft)}
 .totals span{justify-content:space-between}
+summary span{display:block;font-size:13px;padding:4px 0;overflow-wrap:anywhere}
 label.record{display:flex;align-items:center;gap:10px}
 .pick-all{display:block;margin-top:14px}
 small{display:block;color:var(--mm-muted);font-size:13px;margin-top:4px}

@@ -24,7 +24,8 @@ from .scanner import VIDEO_EXTS, detect_catalog_number, find_cover, in_recycle_d
 from .media_links import MediaLinks, key_for, policy, set_policy
 from .duplicate_evidence import identity as file_identity
 from .library_organization import Organization, build_groups, check_version, duplicate_guard, validate_survivors
-from .subscriptions import resident, trial
+from . import library_advice
+from .subscriptions import release_policy, resident, trial
 from .subscriptions.acquisition import subscription_download_lock
 
 
@@ -147,9 +148,11 @@ class MediaLibrary:
                 width, height = video.get("Width") or 0, video.get("Height") or 0
                 if height:
                     card.update(height=height, resolution="4K" if width >= 3800 or height >= 2100 else f"{height}p")
-                if any(s.get("Type") == "Subtitle" and str(s.get("Language")).lower() in
-                       {"chi","zho","zh","chs","cht","zh-cn","zh-tw"} for s in streams):
+                chinese = [s for s in streams if s.get("Type") == "Subtitle" and str(s.get("Language")).lower() in
+                           {"chi","zho","zh","chs","cht","zh-cn","zh-tw"}]
+                if chinese:
                     card["subtitle"] = "中文字幕"
+                    card["embedded_chinese"] = any(s.get("IsExternal") is False for s in chinese)
                 card.update(name=item.get("Name") or card["name"], date=item.get("DateCreated") or "",
                             playProgress=bool(user.get("PlaybackPositionTicks")) or card.get("playProgress", False),
                             watched=card["watched"] or bool(user.get("Played")),
@@ -170,6 +173,9 @@ class MediaLibrary:
         # Jellyfin and the scan cache can both outlive a file. Derive identity and size
         # from the mounted file before it becomes selectable, including Jellyfin-only paths.
         aliases = defaultdict(list)
+        subscribed = {s.get("jellyfin_path") for s in recycle.subs.get_subscribed_av()}
+        tasks = self.services.postprocess().list_tasks(limit=None)
+        profiles = {t["id"]: (t.get("data") or {}).get("release_profile") for t in tasks if t.get("id")}
         for path, card in list(cards.items()):
             p = Path(path)
             try:
@@ -183,11 +189,15 @@ class MediaLibrary:
             card["size"] = info.st_size
             card["stamp"] = str(file_identity(info))
             card["nlink"] = info.st_nlink
+            card["subscribed"] = path in subscribed
             identity = (info.st_dev, info.st_ino) if info.st_nlink > 1 and info.st_ino else path
             aliases[identity].append(path)
             if path in ready:
                 job = ready[path][-1][0]
                 card.update(standard=True, av=job["av"])
+                source = job.get("verified_profile") or profiles.get(job.get("task")) or {}
+                card["source_profile"] = {k: source[k] for k in ("edition","source_chinese","height","size_mb")
+                                          if k in source}
                 if job["hash"] in seeds.values():
                     card["hash"] = job["hash"]
             elif path in seeds:
@@ -196,7 +206,6 @@ class MediaLibrary:
         for names in aliases.values():
             for path in names:
                 cards[path].update(physical=names[0], links=[p for p in names if path != p])
-        tasks = self.services.postprocess().list_tasks(limit=None)
         self.coverage = {}
         if not notes and client.catalog_scope:
             ledger = MediaLinks(data)
@@ -235,10 +244,29 @@ class MediaLibrary:
             trash = [dict(public(r), key=r["key"], state=r["state"], created=r["created"],
                           purge_at=r["created"]+RETENTION) for r in records
                      if r["state"] not in {"restored","purged"}]
+            try:
+                strategy = library_advice.strategy_summary(release_policy.load()["settings"])
+            except (ValueError, OSError, KeyError, TypeError):
+                strategy = None
             return dict(items=list(self.cards.values()), trash=sorted(trash,key=lambda r:-r["created"]),
+                        strategy=strategy,
                         **Organization(recycle.dir.parent).result(self.groups, records),
                         automatic=bool(policy(recycle.dir.parent)), coverage=self.coverage,
                         blocks=list(recycle.subs.download_exclusions().values()), notes=self.notes, at=self.loaded)
+
+    def suggest(self, payload: dict):
+        return self._suggest(payload.get("versions"))
+
+    def _suggest(self, versions, completed=()):
+        with self.lock:
+            roots, trash, data = settings()
+            try:
+                return library_advice.suggest(self.groups, versions, Organization(data),
+                                              playback_dirs(roots, trash), bool(self.notes), completed)
+            except Refused as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                raise HTTPException(409, "无法核实洗版策略或版本信息，请重新同步") from exc
 
     def organize(self, payload: dict):
         if payload.get("confirm") is not True:
@@ -284,6 +312,11 @@ class MediaLibrary:
             versions = payload.get("versions") or {}
             if not isinstance(versions, dict):
                 raise HTTPException(400, "无效的版本选择")
+            suggested = payload.get("suggested") or []
+            if not isinstance(suggested, list) or any(not isinstance(k, str) for k in suggested):
+                raise HTTPException(400, "无效的建议清单")
+            automatic = set(suggested) if mode == "duplicates" else set()
+            fresh = self._suggest({k: versions.get(k) for k in automatic})["plans"] if automatic else {}
             try:
                 inv = Inventory(self.services, *settings()[:2], client)
             except Exception as exc:
@@ -298,19 +331,21 @@ class MediaLibrary:
                         check(versions.get(group["key"]) == group["version"], "版本已变化，请重新同步")
                     survivors = []
                     if mode == "duplicates":
+                        if group["key"] in automatic:
+                            check(key in fresh[group["key"]]["drop"], "建议或字幕已变化，请重新整理")
                         survivors = duplicate_guard(group, card, chosen, versions, organization.remembered(group))
                     plan = inv.plan(card, "playback" if survivors else mode,
                                     not survivors and payload.get("block") is True)
                     paths = {f["path"] for f in plan["files"]}
                     check(not used.intersection(paths), "与已选版本共享文件，请分开核对")
                     used.update(paths)
-                    plans.append((card, plan, survivors))
+                    plans.append((card, plan, survivors, group["key"] in automatic))
                 except Exception as exc:
                     skipped.append(dict(path=(card or {}).get("path",key), reason=error(exc)))
             token = uuid4().hex
             self.tokens = {k:v for k,v in list(self.tokens.items())[-10:] if v[0]>time.time()}
             self.tokens[token] = (time.time()+600, plans)
-            return dict(token=token, items=[public(p) for _,p,_ in plans], skipped=skipped)
+            return dict(token=token, items=[public(p) for _,p,_,_ in plans], skipped=skipped)
 
     def commit(self, payload: dict):
         if payload.get("confirm") is not True:
@@ -322,7 +357,8 @@ class MediaLibrary:
             recycle = self.recycle()
             done, skipped = [], []
             organization = Organization(settings()[2])
-            for card, plan, survivors in plans:
+            completed = set()
+            for card, plan, survivors, automatic in plans:
                 try:
                     with subscription_download_lock(card["av"]), trial.LOCK:
                         group = self.groups.get(card["work"])
@@ -332,8 +368,13 @@ class MediaLibrary:
                         inv = Inventory(self.services, *settings()[:2], client)
                         current = inv.plan(card, plan["mode"], plan["block"])
                         check(current == plan, "清单已变化，请重新预览")
+                        if automatic:
+                            key = group["key"]
+                            advice = self._suggest({key: card["version"]}, completed)["plans"][key]
+                            check(card["key"] in advice["drop"], "建议或字幕已变化，请重新整理")
                         validate_survivors(survivors)
                         done.append(recycle.put(plan, client))
+                        completed.add(card["key"])
                 except Exception as exc:
                     skipped.append(dict(path=plan["path"], reason=error(exc)))
             self.loaded = 0
@@ -414,4 +455,5 @@ class MediaLibrary:
         app.post("/api/library/commit")(self.commit)
         app.post("/api/library/manage")(self.manage)
         app.post("/api/library/organize")(self.organize)
+        app.post("/api/library/suggest")(self.suggest)
         app.post("/api/library/automatic")(self.automatic)

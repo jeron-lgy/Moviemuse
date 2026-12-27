@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { workList, byStatus, suggestion, targets, tally } from '../src/lib/library.mjs'
+import { workList, byStatus, validPlan, toggleDirectory, targets, tally } from '../src/lib/library.mjs'
 
 const file=(key,props={})=>({key,path:'/media/'+key,ids:[],name:key,av:'ABC-101',work:'abc',size:10,roles:[],links:[],kinds:['exact'],sha256:'same',...props})
 const group=(...items)=>workList({items}, {})[0]
@@ -10,12 +10,20 @@ test('one cover per work, hard links are aliases',()=>{
  assert.ok(g.duplicate)
  assert.ok(byStatus(g,'exact'))
 })
-test('only matching whole hashes, protect existing subtitles and viewing history',()=>{
+test('automatic selection can only target matching whole hashes and must retain the preferred copy',()=>{
  const g=group(file('a',{subtitle:'中文字幕'}),file('b'),file('c',{sha256:'other'}),file('d',{watched:true}))
- assert.deepEqual(suggestion(g,'subtitle').drop,['b'])
- assert.deepEqual(suggestion({...g,remembered:true},'subtitle').drop,[])
- assert.deepEqual(suggestion({...g,kinds:['parts','exact']},'subtitle').drop,[])
- assert.deepEqual(suggestion({...g,kinds:['transcode','exact']},'subtitle').drop,[])
+ const plan={best:'a',drop:['b']}
+ assert.ok(validPlan(g,plan))
+ for(const key of ['a','c','d','missing'])assert.ok(!validPlan(g,{...plan,drop:[key]}))
+ for(const props of [{remembered:true},{conflict:true},{kinds:['parts','exact']},{kinds:['transcode','exact']}])
+   assert.ok(!validPlan({...g,...props},plan))
+ assert.ok(validPlan({...g,conflict:true},{best:'',drop:[],review:true}))
+})
+test('directory chips remove overlaps without losing sibling names',()=>{
+ assert.deepEqual(toggleDirectory(['/media/a','/media/ab'],'/media/a/x'),['/media/ab','/media/a/x'])
+ assert.deepEqual(toggleDirectory(['/media/a/x','/media/a/y'],'/media/a'),['/media/a'])
+ assert.deepEqual(toggleDirectory(['C:\\media\\a'],'C:\\media\\a\\b'),['C:\\media\\a\\b'])
+ assert.deepEqual(toggleDirectory(['/media/a'],'/media/a'),[])
 })
 test('selection by itself is not an instruction to recycle',()=>{
  const g=group(file('a'),file('b'))

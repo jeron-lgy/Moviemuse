@@ -3,22 +3,11 @@
     <header><h2>整理设置</h2><button aria-label="关闭设置" :disabled="busy" @click="box.close()"><X :size="21"/></button></header>
     <main>
       <section>
-        <h3>扫描范围 <small>已选 {{ selected.length }} 个目录</small></h3>
-        <div class="tools"><BaseButton size="sm" @click="selected=[...scan.playback_dirs]">全部播放库</BaseButton>
-          <BaseButton size="sm" @click="selected=[]">清空选择</BaseButton>
-          <input v-model.trim="query" placeholder="查找目录" aria-label="查找目录"></div>
-        <div class="folders">
-          <div v-for="path in dirs" :key="path">
-            <label><input type="checkbox" v-model="selected" :value="path">{{ path }}</label>
-            <button @click="children(path)">下级目录</button>
-          </div>
-        </div>
-        <p>跳过旧回收目录、下载与转码临时目录。更改范围后请重新扫描。</p>
-      </section>
-      <section>
-        <h3>生成整理建议</h3>
-        <div class="tools"><label v-for="(label,key) in prefs" :key="key"><input type="radio" v-model="pref" :value="key">{{ label }}</label></div>
-        <p>相同大小的视频按完整 SHA-256 比对。保留做种、任务、分段与多重关联保护。建议只标记副本，仍需预览确认。</p>
+        <h3>智能整理 · {{ data.strategy?.name || '请核对洗版策略' }}</h3>
+        <p>与标准库选种和智能洗版共用优先级。{{ data.strategy?.resolution_first?'先比清晰度，再比版本。':'先比版本，再比清晰度。' }}外挂和生成字幕单独核对。</p>
+        <ol class="tiers"><li v-for="(tier,i) in data.strategy?.order" :key="tier"><span>{{ i+1 }}</span>{{ tier }}</li></ol>
+        <RouterLink to="/system?tab=strategy" @click="box.close()">前往订阅与洗版调整优先级 →</RouterLink>
+        <p>只自动标记整文件校验相同、无独有字幕的副本。做种、硬链接、分段及关联异常会保留。移动文件仍需预览确认。</p>
       </section>
       <section>
         <h3>Jellyfin 删除联动</h3>
@@ -37,31 +26,19 @@
       </section>
     </main>
     <footer><span class="warn">{{ error }}</span><BaseButton :disabled="busy" @click="box.close()">取消</BaseButton>
-      <BaseButton variant="primary" :disabled="busy || !selected.length || scan.status==='running'" @click="save">{{ busy?'保存中…':'保存设置' }}</BaseButton></footer>
+      <BaseButton variant="primary" :disabled="busy" @click="save">{{ busy?'保存中…':'保存设置' }}</BaseButton></footer>
   </dialog>
 </template>
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { X } from '@lucide/vue'
-import { api,postJson } from '../lib/api'
-import { prefs } from '../lib/library.mjs'
+import { postJson } from '../lib/api'
 import { BaseButton,BaseSwitch } from './ui'
-const props=defineProps({ data:Object,scan:Object })
+const props=defineProps({ data:Object })
 const emit=defineEmits(['close','refresh'])
 const box=ref(null), error=ref(''), busy=ref(false)
-const selected=ref([...props.scan.selected_scan_dirs]), extra=ref([]), query=ref('')
-const automatic=ref(props.data.automatic), pref=ref(props.data.preference)
-const dirs=computed(()=>[...new Set([...props.scan.selectable_scan_dirs,...extra.value,...selected.value])]
-  .filter(s=>s.toLowerCase().includes(query.value.toLowerCase())).sort())
+const automatic=ref(props.data.automatic)
 onMounted(()=>box.value.showModal())
-async function children(path){
-  try{
-    const {paths}=await api('/api/scan/children?path='+encodeURIComponent(path))
-    extra.value=[...new Set([...extra.value,...paths])]
-    query.value=path
-    error.value=paths.length?'':'没有可选的下级目录'
-  }catch(e){ error.value=e.message }
-}
 async function forget(r){
   if(!confirm('移出保留名单并重新参与整理？\n'+r.label))return
   busy.value=true
@@ -73,13 +50,6 @@ async function save(){
   busy.value=true
   error.value=''
   try{
-    if(JSON.stringify(selected.value)!==JSON.stringify(props.scan.selected_scan_dirs)){
-      const form=new FormData()
-      selected.value.forEach(p=>form.append('paths',p))
-      const res=await api('/api/scan/selection',{method:'POST',body:form})
-      if(res.selected_scan_dirs.length!==selected.value.length)throw Error('部分目录已不可用，请重新确认范围')
-    }
-    if(pref.value!==props.data.preference)await postJson('/api/library/organize',{action:'preference',value:pref.value,confirm:true})
     if(automatic.value!==props.data.automatic)await postJson('/api/library/automatic',{enabled:automatic.value,confirm:true})
     emit('refresh','设置已保存')
     box.value.close()
@@ -92,9 +62,9 @@ async function save(){
 .settings section:first-child {padding-top:0}
 .settings h3 {font-size:16px;margin:0 0 12px;font-weight:650}
 .settings p,.settings small {font-size:13px;line-height:1.65;margin-top:7px;color:var(--mm-muted)}
-.settings label,.folders>div,.saved {display:flex;align-items:center;gap:8px}
-.folders>div,.saved{justify-content:space-between;padding:6px 2px}
-.folders{overflow:auto;max-height:190px;margin:10px 0}
-.folders label{overflow-wrap:anywhere}
-.folders button,.saved button{color:var(--mm-primary);flex:none;font-size:13px}
+.saved{display:flex;align-items:center;gap:8px;justify-content:space-between;padding:6px 2px}
+.tiers{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0;list-style:none}
+.tiers li{padding:6px 9px;border-radius:8px;background:var(--mm-surface);font-weight:550}
+.tiers li span{color:var(--mm-muted);margin-right:6px}
+.settings a,.saved button{color:var(--mm-primary);flex:none;font-size:13px}
 </style>

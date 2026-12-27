@@ -455,6 +455,81 @@ class LibraryTests(unittest.TestCase):
         self.request_payload = dict(keys=[self.extra_key], mode="duplicates", versions=self.versions)
         return rows
 
+    def test_smart_advice_rechecks_subtitles_before_preview_and_commit(self):
+        rows = self.duplicates()
+        for r in rows:
+            r.update(sha256="test-equal", kinds=["exact"], subtitle="外挂字幕")
+        self.library.groups[self.work_key]["kinds"] = ["exact"]
+        for path in (self.original, self.extra):
+            path.with_suffix(".srt").write_bytes(b"matching")
+        def advice():
+            return self.library.suggest({"versions": self.versions})["plans"][self.work_key]
+        chosen = advice()
+        self.assertEqual(chosen["best"], self.extra_key)
+        self.assertEqual(len(chosen["drop"]), 1)
+        request = dict(self.request_payload, keys=chosen["drop"], suggested=[self.work_key])
+        preview = self.library.preview(request)
+        self.assertEqual(len(preview["items"]), 1)
+        self.extra.with_suffix(".srt").write_bytes(b"different")
+        self.assertFalse(advice()["drop"])
+        self.assertFalse(self.library.preview(request)["items"])
+        self.assertFalse(self.apply(preview)["done"])
+        self.assertTrue(self.original.exists() and self.extra.exists())
+        self.assertFalse(list(self.library.recycle().entries()))
+
+    def test_smart_batch_rechecks_remaining_files_after_first_move(self):
+        from app.controller import media_library
+        from app.controller.scanner import scan_libraries
+        self.duplicates()
+        third = self.original.with_name("ABF-123-1080p.mp4")
+        third.write_bytes(b"synthetic")
+        media_library.scan_cache.snapshot.return_value.result = scan_libraries([third.parent])
+        rows = [r for r in self.library.listing(True)["items"] if r["work"] == self.work_key]
+        self.assertEqual(len(rows), 3)
+        for r in rows:
+            r["sha256"] = "equal"
+        versions = {self.work_key: rows[0]["version"]}
+        plan = self.library.suggest({"versions": versions})["plans"][self.work_key]
+        self.assertEqual(len(plan["drop"]), 2)
+        preview = self.library.preview(dict(mode="duplicates", keys=plan["drop"], versions=versions,
+                                            suggested=[self.work_key]))
+        result = self.apply(preview)
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual(len(result["done"]), 2)
+        self.assertTrue(self.extra.exists())
+
+    def test_smart_uses_subscription_order_and_protects_unverified_versions(self):
+        from app.controller.subscriptions import release_policy
+        rows = self.duplicates()
+        for r in rows:
+            r.update(height=1080, source_profile=dict(
+                edition="LTX" if r["key"] == self.extra_key else "普通",
+                source_chinese=r["key"] != self.extra_key))
+        def advice(**policy):
+            with patch.object(release_policy, "load", return_value=dict(settings=release_policy.validate(policy))):
+                return self.library.suggest({"versions": self.versions})["plans"][self.work_key]
+        self.assertEqual(advice()["best"], self.extra_key)
+        self.assertNotEqual(advice(preset="balanced")["best"], self.extra_key)
+        self.assertNotEqual(advice(preset="custom", order=list(reversed(release_policy.TIERS)))["best"], self.extra_key)
+        self.assertFalse(advice(protect=["ABF-123"])["best"])
+        self.assertFalse(advice()["drop"])
+        self.library.groups[self.work_key]["kinds"] = ["parts"]
+        self.assertFalse(advice()["best"])
+        with self.assertRaises(HTTPException):
+            self.library.suggest({"versions": {self.work_key: "stale"}})
+
+    def test_smart_handles_pending_and_guarded_files(self):
+        rows = self.duplicates()
+        def advice():
+            return self.library.suggest({"versions": self.versions})["plans"][self.work_key]
+        for r in rows:
+            r.update(sha256="same", protected="做种路径")
+        self.assertFalse(advice()["drop"])
+        rows[0].update(pending=True)
+        self.assertIn("保留原片", advice()["message"])
+        self.assertTrue(advice()["review"])
+        self.assertFalse(advice()["best"])
+
     def test_duplicate_guard_keeps_survivor_and_tracks_restore(self):
         rows = self.duplicates()
         bad = self.library.preview(dict(self.request_payload, keys=[r["key"] for r in rows]))
