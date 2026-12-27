@@ -15,6 +15,7 @@ from .scanner import (
     SubtitleMatch,
     analyze_video,
     build_scan_result,
+    directory_lookup,
     find_cover,
     find_nfo,
     find_subtitles,
@@ -419,6 +420,7 @@ class ScanCache:
         changed_files = 0
         changed_paths: list[str] = []
 
+        directory = directory_lookup()
         for index, video in enumerate(videos, start=1):
             ensure_active()
             path_key = str(video)
@@ -427,7 +429,8 @@ class ScanCache:
                 stat = video.stat()
                 size_bytes = int(stat.st_size)
                 mtime_ns = int(stat.st_mtime_ns)
-                sidecar_signature = self._sidecar_signature(video)
+                sidecars = directory(video.parent)
+                sidecar_signature = self._sidecar_signature(video, sidecars)
             except OSError:
                 if progress:
                     progress(index, total, video)
@@ -450,7 +453,7 @@ class ScanCache:
 
             if movie is None:
                 ensure_active()
-                movie = analyze_video(video)
+                movie = analyze_video(video, sidecars)
                 changed_files += 1
                 changed_paths.append(path_key)
 
@@ -479,9 +482,9 @@ class ScanCache:
                 continue
         return str(path.parent)
 
-    def _sidecar_signature(self, video: Path) -> str:
-        sidecars = [path for path in (find_nfo(video), find_cover(video)) if path]
-        sidecars.extend(subtitle.path for subtitle in find_subtitles(video))
+    def _sidecar_signature(self, video: Path, directory=None) -> str:
+        sidecars = [path for path in (find_nfo(video, directory), find_cover(video, directory)) if path]
+        sidecars.extend(subtitle.path for subtitle in find_subtitles(video, directory))
         parts: list[str] = []
         for sidecar in sorted(set(sidecars), key=lambda item: str(item).lower()):
             try:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
+from functools import lru_cache
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -108,6 +110,36 @@ class ScanResult:
 ScanProgress = Callable[[int, int, Path | None], None]
 
 
+class SidecarIndex:
+    """Per-scan lookup for large flat folders. No shared, stale filesystem cache."""
+
+    def __init__(self, parent: Path):
+        self.named = {}
+        self.subs = []
+        suffixes = IMAGE_EXTS | SUBTITLE_EXTS | {".nfo"}
+        for item in parent.iterdir():
+            ext = item.suffix.lower()
+            if ext not in suffixes or item.is_symlink() or not item.is_file():
+                continue
+            if ext in SUBTITLE_EXTS:
+                self.subs.append((item.stem.lower(), item))
+            else:
+                self.named.setdefault(item.name.lower(), item)
+        self.subs.sort(key=lambda pair: pair[0])
+
+    def subtitles(self, stem: str):
+        start = bisect_left(self.subs, stem, key=lambda pair: pair[0])
+        for i in range(start, len(self.subs)):
+            name, path = self.subs[i]
+            if not name.startswith(stem):
+                break
+            yield path
+
+
+def directory_lookup():
+    return lru_cache(maxsize=16)(SidecarIndex)
+
+
 def scan_libraries(
     media_dirs: list[Path],
     excluded_dirs: list[Path] | None = None,
@@ -127,8 +159,9 @@ def scan_libraries(
     total = len(videos)
     if progress:
         progress(0, total, None)
+    directory = directory_lookup()
     for index, video in enumerate(videos, start=1):
-        files.append(analyze_video(video))
+        files.append(analyze_video(video, directory(video.parent)))
         if progress:
             progress(index, total, video)
 
@@ -232,8 +265,8 @@ def is_relative_to(path: Path, parent: Path) -> bool:
         return False
 
 
-def analyze_video(path: Path) -> MovieFile:
-    nfo = find_nfo(path)
+def analyze_video(path: Path, index: SidecarIndex | None = None) -> MovieFile:
+    nfo = find_nfo(path, index)
     info = read_nfo(nfo) if nfo else {}
     ignored = detect_ignored_name(path)
     parsed_title, parsed_year = parse_title_year(path.stem)
@@ -246,7 +279,7 @@ def analyze_video(path: Path) -> MovieFile:
         group_key, group_source = f"ignored:{str(path.resolve()).lower()}", "未知"
     else:
         group_key, group_source = build_group_key(title, year, imdb_id, tmdb_id, catalog_number)
-    subtitles = tuple(find_subtitles(path))
+    subtitles = tuple(find_subtitles(path, index))
     return MovieFile(
         path=path,
         title=title,
@@ -264,29 +297,31 @@ def analyze_video(path: Path) -> MovieFile:
         ignored=ignored,
         chinese_markers=tuple(detect_chinese_markers(path)),
         subtitles=subtitles,
-        cover_path=find_cover(path),
+        cover_path=find_cover(path, index),
     )
 
 
-def find_nfo(video: Path) -> Path | None:
-    return find_sibling(video, f"{video.stem}.nfo")
+def find_nfo(video: Path, index: SidecarIndex | None = None) -> Path | None:
+    return find_sibling(video, f"{video.stem}.nfo", index)
 
 
-def find_cover(video: Path) -> Path | None:
+def find_cover(video: Path, index: SidecarIndex | None = None) -> Path | None:
     for ext in IMAGE_EXTS:
-        match = find_sibling(video, f"{video.stem}-poster{ext}")
+        match = find_sibling(video, f"{video.stem}-poster{ext}", index)
         if match:
             return match
     return None
 
 
-def find_sibling(video: Path, name: str) -> Path | None:
+def find_sibling(video: Path, name: str, index: SidecarIndex | None = None) -> Path | None:
     candidate = video.parent / name
+    if index is not None:
+        return index.named.get(name.lower())
     if candidate.exists() and candidate.is_file():
         return candidate
     expected = name.lower()
     for item in video.parent.iterdir():
-        if item.is_file() and item.name.lower() == expected:
+        if item.name.lower() == expected and item.is_file():
             return item
     return None
 
@@ -416,11 +451,12 @@ def detect_chinese_markers(path: Path) -> list[str]:
     return sorted(set(markers))
 
 
-def find_subtitles(video: Path) -> list[SubtitleMatch]:
+def find_subtitles(video: Path, index: SidecarIndex | None = None) -> list[SubtitleMatch]:
     matches: list[SubtitleMatch] = []
     video_stem_lower = video.stem.lower()
-    for candidate in video.parent.iterdir():
-        if not candidate.is_file() or candidate.suffix.lower() not in SUBTITLE_EXTS:
+    candidates = index.subtitles(video_stem_lower) if index else video.parent.iterdir()
+    for candidate in candidates:
+        if candidate.suffix.lower() not in SUBTITLE_EXTS or (not index and not candidate.is_file()):
             continue
         candidate_stem_lower = candidate.stem.lower()
         if not candidate_stem_lower.startswith(video_stem_lower):

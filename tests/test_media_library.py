@@ -136,6 +136,27 @@ class LibraryTests(unittest.TestCase):
         alias.write_bytes(b"other")
         self.assertEqual(len(scan_libraries(roots, excluded).groups),1)
 
+    def test_flat_folder_index_does_not_rescan_for_every_video(self):
+        root = self.root / "study3"
+        root.mkdir()
+        for i in range(100, 140):
+            (root / f"TEST-{i}.mp4").write_bytes(b"sample")
+            (root / f"TEST-{i}.zh-CN.srt").write_text("test")
+        (root / "test-100-poster.JPG").write_bytes(b"poster")
+        (root / "test-100.NFO").write_text("<movie><title>First</title></movie>")
+        calls = []
+        original = Path.iterdir
+        def count(p):
+            calls.append(p)
+            return original(p)
+        with patch.object(Path, "iterdir", count):
+            result = scan_libraries([root])
+        self.assertLessEqual(len(calls), 2)
+        self.assertEqual(result.total_files, 40)
+        self.assertTrue(all(len(f.subtitles) == 1 for f in result.files))
+        self.assertEqual(result.files[0].title, "First")
+        self.assertEqual(result.files[0].cover_path.name, "test-100-poster.JPG")
+
     def test_missing_cached_file_not_selectable(self):
         alias = self.root/"study3"/self.target.name
         alias.parent.mkdir()
