@@ -10,7 +10,8 @@ from fastapi.responses import RedirectResponse
 
 from ..shared.runtime import is_relative_to, is_under_any, resolved_roots, settings
 from .scan_state import scan_cache
-from .scanner import ScanResult, analyze_video, build_scan_result
+from .scanner import ScanResult, analyze_video, build_scan_result, in_recycle_dir
+from .duplicate_evidence import describe_groups
 from .system_settings import SystemSettingsService
 
 
@@ -38,7 +39,7 @@ def selectable_scan_dirs(media_dirs: list[Path], excluded_dirs: list[Path] | Non
                 child_path = child.resolve()
             except OSError:
                 child_path = child.absolute()
-            if (not child.is_symlink() and child.is_dir() and child.name != "moviemuse"
+            if (not child.is_symlink() and child.is_dir() and not in_recycle_dir(child) and child.name != "moviemuse"
                     and not is_under_any(child_path, excluded_roots)):
                 choices.append(child)
     return choices
@@ -56,7 +57,7 @@ def selected_scan_dirs(
     selected: list[Path] = []
     for raw_dir in raw_dirs:
         candidate = Path(raw_dir).resolve()
-        if (candidate.is_dir() and any(candidate != root and is_relative_to(candidate, root)
+        if (candidate.is_dir() and not in_recycle_dir(candidate) and any(candidate != root and is_relative_to(candidate, root)
                                       and candidate != root / "moviemuse" for root in roots)
                 and not is_under_any(candidate, excluded_roots)):
             selected.append(candidate)
@@ -70,10 +71,10 @@ def current_files(result, roots, trash):
     for item in result.files:
         for path in (item.path, *map(Path, item.linked_paths)):
             try:
-                if (not is_under_any(path, roots) or is_under_any(path, excluded)
+                if (in_recycle_dir(path) or not is_under_any(path, roots) or is_under_any(path, excluded)
                         or not path.is_file() or path.is_symlink()):
                     continue
-                files.append(item if path == item.path else analyze_video(path))
+                files.append(item if path == item.path and path.stat().st_size == item.size_bytes else analyze_video(path))
             except OSError:
                 continue
     return build_scan_result(files, list(result.scanned_dirs), list(result.missing_dirs))
@@ -127,6 +128,7 @@ def register_scan_routes(
     get_system_settings_service: Callable[[], SystemSettingsService],
     app_log: Callable[..., None],
     send_notification_event: Callable[..., Any],
+    completed_tasks: Callable = tuple,
 ) -> None:
     def saved_duplicate_scan_dirs(media_dirs: list[Path], trash_dir: Path) -> list[Path]:
         settings_data = get_system_settings_service().duplicate_scan()
@@ -185,8 +187,13 @@ def register_scan_routes(
         scan_alive = scan_cache.scan_alive()
         scan_stale = scan_cache.scan_stale()
         result = snapshot.result or ScanResult(tuple(), 0, 0, tuple(media_dirs), tuple(), tuple())
-        if result.files and snapshot.status == "completed":
+        if snapshot.status == "running":
+            result = ScanResult((), 0, 0, snapshot.scanned_dirs)
+        elif result.files:
             result = current_files(result, media_dirs, trash_dir)
+        groups = [scan_group_payload(group) for group in result.groups]
+        if groups:
+            describe_groups(groups, data_dir, completed_tasks())
         duplicate_group_keys = {group.key for group in result.groups}
         scan_choices = selectable_scan_dirs(media_dirs, exclusions(media_dirs, trash_dir))
         saved_scan_dirs = saved_duplicate_scan_dirs(media_dirs, trash_dir)
@@ -221,7 +228,7 @@ def register_scan_routes(
             "scanned_dirs": [str(path) for path in result.scanned_dirs],
             "missing_dirs": [str(path) for path in result.missing_dirs],
             "files": [scan_file_payload(file) for file in result.files],
-            "groups": [scan_group_payload(group) for group in result.groups],
+            "groups": groups,
             "single_files": [
                 scan_file_payload(file)
                 for file in result.files

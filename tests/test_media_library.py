@@ -1,6 +1,7 @@
 """All deletion tests use synthetic bytes under TemporaryDirectory and in-process HTTP transports."""
 import json
 import os
+import time
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -282,6 +283,173 @@ class LibraryTests(unittest.TestCase):
         self.manage("unblock",rule["av"],origin=rule["origin"])
         self.assertFalse(self.subs.download_blocked(AV))
         self.assertTrue(self.target.exists())
+
+    def enable(self):
+        self.library.automatic(dict(enabled=True, confirm=True))
+        result = self.library.listing(True)
+        self.assertTrue(result["automatic"])
+        self.assertEqual(result["coverage"]["armed"], 1, result)
+
+    def later(self):
+        with patch("app.controller.media_links.time.time", return_value=time.time()+320):
+            self.library.poll()
+
+    def test_automatic_requires_confirmation_and_two_scheduled_checks(self):
+        self.assertFalse(self.library.listing()["automatic"])
+        with self.assertRaises(HTTPException):
+            self.library.automatic(dict(enabled=True))
+        with self.assertRaises(HTTPException):
+            self.library.automatic(dict(enabled="yes",confirm=True))
+        self.enable()
+        self.target.unlink()
+        self.absent = True
+        self.library.poll()
+        self.library.poll()
+        with patch("app.controller.media_links.time.time", return_value=time.time()+310):
+            self.assertTrue(self.library.listing(True)["items"][0]["pending"])
+        self.assertFalse(any(method=="POST" for method,_ in self.logged))
+        self.later()
+        self.assertFalse(self.source.exists() or self.seeds)
+        self.assertTrue(self.work.exists() and self.side.exists())
+        self.assertTrue(self.subs.get_subscribed_av())
+        row, = self.library.listing()["trash"]
+        self.assertTrue(row["automatic"])
+        self.assertEqual(len(row["files"]),1)
+        self.later()
+        self.assertEqual(self.logged.count(("POST","/api/v2/torrents/delete")),1)
+        self.manage("restore",row["key"])
+        self.assertTrue(self.source.exists() and self.seeds)
+        self.later()
+        self.assertTrue(self.source.exists() and self.seeds)
+
+    def test_disabled_and_preexisting_deletions_are_not_replayed(self):
+        self.target.unlink()
+        self.absent = True
+        self.library.automatic(dict(enabled=True,confirm=True))
+        self.library.poll()
+        self.later()
+        self.assertTrue(self.library.listing()["items"][0]["pending"])
+        self.assertTrue(self.seeds and self.source.exists())
+        self.manage("dismiss",self.key)
+        self.later()
+        self.assertFalse(self.library.listing()["items"])
+
+    def test_disabled_during_wait(self):
+        self.enable()
+        self.target.unlink()
+        self.absent = True
+        self.library.poll()
+        self.library.automatic(dict(enabled=False, confirm=True))
+        self.library.automatic(dict(enabled=True, confirm=True))
+        self.later()
+        self.assertTrue(self.seeds and self.source.exists())
+
+    def test_ambiguous_seed_stays_manual_after_failed_attempt(self):
+        self.enable()
+        self.target.unlink()
+        self.absent = self.multi = True
+        self.library.poll()
+        self.later()
+        row, = self.library.listing()["items"]
+        self.assertIn("手动",row["reason"])
+        self.multi = False
+        self.later()
+        self.assertTrue(self.source.exists() and self.seeds)
+
+    def test_replaced_source_or_active_task_never_detached(self):
+        self.enable()
+        self.target.unlink()
+        self.absent = True
+        self.library.poll()
+        self.tasks.append(dict(status="waiting_worker",input_path=str(self.source)))
+        self.later()
+        self.tasks.clear()
+        self.source.write_bytes(b"change")
+        os.utime(self.source, (1,1))
+        self.assertTrue(self.preview()["skipped"])
+        self.assertTrue(self.source.exists() and self.seeds)
+
+    def test_backfill_completed_history_without_subscription(self):
+        self.subs.unsubscribe_av(AV)
+        self.tasks.append(dict(av_id=AV,status="completed",torrent_hash=HASH,
+                               input_path=str(self.source),output_path=str(self.target)))
+        with patch.object(resident, "jobs", return_value=[]):
+            self.enable()
+            card, = self.library.listing()["items"]
+            self.assertEqual(card["binding"],"已完成转码")
+            self.target.unlink()
+            self.absent = True
+            self.library.poll()
+            self.later()
+            self.assertFalse(self.seeds or self.source.exists())
+
+    def test_legacy_hardlink_without_subscription_and_conflict(self):
+        self.subs.unsubscribe_av(AV)
+        self.target.unlink()
+        os.link(self.source,self.target)
+        with patch.object(resident, "jobs", return_value=[]):
+            self.enable()
+            card, = self.library.listing()["items"]
+            self.assertEqual(card["binding"],"硬链接")
+            self.tasks.append(dict(av_id=AV,status="completed",torrent_hash="e"*40,
+                                   input_path=str(self.source),output_path=str(self.target)))
+            self.assertEqual(self.library.listing(True)["coverage"]["armed"],0)
+            self.target.unlink()
+            self.absent=True
+            self.library.poll()
+            self.later()
+            self.assertTrue(self.preview()["skipped"])
+            self.assertTrue(self.source.exists() and self.seeds)
+
+    def test_unknown_media_needs_manual_review(self):
+        self.subs.unsubscribe_av(AV)
+        with patch.object(resident,"jobs",return_value=[]):
+            self.library.automatic(dict(enabled=True,confirm=True))
+            self.assertEqual(self.library.listing(True)["coverage"]["linked"],0)
+            self.target.unlink()
+            self.absent = True
+            self.library.poll()
+            self.later()
+            self.assertTrue(self.library.listing()["items"][0]["pending"])
+            self.assertTrue(self.preview()["skipped"])
+            self.assertTrue(self.source.exists() and self.seeds)
+
+    def test_subscription_only_is_a_manual_candidate(self):
+        with patch.object(resident, "jobs", return_value=[]):
+            self.library.automatic(dict(enabled=True,confirm=True))
+            self.assertEqual(self.library.listing(True)["coverage"]["armed"],0)
+            self.target.unlink()
+            self.absent = True
+            self.library.poll()
+            self.later()
+            self.assertTrue(self.source.exists() and self.seeds)
+            self.assertTrue(self.preview()["items"])
+
+    def test_returning_path_or_live_item_prevents_recycle(self):
+        self.enable()
+        self.target.unlink()
+        self.absent = True
+        self.library.poll()
+        self.absent = False
+        self.later()
+        self.assertTrue(self.source.exists() and self.seeds)
+        self.absent = True
+        self.library.poll()
+        self.target.write_bytes(b"back")
+        self.later()
+        self.assertTrue(self.source.exists() and self.seeds)
+
+    def test_migration_of_old_missing_entry_is_manual(self):
+        file = self.data / "library-links.json"
+        file.unlink()
+        (self.data / "library-observed.json").write_text(json.dumps({self.key:[ITEM,HASH]}))
+        self.target.unlink()
+        self.absent = True
+        self.library.automatic(dict(enabled=True,confirm=True))
+        self.library.poll()
+        self.later()
+        self.assertTrue(self.library.listing()["items"][0]["pending"])
+        self.assertTrue(self.source.exists() and self.seeds)
 
 
 if __name__ == "__main__":

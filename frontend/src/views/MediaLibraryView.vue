@@ -16,6 +16,16 @@
     <NoticeBanner v-for="n in data.notes" :key="n">{{ n }}</NoticeBanner>
     <NoticeBanner v-if="notice">{{ notice }}</NoticeBanner>
     <NoticeBanner v-if="failure" tone="error">{{ failure }}</NoticeBanner>
+    <section class="sync bar" aria-label="Jellyfin 删除联动">
+      <div class="flexible">
+        <strong>Jellyfin 删除联动</strong>
+        <p v-if="data.coverage?.observed != null">已跟踪 {{ data.coverage.observed }} 条播放路径 · 关联独立原片 {{ data.coverage.linked }} 条<span v-if="data.automatic"> · 纳入自动核对 {{ data.coverage.armed }} 条</span></p>
+        <p>{{ data.automatic ? '每 5 分钟核对。仅处理启用后已跟踪且两次确认缺失的唯一原片和种子。' : '当前只生成待清理记录。同步媒体库会补齐可核实的历史关联。' }}关联不明的记录需手动核对。</p>
+      </div>
+      <button role="switch" :aria-checked="!!data.automatic" aria-label="自动回收原片和移除 qB 种子" class="auto-switch" :disabled="!!busy || data.automatic == null" @click="setAutomatic">
+        <i aria-hidden="true"></i>自动回收原片和移除 qB 种子 · {{ data.automatic ? '已开' : '已关' }}
+      </button>
+    </section>
     <div v-if="tab === 'pending'" class="info">每 5 分钟核对已关联的播放文件与 Jellyfin 条目。两者都消失才列入这里。保留原片可忽略这次记录，清理前会再次核实。</div>
     <div v-if="tab === 'trash'" class="info">移入回收站不会释放磁盘空间。保留至少 7 天，之后可手动彻底删除。恢复会尝试重新添加原种并保持停止。Jellyfin 已自行删除的文件无法从这里恢复。</div>
     <div v-if="tab === 'blocks'" class="info">按番号拦截新订阅、自动下载和洗版。解除后可重新订阅，不会立即发起下载。</div>
@@ -26,6 +36,7 @@
           <option value="">全部状态</option><option value="standard">标准库</option><option value="hash">有关联种子记录</option>
           <option value="watched">已看</option><option value="unseen">未看</option><option value="favorite">已收藏</option>
           <option value="scan">本地扫描</option><option value="av1">AV1</option><option value="selected">已勾选</option>
+          <option value="original">已关联独立原片</option><option value="reason">需手动核对</option>
         </select>
         <select v-model="order" aria-label="排序">
           <option value="date">最新入库</option><option value="size">文件从大到小</option><option value="av">按番号分组</option>
@@ -60,9 +71,13 @@
           <strong>{{ c.av || c.name }}</strong>
           <div class="line" :title="c.name">{{ c.name }}</div>
           <div class="line">{{ [c.standard && '标准库', c.hash && 'qB', c.codec?.toUpperCase(), size(c.size)].filter(Boolean).join(' · ') }}</div>
+          <div v-if="c.binding" class="line" :title="c.reason || c.binding">{{ c.binding }}{{ c.reason && !c.pending ? ' · 手动核对' : '' }}</div>
+          <p v-if="c.pending" class="warn">{{ c.reason }}</p>
         </button>
         <details><summary>{{ c.pending ? '已移除播放版' : c.links.length ? '路径与硬链接' : '文件详情' }}</summary>
           <p>{{ c.path }}</p><p v-for="link in c.links" :key="link">同一文件 · {{ link }}</p>
+          <p v-if="c.original">关联原片 · {{ c.original }}</p>
+          <p v-if="c.reason">{{ c.reason }}</p>
           <p v-if="c.hash">qB · {{ c.hash }}</p>
           <button v-if="c.av" :disabled="!!busy" @click="manage('block', c, '将 ' + c.av + ' 加入不再下载名单？')">不再下载</button>
           <button v-if="c.pending" :disabled="!!busy" @click="manage('dismiss', c, '保留原片和种子，忽略这条删除记录？')">忽略并保留</button>
@@ -74,6 +89,7 @@
         <div class="flexible">
           <strong>{{ r.av || r.path }} · {{ date(r.created) }}</strong>
           <template v-if="tab === 'trash'">
+            <p v-if="r.automatic">Jellyfin 删除联动 · 已自动回收原片和备份种子</p>
             <p>{{ r.path }}</p>
             <p>{{ r.state === 'recycled' ? date(r.purge_at) + ' 后可彻底删除' : '操作中断，请复核' }} {{ r.hash ? ' · 含种子备份' : '' }} {{ r.missing ? ' · 播放版已在外部删除' : '' }}</p>
             <details><summary>共 {{ r.files.length }} 个文件</summary><p v-for="f in r.files" :key="f.path">{{ f.role }} · {{ f.path }}</p></details>
@@ -177,6 +193,16 @@ async function reload(refresh) {
   chosen.value.clear()
 }
 function load(refresh) { return run('正在读取媒体和做种记录…', () => reload(refresh)) }
+function setAutomatic() {
+  const enabled = !data.value.automatic
+  if (enabled && !window.confirm('确认启用自动回收？\n仅处理此后跟踪到的唯一关联。播放文件消失且 Jellyfin 条目持续不存在时，会备份并移除 qB 种子，将原片移入回收站。移动文件或在其他应用删除也可能触发。\n保留订阅、工作副本和配套文件。历史待清理记录仍需手动确认。')) return
+  return run('正在保存删除联动设置…', async () => {
+    const result = await postJson('/api/library/automatic', { enabled, confirm:true })
+    data.value.automatic = result.automatic
+    notice.value = enabled ? '已启用，将从本次同步开始跟踪。' : '自动回收已关闭。'
+    await reload(true)
+  })
+}
 function preview() {
   return run('正在核对路径、任务和种子…', async () => {
     review.value = await postJson('/api/library/preview', { keys: [...chosen.value], mode: mode.value, block: block.value })
@@ -214,6 +240,13 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.sync { background:var(--mm-surface); padding:14px 16px; border-radius:var(--mm-radius-md); }
+.sync p { color:var(--mm-muted); font-size:13px; margin-top:4px; }
+.auto-switch { display:flex; gap:9px; align-items:center; font-size:13px; }
+.auto-switch i { flex:none; background:var(--mm-muted); width:36px; height:21px; padding:3px; border-radius:16px; }
+.auto-switch i::before { content:""; display:block; width:15px; height:15px; border-radius:50%; background:white; }
+.auto-switch[aria-checked=true] i { background:var(--mm-primary); }
+.auto-switch[aria-checked=true] i::before { transform:translateX(15px); }
 .library { display:grid; gap:18px; min-width:0; font-size:14px; color:var(--mm-text); }
 .bar { display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
 .flexible { flex:1; min-width:120px; overflow-wrap:anywhere; }

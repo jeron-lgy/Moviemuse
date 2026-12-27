@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .duplicate_evidence import verify_groups
 from .scanner import (
     MovieFile,
     MovieGroup,
@@ -466,6 +467,8 @@ class ScanCache:
         ensure_active()
         missing_files = self._mark_missing(media_dirs, current_paths)
         result = build_scan_result(files, media_dirs, missing_dirs)
+        verify_groups(result, self._db_path.absolute(), ensure_active, progress)
+        ensure_active()
         return result, reused_files, changed_files, missing_files, tuple(changed_paths)
 
     def _scan_root_for(self, path: Path, media_dirs: list[Path]) -> str:

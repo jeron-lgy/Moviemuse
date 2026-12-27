@@ -1,6 +1,7 @@
 """Read catalog entries from Jellyfin. Detach only an exact single-file qB download."""
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 from pathlib import Path
@@ -25,6 +26,10 @@ def check(condition, message):
 
 class MediaClients:
     def __init__(self, settings):
+        self.catalog_scope = ""
+        self.catalog_paths = set()
+        self.catalog_locations = set()
+        self.shared_items = set()
         self.jf = settings.get("jellyfin") or {}
         self.qb = trial.downloader(settings.get("qbittorrent") or {})
         self.jelly = httpx.Client(base_url=self.jf.get("url") or "http://localhost",
@@ -47,11 +52,19 @@ class MediaClients:
     def catalog(self, roots):
         uid = self.user()
         folders = self.jelly.get("/Library/VirtualFolders").raise_for_status().json()
+        self.catalog_paths.clear()
+        self.catalog_locations.clear()
+        self.shared_items.clear()
+        self.catalog_scope = ""
+        scope = [uid, self.jf.get("url"), self.qb.get("url")]
+        items = set()
         seen = set()
         for folder in folders:
             locations = {Path(x) for x in folder.get("Locations") or []}
             if not any(loc.is_relative_to(root) or root.is_relative_to(loc) for root in roots for loc in locations):
                 continue
+            self.catalog_locations.update(locations)
+            scope.append((folder["ItemId"], sorted(map(str, locations))))
             start = 0
             while True:
                 data = self.jelly.get("/Items", params=dict(UserId=uid, ParentId=folder["ItemId"], Recursive="true",
@@ -64,11 +77,20 @@ class MediaClients:
                         if source.get("IsRemote") or not path or (path, item["Id"]) in seen:
                             continue
                         seen.add((path, item["Id"]))
+                        if item["Id"] in items:
+                            self.shared_items.add(item["Id"])
+                        items.add(item["Id"])
+                        self.catalog_paths.add(path)
                         yield item, source, path
                 start += len(data["Items"])
                 if start >= data["TotalRecordCount"]:
                     break
                 check(data["Items"], "媒体库返回不完整，请重新同步")
+        if self.catalog_locations:
+            self.catalog_scope = hashlib.sha256(repr(scope).encode()).hexdigest()
+
+    def covers(self, path):
+        return any(path.is_relative_to(root) and root.is_dir() for root in self.catalog_locations)
 
     def poster(self, key):
         check(ITEM.fullmatch(key), "无效的媒体条目")

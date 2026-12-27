@@ -638,6 +638,7 @@ def create_app() -> FastAPI:
     MediaLibrary(controller_services).register(application, standard_queue)
     register_scan_routes(
         application,
+        completed_tasks=lambda: controller_services.postprocess().list_tasks(limit=None),
         get_system_settings_service=lambda: get_system_settings_service(),
         app_log=lambda *args: app_log(*args),
         send_notification_event=lambda *args: send_notification_event(*args),

@@ -3,8 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from contextlib import closing
-import hashlib
-import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -18,16 +17,13 @@ from ..shared.runtime import settings
 from .catalog import canonical_av_id
 from .media_cleanup import Inventory, finished
 from .media_clients import MediaClients, Refused, check
-from .media_recycle import Recycle, RETENTION, inside, save_json
+from .media_recycle import Recycle, RETENTION, inside
 from .scan import exclusions, playback_dirs
 from .scan_state import scan_cache
-from .scanner import VIDEO_EXTS, detect_catalog_number, find_cover
+from .scanner import VIDEO_EXTS, detect_catalog_number, find_cover, in_recycle_dir
+from .media_links import MediaLinks, key_for, policy, set_policy
 from .subscriptions import resident, trial
 from .subscriptions.acquisition import subscription_download_lock
-
-
-def key_for(path):
-    return hashlib.sha256(str(path).encode()).hexdigest()[:32]
 
 
 def error(exc):
@@ -47,6 +43,7 @@ def card_for(path, av=""):
 
 def public(row):
     return dict(av=row["av"], path=row["path"], mode=row["mode"], hash=(row["seed"] or {}).get("hash"),
+                automatic=row.get("automatic", False),
                 block=row["block"], unsubscribe=bool(row["subscription"]), missing=row["pending"],
                 files=[{k:f[k] for k in ("path","role","size","links")} for f in row["files"]])
 
@@ -59,7 +56,9 @@ class MediaLibrary:
         self.cards = {}
         self.tokens = {}
         self.loaded = 0
+        self.last_scan = None
         self.notes = []
+        self.coverage = {}
 
     def client(self):
         return self.connect(self.services.system_settings().get())
@@ -68,57 +67,55 @@ class MediaLibrary:
         roots, trash, data = settings()
         return Recycle(data, trash, roots, self.services.subscriptions())
 
-    def removals(self, client, recycle, roots, jobs):
-        """Only report missing files previously seen on healthy mounts and absent from Jellyfin."""
-        store = recycle.dir.parent / "library-observed.json"
-        before = json.loads(store.read_bytes()) if store.exists() else {}
-        observed = dict(before)
-        pending = []
-        known = {r["path"] for r in recycle.entries()
-                 if r["state"] != "restored" and r["mode"] != "source"}
-        refs = {r["jellyfin_path"]:(r["id"], r["jellyfin_item_id"], r["qb_hash"])
-                for r in recycle.subs.get_subscribed_av()
-                if r.get("jellyfin_path") and r.get("jellyfin_item_id") and r.get("qb_hash")}
-        for name, values in finished(jobs).items():
-            if len(values) == 1:
-                job = values[0][0]
-                refs.setdefault(name, (job["av"], job["record"]["item"], job["hash"]))
-        uid = torrents = None
-        for name, (av, item, digest) in refs.items():
-            path = Path(name)
-            if not inside(path, roots) or path.is_symlink():
-                continue
-            key = key_for(path)
-            signature = [item, digest]
-            last = before.get(key, [])
-            if path.is_file():
-                if path.stat().st_nlink > 1:
-                    if torrents is None:
-                        torrents = client.torrents()
-                    original = (torrents.get(digest) or {}).get("content_path")
-                    if (original and original != name and inside(Path(original), settings()[0])
-                            and Path(original).is_file() and path.samefile(original)):
-                        signature.append(original)
-                observed[key] = signature
-            elif (last[:2] == signature and name not in known and path.parent.parent.is_dir()
-                  and not path.exists()):
-                uid = uid or client.user()
-                if client.missing(uid, item):
-                    pending.append(dict(card_for(path, av), ids=[item], pending=True, hash=digest,
-                                        original=last[2] if len(last) > 2 else ""))
-        if observed != before:
-            save_json(store, observed)
-        return pending
+    def automatic(self, payload: dict):
+        enabled = payload.get("enabled")
+        if payload.get("confirm") is not True or not isinstance(enabled, bool):
+            raise HTTPException(400, "请明确确认自动回收设置")
+        with self.lock:
+            set_policy(settings()[2], enabled)
+            self.loaded = 0
+        return dict(automatic=enabled)
 
     def poll(self):
         with self.lock, closing(self.client()) as client:
-            roots, trash, _ = settings()
-            items = self.removals(client, self.recycle(), playback_dirs(roots, trash), resident.jobs())
-            old = {c["key"] for c in self.cards.values() if c.get("pending")}
-            if old != {c["key"] for c in items}:
-                self.loaded = 0
+            self.collect(client, self.recycle(), poll=True)
 
-    def collect(self, client, recycle):
+    def auto_recycle(self, card, client, ledger, recycle):
+        # Only called from the scheduler, never by a page load or manual sync.
+        # Consume this observation before any external effect, even across a crash or restore.
+        row = ledger.rows[card["key"]]
+        row.pop("armed", None)
+        row["reason"] = "已尝试自动回收，不再重试"
+        ledger.save()
+        try:
+            with subscription_download_lock(card["av"]), trial.LOCK:
+                check(os.getenv("MOVIEMUSE_ACCEPTANCE") != "1" and os.getenv("MOVIEMUSE_SAFE_MODE") != "1",
+                      "安全模式下请手动核对")
+                check(card.get("armed") and card["armed"] == policy(recycle.dir.parent), "自动回收已关闭")
+                inv = Inventory(self.services, *settings()[:2], client)
+                plan = inv.plan(card, "all", False)
+                check(plan["seed"] and plan["seed"]["content_path"] == card["original"],
+                      "做种原片已变化")
+                check(not any(t.get("input_path") == card["original"] and t.get("output_path")
+                              and t.get("output_path") != card["path"] and Path(t["output_path"]).exists()
+                              for t in inv.tasks), "另有成品使用此原片")
+                # Native deletion does not opt into cancelling subscriptions, removing
+                # a work copy, sidecars, or creating a download block.
+                sources = [f for f in plan["files"] if f["role"] == "做种原片"]
+                check(len(sources) == 1 and sources[0]["links"] == 1, "仍有其他硬链接")
+                plan.update(files=sources, subscription=None, automatic=True)
+                check(not Path(card["path"]).exists() and card["armed"] == policy(recycle.dir.parent),
+                      "播放文件已恢复或策略已变化")
+                recycle.put(plan, client)
+                return True
+        except Exception as exc:
+            # Never loop on a failed operation, including a prior rollback.
+            card["reason"] = "请手动核对 · " + error(exc)
+            row["reason"] = card["reason"]
+            ledger.save()
+            return False
+
+    def collect(self, client, recycle, *, poll=False):
         roots, trash, data = settings()
         playback = playback_dirs(roots, trash)
         jobs = resident.jobs()
@@ -129,14 +126,15 @@ class MediaLibrary:
         if scan:
             for f in scan.files:
                 for path in [f.path, *map(Path, f.linked_paths)]:
-                    if not inside(path, roots) or inside(path, exclusions(roots, trash)):
+                    if in_recycle_dir(path) or not inside(path, roots) or inside(path, exclusions(roots, trash)):
                         continue
                     cards[str(path)] = dict(card_for(path), size=f.size_bytes, group=f.group_key, scan=True,
                                             codec="")
         try:
             for item, source, name in client.catalog(playback):
                 path = Path(name)
-                if not inside(path, playback) or path.suffix.lower() not in VIDEO_EXTS:
+                if (not inside(path, playback) or in_recycle_dir(path) or inside(path, exclusions(roots, trash))
+                        or path.suffix.lower() not in VIDEO_EXTS):
                     continue
                 card = cards.setdefault(name, card_for(path))
                 user = item.get("UserData") or {}
@@ -151,7 +149,8 @@ class MediaLibrary:
         except (httpx.HTTPError, Refused) as exc:
             notes.append(error(exc))
         try:
-            seeds = {t["content_path"]:h for h,t in client.torrents().items() if t.get("content_path")}
+            torrents = client.torrents()
+            seeds = {t["content_path"]:h for h,t in torrents.items() if t.get("content_path")}
         except (httpx.HTTPError, Refused) as exc:
             notes.append(error(exc))
             seeds = {}
@@ -161,7 +160,7 @@ class MediaLibrary:
         for path, card in list(cards.items()):
             p = Path(path)
             try:
-                if not p.is_file() or p.is_symlink():
+                if not p.is_file() or p.is_symlink() or p.resolve() != p.absolute():
                     del cards[path]
                     continue
                 info = p.stat()
@@ -169,6 +168,7 @@ class MediaLibrary:
                 del cards[path]
                 continue
             card["size"] = info.st_size
+            card["nlink"] = info.st_nlink
             identity = (info.st_dev, info.st_ino) if info.st_nlink > 1 and info.st_ino else path
             aliases[identity].append(path)
             if path in ready:
@@ -185,25 +185,43 @@ class MediaLibrary:
         groups = Counter(group for group, _ in {(c["group"], c.get("physical",p)) for p,c in cards.items()})
         for card in cards.values():
             card["versions"] = groups[card["group"]]
-        try:
-            for pending in self.removals(client, recycle, playback, jobs):
-                cards[pending["path"]] = pending
-        except (httpx.HTTPError, Refused) as exc:
-            notes.append(error(exc))
+        self.coverage = {}
+        if not notes and client.catalog_scope:
+            ledger = MediaLinks(data)
+            ledger.observe(cards, jobs, recycle.subs.get_subscribed_av(),
+                           self.services.postprocess().list_tasks(limit=None), torrents, roots, client)
+            self.coverage = dict(observed=sum(bool(c["ids"]) for c in cards.values()),
+                                 linked=sum(bool(c.get("original")) for c in cards.values()),
+                                 armed=sum(bool(ledger.rows.get(c["key"], {}).get("armed"))
+                                           for c in cards.values() if c["ids"]))
+            waiting = ledger.missing(client, playback, recycle, cards, poll)
+            ledger.save()
+            for record in waiting:
+                card = card_for(Path(record["path"]), record["av"])
+                card.update(record)
+                if record["eligible"] and self.auto_recycle(card, client, ledger, recycle):
+                    continue
+                for internal in ("armed", "scope", "since", "eligible"):
+                    card.pop(internal, None)
+                cards[record["path"]] = card
+        elif not notes:
+            notes.append("未找到匹配的 Jellyfin 播放目录，已暂停删除核对")
         self.notes = notes
         self.cards = {c["key"]:c for c in cards.values()}
+        self.last_scan = scan
         self.loaded = time.time()
 
     def listing(self, refresh: bool = False):
         with self.lock:
             recycle = self.recycle()
-            if refresh or self.loaded < time.time() - 300:
+            if refresh or self.loaded < time.time() - 300 or scan_cache.snapshot().result is not self.last_scan:
                 with closing(self.client()) as client:
                     self.collect(client, recycle)
             trash = [dict(public(r), key=r["key"], state=r["state"], created=r["created"],
                           purge_at=r["created"]+RETENTION) for r in recycle.entries()
                      if r["state"] not in {"restored","purged"}]
             return dict(items=list(self.cards.values()), trash=sorted(trash,key=lambda r:-r["created"]),
+                        automatic=bool(policy(recycle.dir.parent)), coverage=self.coverage,
                         blocks=list(recycle.subs.download_exclusions().values()), notes=self.notes, at=self.loaded)
 
     def cover(self, key: str):
@@ -302,10 +320,9 @@ class MediaLibrary:
                 elif op == "dismiss":
                     card = self.cards.get(key)
                     check(card and card.get("pending"), "已处理")
-                    file = recycle.dir.parent / "library-observed.json"
-                    observed = json.loads(file.read_bytes())
-                    observed.pop(key, None)
-                    save_json(file, observed)
+                    ledger = MediaLinks(recycle.dir.parent)
+                    ledger.rows.pop(key, None)
+                    ledger.save()
                 else:
                     row = recycle.read(key)
                     with subscription_download_lock(row["av"]), trial.LOCK:
@@ -328,3 +345,4 @@ class MediaLibrary:
         app.post("/api/library/preview")(self.preview)
         app.post("/api/library/commit")(self.commit)
         app.post("/api/library/manage")(self.manage)
+        app.post("/api/library/automatic")(self.automatic)

@@ -21,7 +21,7 @@
       <PageHeader
         kicker="媒体扫描"
         title="重复视频"
-        description="扫描播放目录，按封面核对重复版本或发送字幕。"
+        description="自动跳过旧回收目录。仅对同组同大小文件校验完整 SHA-256，硬链接合并显示。"
       >
         <template #actions>
           <BaseButton type="button" :disabled="loading" @click="loadScan">刷新</BaseButton>
@@ -42,6 +42,7 @@
           </BaseButton>
         </template>
       </PageHeader>
+      <p v-if="scanRunning && scan.current_path?.startsWith('SHA-256')" class="hash-progress">正在核实视频内容 · {{ scan.current_path }}</p>
       <div class="status-metrics">
         <article v-for="item in statusItems" :key="item.label" :class="{ 'progress-metric': item.progress }">
           <span>{{ item.label }}</span>
@@ -161,7 +162,7 @@
           <div class="groups-toolbar-main">
             <div class="groups-copy">
               <h2>重复组数据</h2>
-              <p>移动优先于字幕。</p>
+              <p>完全重复仅指标有相同校验值的视频。请另核对配套文件和做种路径。</p>
             </div>
             <div class="batch-actions">
               <BaseButton type="button" size="sm" :variant="autoRules.move ? 'danger' : ''" @click="toggleBatch('move')">批量重复</BaseButton>
@@ -170,6 +171,11 @@
               <BaseButton variant="primary" type="button" size="sm" :disabled="!subtitleSelection.length || submittingAction" @click="submitPaths('/scan/subtitles', subtitleSelection)">发送到字幕</BaseButton>
               <BaseButton type="button" size="sm" :disabled="!groups.length && !singleFiles.length" @click="clearManualSelection">清空选择</BaseButton>
             </div>
+          </div>
+          <div class="kind-filter" aria-label="按版本关系筛选">
+            <button v-for="(label, kind) in kindLabels" :key="kind" type="button" :aria-pressed="kindFilter === kind" @click="kindFilter = kind">
+              {{ label }} {{ kind === 'all' ? groups.length : groups.filter(g => g.kinds?.includes(kind)).length }}
+            </button>
           </div>
           <div class="groups-toolbar-sub">
             <div class="selection-summary">
@@ -216,7 +222,7 @@
                 <strong>{{ group.title || group.files?.[0]?.name || group.key }}</strong>
                 <span>{{ group.source || '重复组' }} · {{ group.files?.length || 0 }} 个文件</span>
               </div>
-              <span class="mm-pill">{{ group.year || '未知年份' }}</span>
+              <span class="mm-pill">{{ group.kinds?.map(k => kindLabels[k]).join(' · ') || '待核对' }}</span>
             </div>
 
             <div class="file-list">
@@ -245,6 +251,7 @@
                 <div class="file-main">
                   <strong>
                     <span>{{ file.name || file.path }}</span>
+                    <em v-for="role in file.roles" :key="role" class="relation" :title="file.sha256 || role">{{ role }}</em>
                     <span v-if="file.linked_paths?.length" :title="file.linked_paths.join('\n')">同一文件另有 {{ file.linked_paths.length }} 个硬链接</span>
                     <em v-if="isNewFile(file)" class="new-badge">NEW</em>
                   </strong>
@@ -334,6 +341,8 @@ const message = ref('')
 const errorMessage = ref('')
 const searchQuery = ref('')
 const resultFilter = ref('all')
+const kindFilter = ref('all')
+const kindLabels = { all:'全部分组', exact:'完全重复', transcode:'原片与转码', parts:'疑似分段 / 特典', other:'其他版本' }
 const directoryManagerOpen = ref(false)
 const directoryManagerQuery = ref('')
 const directoryManagerTab = ref('selected')
@@ -351,6 +360,7 @@ const normalizedSearchQuery = computed(() => searchQuery.value.trim().toLowerCas
 const changedPathSet = computed(() => new Set(scan.value.mode === 'full' ? [] : (scan.value.changed_paths || [])))
 const showOnlyNew = computed(() => resultFilter.value === 'new')
 const emptyText = computed(() => {
+  if (kindFilter.value !== 'all') return '当前筛选条件下没有分组。'
   if (showOnlyNew.value) return '当前没有新增扫描结果。'
   if (searchQuery.value) return '没有匹配的扫描结果。'
   return '当前没有扫描结果。'
@@ -358,8 +368,9 @@ const emptyText = computed(() => {
 const filteredGroups = computed(() => {
   const query = normalizedSearchQuery.value
   const onlyNew = showOnlyNew.value
-  if (!query && !onlyNew) return groups.value
-  return groups.value
+  const rows = kindFilter.value === 'all' ? groups.value : groups.value.filter(g => g.kinds?.includes(kindFilter.value))
+  if (!query && !onlyNew) return rows
+  return rows
     .map((group) => {
       let files = group.files || []
       if (onlyNew) {
@@ -375,6 +386,7 @@ const filteredGroups = computed(() => {
     .filter(Boolean)
 })
 const filteredSingleFiles = computed(() => {
+  if (kindFilter.value !== 'all') return []
   const query = normalizedSearchQuery.value
   return singleFiles.value.filter((file) => {
     if (showOnlyNew.value && !isNewFile(file)) return false
@@ -542,7 +554,7 @@ function isLowPriority(row) {
 }
 
 function matchesMoveStrategy(group, row) {
-  if (!group) return false
+  if (!group || group.kinds?.some(k => ['parts','transcode'].includes(k))) return false
   const stats = groupStats(group)
   return (stats.has4k || stats.hasSubtitle || stats.hasUncensored) && isLowPriority(row)
 }
@@ -838,6 +850,11 @@ function formatStatus(status) {
 </script>
 
 <style scoped>
+.kind-filter { display:flex; flex-wrap:wrap; gap:6px; }
+.kind-filter button { border-radius:var(--mm-radius-sm); padding:6px 10px; color:var(--mm-muted); font-size:13px; }
+.kind-filter [aria-pressed=true], .relation { background:var(--mm-primary-soft); color:var(--mm-primary); }
+.relation { padding:2px 6px; font-size:12px; font-style:normal; border-radius:var(--mm-radius-sm); }
+.hash-progress { overflow-wrap:anywhere; color:var(--mm-muted); font-size:13px; }
 .group-poster { width: 60px; max-height: 86px; object-fit: cover; border-radius: var(--mm-radius-sm); }
 .directory-picker-list .dir-row:has(.children) { grid-template-columns: auto auto 1fr auto; }
 .children { color: var(--mm-primary); font-size: 12px; white-space: nowrap; }

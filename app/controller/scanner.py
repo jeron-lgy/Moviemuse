@@ -10,6 +10,13 @@ from typing import Callable, Iterable
 
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".avi", ".m4v", ".ts", ".webm"}
+TRASH_NAMES = {".mdc-trash", ".trash", ".recycle", "#recycle", "$recycle.bin", "@recycle", ".recycle.bin", "trash"}
+
+
+def in_recycle_dir(path: Path) -> bool:
+    return any(p.casefold() in TRASH_NAMES or re.fullmatch(r"\.trash-\d+", p, re.I) for p in path.parts)
+
+
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".sup", ".idx", ".sub"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 CHINESE_SUB_SUFFIXES = {"-c", ".zh", ".zho", ".chi", ".chs", ".cht", ".sc", ".tc", ".中字", ".简体", ".繁体"}
@@ -176,6 +183,8 @@ def build_scan_result(
     # Merge actual hard links only. Names and file sizes are not proof of identity.
     unique = {}
     for movie in files:
+        if in_recycle_dir(movie.path):
+            continue
         key = movie.path
         try:
             info = movie.path.stat()
@@ -220,7 +229,7 @@ def iter_video_files(root: Path, excluded_roots: tuple[Path, ...]) -> Iterable[P
         resolved_root = root.resolve()
     except OSError:
         resolved_root = root.absolute()
-    if is_under_any(resolved_root, excluded_roots):
+    if in_recycle_dir(resolved_root) or is_under_any(resolved_root, excluded_roots):
         return
 
     stack = [root]
@@ -231,6 +240,8 @@ def iter_video_files(root: Path, excluded_roots: tuple[Path, ...]) -> Iterable[P
         except OSError:
             continue
         for child in children:
+            if in_recycle_dir(Path(child.name)):
+                continue
             try:
                 resolved_child = child.resolve()
             except OSError:

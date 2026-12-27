@@ -10,7 +10,7 @@ from .media_clients import check
 from .media_recycle import describe, fingerprint, inside, related, stamp, straight
 from .postprocessing import standard
 from .postprocess_service import TERMINAL_TASK_STATUSES
-from .scanner import VIDEO_EXTS
+from .scanner import VIDEO_EXTS, in_recycle_dir
 from .subscriptions import resident
 
 
@@ -67,10 +67,11 @@ class Inventory:
         pending = bool(card.get("pending"))
         check(not self.playing.intersection(ids), "影片正在播放")
         check(not block or av, "无法识别番号，请取消不再下载")
-        check(inside(target, self.roots) and not inside(target, [self.trash])
+        check(inside(target, self.roots) and not inside(target, [self.trash]) and not in_recycle_dir(target)
               and target.suffix.lower() in VIDEO_EXTS, "播放文件超出范围")
         straight(target)
         if pending:
+            check(not card.get("blocked"), "播放关联有冲突，请先核实条目与原片")
             check(mode == "all" and not target.exists() and target.parent.parent.is_dir()
                   and ids and all(self.client.missing(self.client.user(), key) for key in ids),
                   "请重新同步 Jellyfin 删除记录")
@@ -124,12 +125,17 @@ class Inventory:
             check(not pending or digest, "无法验证原片与种子")
         if pending:
             check(digest == card["hash"], "删除后种子绑定已变更")
+            if card.get("identity"):
+                current = stamp(source)
+                check(str(source) == card["original"] and card["identity"] == [
+                    current[k] for k in ("size", "mtime", "device", "inode")
+                ], "原片身份已变化，请手动核实")
         seed = None
         videos = {}
         if mode != "source" and not pending:
             videos[target] = "播放版"
         if mode != "playback" and source:
-            check(inside(source, self.roots) and not inside(source, [self.trash]) and
+            check(inside(source, self.roots) and not inside(source, [self.trash]) and not in_recycle_dir(source) and
                   source.suffix.lower() in VIDEO_EXTS and (source != target or mode == "all"),
                   "原片不在可管理位置")
             straight(source)

@@ -9,9 +9,52 @@ from unittest.mock import patch
 
 from app.controller.scan_state import SCAN_STALE_SECONDS, ScanCache, ScanSnapshot
 from app.controller.scanner import ScanResult
+from app.controller.duplicate_evidence import describe_groups, segments
+from app.controller.scan import scan_group_payload, selected_scan_dirs, current_files
 
 
 class DuplicateScanCacheTest(unittest.TestCase):
+    def test_verified_duplicates_history_parts_and_legacy_recycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "study3"
+            folder.mkdir()
+            for name in (".MDC-trash", ".Trash-1000", "#recycle", "$RECYCLE.BIN"):
+                hidden = folder / "nested" / name / "child"
+                hidden.mkdir(parents=True)
+                (hidden / "ABF-336.mp4").write_bytes(b"video")
+                self.assertFalse(selected_scan_dirs([root], [str(hidden)]))
+            a,b,c = [folder / ("ABF-336"+s+".mp4") for s in ("", "-4K", "-C")]
+            for path in (a,b):
+                path.write_bytes(b"video")
+            c.write_bytes(b"VIDEO")
+            data = root / "data"
+            cache = ScanCache()
+            cache.configure(data)
+            cache.start([folder],mode="full")
+            result = self.wait_for_scan(cache).result
+            self.assertEqual(result.total_files,3)
+            def categorized():
+                group = scan_group_payload(current_files(result,[root],root/"trash").groups[0])
+                describe_groups([group],data,[dict(status="completed",input_path=str(a),output_path=str(c))])
+                return group
+            group = categorized()
+            self.assertEqual(set(group["kinds"]),{"exact","transcode"})
+            self.assertEqual(sum("sha256" in f for f in group["files"]),2)
+            with patch("app.controller.duplicate_evidence.hashlib.sha256",side_effect=AssertionError):
+                cache.start([folder])
+                self.assertEqual(self.wait_for_scan(cache).status,"completed")
+            b.write_bytes(b"other")
+            self.assertNotIn("exact",categorized()["kinds"])
+
+    def test_parts_are_not_codecs_or_subtitle_labels(self):
+        def parts(*names):
+            return segments([{"path":name+".mp4"} for name in names])
+        self.assertEqual(len(parts("ABC-345.Part1","ABC-345.Part2","ABC-345")),2)
+        self.assertEqual(len(parts("ABC-345_1_8K","ABC-345_2_8K")),2)
+        self.assertEqual(len(parts("ABC-345A","ABC-345B")),2)
+        self.assertFalse(parts("ABC-345-C","ABC-345.H265","ABC-345.2025.2160p"))
+
     def wait_for_scan(self, cache: ScanCache, timeout: float = 5.0):
         deadline = time.time() + timeout
         while time.time() < deadline:
