@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -34,9 +35,18 @@ def settings() -> tuple[list[Path], Path, Path]:
     return media_dirs, trash_dir, data_dir
 
 
+_identity_lock = threading.Lock()
+
+
 def worker_id() -> str:
     """One identity per installation, independent of pairings, host names and the job DB."""
-    directory = settings()[2]
+    # On Windows the published name can become visible while rename still has
+    # an exclusive handle. Keep local readers out of that publication window.
+    with _identity_lock:
+        return _worker_id(settings()[2])
+
+
+def _worker_id(directory: Path) -> str:
     path = directory / "worker-id"
     if not path.exists():
         directory.mkdir(parents=True, exist_ok=True)
