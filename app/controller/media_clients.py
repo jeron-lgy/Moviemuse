@@ -1,0 +1,142 @@
+"""Read catalog entries from Jellyfin. Detach only an exact single-file qB download."""
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+import httpx
+
+from .jellyfin.library import jellyfin_auth_headers
+from .subscriptions import trial
+from .torrents import torrent_info_hash
+
+ITEM = re.compile(r"[a-fA-F0-9]{32}|[a-fA-F0-9-]{36}")
+
+
+class Refused(ValueError):
+    pass
+
+
+def check(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+class MediaClients:
+    def __init__(self, settings):
+        self.jf = settings.get("jellyfin") or {}
+        self.qb = trial.downloader(settings.get("qbittorrent") or {})
+        self.jelly = httpx.Client(base_url=self.jf.get("url") or "http://localhost",
+                                  headers=jellyfin_auth_headers(self.jf), timeout=20, trust_env=False)
+        self.downloads = httpx.Client(base_url=self.qb.get("url") or "http://localhost",
+                                     headers={"Authorization": "Bearer " + (self.qb.get("api_key") or "")},
+                                     timeout=15, trust_env=False)
+
+    def close(self):
+        self.downloads.close()
+        self.jelly.close()
+
+    def user(self):
+        check(self.jf.get("url") and self.jf.get("api_key"), "请先配置 Jellyfin")
+        matches = [u["Id"] for u in self.jelly.get("/Users").raise_for_status().json()
+                   if u["Name"] == self.jf.get("username")]
+        check(len(matches) == 1, "未找到唯一的 Jellyfin 用户")
+        return matches[0]
+
+    def catalog(self, roots):
+        uid = self.user()
+        folders = self.jelly.get("/Library/VirtualFolders").raise_for_status().json()
+        seen = set()
+        for folder in folders:
+            locations = {Path(x) for x in folder.get("Locations") or []}
+            if not any(loc.is_relative_to(root) or root.is_relative_to(loc) for root in roots for loc in locations):
+                continue
+            start = 0
+            while True:
+                data = self.jelly.get("/Items", params=dict(UserId=uid, ParentId=folder["ItemId"], Recursive="true",
+                    Fields="Path,MediaSources,DateCreated", IncludeItemTypes="Movie,Video,Episode", Limit=250,
+                    SortBy="SortName", SortOrder="Ascending", StartIndex=start, CollapseBoxSetItems="false")
+                ).raise_for_status().json()
+                for item in data["Items"]:
+                    for source in item.get("MediaSources") or [item]:
+                        path = source.get("Path") or item.get("Path") or ""
+                        if source.get("IsRemote") or not path or (path, item["Id"]) in seen:
+                            continue
+                        seen.add((path, item["Id"]))
+                        yield item, source, path
+                start += len(data["Items"])
+                if start >= data["TotalRecordCount"]:
+                    break
+                check(data["Items"], "媒体库返回不完整，请重新同步")
+
+    def poster(self, key):
+        check(ITEM.fullmatch(key), "无效的媒体条目")
+        response = self.jelly.get(f"/Items/{key}/Images/Primary", params={"maxWidth": 360, "quality": 85})
+        mime = response.headers.get("content-type", "").split(";")[0]
+        if response.status_code == 200 and mime in ("image/jpeg", "image/png", "image/webp"):
+            return response.content, mime
+        return None
+
+    def missing(self, uid, item):
+        return (ITEM.fullmatch(item) and self.jelly.get(f"/Users/{uid}/Items/{item}").status_code == 404)
+
+    def playing(self):
+        sessions = self.jelly.get("/Sessions").raise_for_status().json()
+        return {s["NowPlayingItem"].get("Id") for s in sessions if s.get("NowPlayingItem")}
+
+    def refresh(self):
+        self.jelly.post("/Library/Refresh").raise_for_status()
+
+    def torrents(self):
+        check(self.qb.get("api_key") and self.qb.get("url"), "qB 未配置，暂时不能确认做种关系")
+        rows = self.downloads.get("/api/v2/torrents/info").raise_for_status().json()
+        check(isinstance(rows, list), "无法读取 qB 清单")
+        return {r["hash"].lower(): r for r in rows}
+
+    def verify(self, digest, path, torrents):
+        t = torrents.get(digest)
+        check(t and re.fullmatch("[a-f0-9]{40}", digest), "未找到原 qB 任务，保留原文件")
+        check(t["content_path"] == str(path) and t.get("progress") == 1 and t.get("amount_left") == 0,
+              "下载未完成或路径已变")
+        check(t.get("state") in {"stoppedUP", "pausedUP", "uploading", "stalledUP", "queuedUP", "forcedUP"},
+              "qB 状态不可清理")
+        files = self.downloads.get("/api/v2/torrents/files", params={"hash":digest}).raise_for_status().json()
+        check(len(files) == 1 and files[0]["size"] == path.stat().st_size
+              and Path(t["save_path"]) / files[0]["name"] == path and ".." not in Path(files[0]["name"]).parts
+              and not Path(files[0]["name"]).is_absolute(), "多文件种子或文件归属不明确，保留下载")
+        return {k:t.get(k) or "" for k in ("save_path","category","tags","content_path","hash")} | {
+            "stopped": t["state"] in {"stoppedUP","pausedUP"}}
+
+    def export(self, digest):
+        raw = self.downloads.get("/api/v2/torrents/export", params={"hash":digest}).raise_for_status().content
+        check(torrent_info_hash(raw).lower() == digest, "无法备份并校验种子，已取消操作")
+        return raw
+
+    def _wait(self, digest, predicate):
+        for _ in range(25):
+            rows = self.downloads.get("/api/v2/torrents/info", params={"hashes":digest}).raise_for_status().json()
+            if predicate(rows):
+                return
+            time.sleep(.2)
+        raise Refused("qB 回执未确认，请在回收站复核")
+
+    def detach(self, seed):
+        digest = seed["hash"]
+        self.downloads.post("/api/v2/torrents/stop", data={"hashes":digest}).raise_for_status()
+        self._wait(digest, lambda rows: len(rows) == 1 and rows[0]["hash"] == digest
+                   and rows[0].get("state") in {"stoppedUP", "pausedUP"}
+                   and rows[0].get("content_path") == seed["content_path"])
+        self.downloads.post("/api/v2/torrents/delete",
+                            data={"hashes":digest, "deleteFiles":"false"}).raise_for_status()
+        self._wait(digest, lambda rows: rows == [])
+
+    def restore(self, seed, raw):
+        digest = seed["hash"]
+        check(torrent_info_hash(raw).lower() == digest, "种子备份不匹配")
+        if digest not in self.torrents():
+            self.downloads.post("/api/v2/torrents/add", files={"torrents":("restore.torrent",raw)},
+                data={"savepath":seed["save_path"], "category":seed["category"], "tags":seed["tags"],
+                      "stopped":"true", "autoTMM":"false", "skip_checking":"false"}).raise_for_status()
+        self._wait(digest, lambda rows: len(rows) == 1 and rows[0]["hash"] == digest
+                   and rows[0].get("content_path") == seed["content_path"])

@@ -97,6 +97,7 @@ def _file_to_dict(item: MovieFile) -> dict[str, Any]:
         "chinese_markers": list(item.chinese_markers),
         "subtitles": [_subtitle_to_dict(subtitle) for subtitle in item.subtitles],
         "cover_path": _path_to_str(item.cover_path),
+        "linked_paths": list(item.linked_paths),
     }
 
 
@@ -116,6 +117,7 @@ def _file_from_dict(data: dict[str, Any]) -> MovieFile:
         source_tag=str(data.get("source_tag") or ""),
         uncensored=bool(data.get("uncensored")),
         ignored=bool(data.get("ignored")),
+        linked_paths=tuple(data.get("linked_paths") or ()),
         chinese_markers=tuple(str(item) for item in data.get("chinese_markers") or []),
         subtitles=tuple(_subtitle_from_dict(item) for item in data.get("subtitles") or []),
         cover_path=_path_from_str(data.get("cover_path")),
@@ -406,6 +408,7 @@ class ScanCache:
                 ensure_active()
                 videos.append(video)
 
+        videos = list(dict.fromkeys(videos))
         total = len(videos)
         if progress:
             progress(0, total, None)

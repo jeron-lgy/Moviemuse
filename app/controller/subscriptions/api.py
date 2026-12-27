@@ -83,6 +83,8 @@ class SubscriptionAPI:
         if not isinstance(payload, dict) or not payload.get("id"):
             raise HTTPException(status_code=400, detail="番号信息格式不正确")
         payload["id"] = canonical_av_id(payload.get("id"))
+        if getattr(self.services.subscriptions(), "download_blocked", lambda _: False)(payload["id"]) is True:
+            raise HTTPException(409, "已列入不再下载，请先在媒体库解除")
         trial.guard_active(payload["id"])
         live = payload.pop("single_trial", False) is True
         self.services.log("info", "subscription", "开始订阅番号", {"stage": "subscribe_start", "av_id": payload.get("id")})
@@ -100,6 +102,8 @@ class SubscriptionAPI:
         service = self.services.subscriptions()
         state = trial.reserve(payload["id"], service, services=self.services) if live else None
         result = service.subscribe_av(payload)
+        if not result:
+            raise HTTPException(409, "该番号已被屏蔽")
         resident.set_enrollment(payload["id"], live)
         download_result = {"status": "queued", "message": "后台检查 Jellyfin 与 MTeam"}
         if state:
@@ -232,6 +236,8 @@ class SubscriptionAPI:
         return {"status": "ok", "subscription": subscription_api_record(updated)}
 
     async def api_update_av_wash(self, av_id: str, request: Request) -> dict[str, object]:
+        if getattr(self.services.subscriptions(), "download_blocked", lambda _: False)(av_id) is True:
+            raise HTTPException(409, "该番号已列入不再下载")
         if resident.enabled():
             raise HTTPException(409, "标准库使用智能追新，请在洗版策略中试算。历史媒体保留原状。")
         payload = await request.json()

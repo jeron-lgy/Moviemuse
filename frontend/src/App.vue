@@ -41,6 +41,11 @@
           </div>
         </div>
 
+        <RouterLink class="mm-nav-item" to="/library" title="封面媒体库">
+          <Images :size="20" />
+          <span>封面媒体库</span>
+        </RouterLink>
+
         <RouterLink class="mm-nav-item" to="/duplicates" title="重复视频">
           <Copy :size="20" />
           <span>重复视频</span>
@@ -101,6 +106,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Images,
   FileText,
   LayoutDashboard,
   ListChecks,

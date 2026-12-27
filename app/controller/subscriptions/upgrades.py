@@ -92,6 +92,8 @@ def enqueue(services, client, search, parent):
     service = services.subscriptions()
 
     def current_av():
+        if getattr(service, "download_blocked", lambda _: False)(av) is True:
+            return None
         return next((r for r in service.get_subscribed_av() if r["id"] == av), None)
 
     row = current_av()

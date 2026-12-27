@@ -79,6 +79,7 @@ from .controller.subscriptions.polling import SubscriptionPolling
 from .controller.subscriptions.schedule import SubscriptionSchedule
 from .controller.subscriptions import resident
 from .controller.subscriptions.standard_queue import StandardQueue
+from .controller.media_library import MediaLibrary
 from .controller.subscriptions.selection import SubscriptionSelection
 from .controller.subscriptions.wash import (
     WashRequests,
@@ -634,6 +635,7 @@ def create_app() -> FastAPI:
                 "standard": resident.enabled(), "production": bool(standard_queue)}
 
     console.register_dashboard(application)
+    MediaLibrary(controller_services).register(application, standard_queue)
     register_scan_routes(
         application,
         get_system_settings_service=lambda: get_system_settings_service(),

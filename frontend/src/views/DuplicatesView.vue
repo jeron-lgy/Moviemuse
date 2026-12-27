@@ -21,7 +21,7 @@
       <PageHeader
         kicker="媒体扫描"
         title="重复视频"
-        description="扫描重复视频，批量移动或发送字幕。"
+        description="扫描播放目录，按封面核对重复版本或发送字幕。"
       >
         <template #actions>
           <BaseButton type="button" :disabled="loading" @click="loadScan">刷新</BaseButton>
@@ -59,6 +59,7 @@
         <div class="panel-head">
           <div>
             <h2>扫描目录</h2>
+            <BaseButton v-if="scan.playback_dirs?.length" size="sm" :disabled="scanRunning" @click="selectPlayback">全部播放库</BaseButton>
             <p>选择扫描范围。</p>
           </div>
           <div class="scan-tools">
@@ -133,6 +134,7 @@
               <input v-model="draftSelectedPaths" type="checkbox" :value="path">
               <span class="dir-icon" aria-hidden="true"></span>
               <span>{{ compactPath(path) }}</span>
+              <button type="button" class="children" @click.stop.prevent="loadChildren(path)">下级</button>
             </label>
           </div>
           <div v-if="!filteredManagerDirs.length" class="compact-empty">没有匹配目录。</div>
@@ -164,7 +166,7 @@
             <div class="batch-actions">
               <BaseButton type="button" size="sm" :variant="autoRules.move ? 'danger' : ''" @click="toggleBatch('move')">批量重复</BaseButton>
               <BaseButton type="button" size="sm" :variant="autoRules.subtitle ? 'primary' : ''" @click="toggleBatch('subtitle')">批量字幕</BaseButton>
-              <BaseButton variant="danger" type="button" size="sm" :disabled="!moveSelection.length || submittingAction" @click="submitPaths('/move/jobs', moveSelection)">移动选中</BaseButton>
+              <BaseButton variant="danger" type="button" size="sm" :disabled="!moveSelection.length || submittingAction" @click="submitPaths('/move/jobs', moveSelection)">预览清理</BaseButton>
               <BaseButton variant="primary" type="button" size="sm" :disabled="!subtitleSelection.length || submittingAction" @click="submitPaths('/scan/subtitles', subtitleSelection)">发送到字幕</BaseButton>
               <BaseButton type="button" size="sm" :disabled="!groups.length && !singleFiles.length" @click="clearManualSelection">清空选择</BaseButton>
             </div>
@@ -210,6 +212,7 @@
           <article v-for="group in filteredGroups" :key="group.key" class="group-row">
             <div class="group-title">
               <div>
+                <img v-if="group.cover_path" class="group-poster" loading="lazy" alt="" :src="'/cover?path=' + encodeURIComponent(group.cover_path)">
                 <strong>{{ group.title || group.files?.[0]?.name || group.key }}</strong>
                 <span>{{ group.source || '重复组' }} · {{ group.files?.length || 0 }} 个文件</span>
               </div>
@@ -242,6 +245,7 @@
                 <div class="file-main">
                   <strong>
                     <span>{{ file.name || file.path }}</span>
+                    <span v-if="file.linked_paths?.length" :title="file.linked_paths.join('\n')">同一文件另有 {{ file.linked_paths.length }} 个硬链接</span>
                     <em v-if="isNewFile(file)" class="new-badge">NEW</em>
                   </strong>
                   <span>{{ file.path }}</span>
@@ -292,6 +296,7 @@
                 <div class="file-main">
                   <strong>
                     <span>{{ file.name || file.path }}</span>
+                    <span v-if="file.linked_paths?.length" :title="file.linked_paths.join('\n')">同一文件另有 {{ file.linked_paths.length }} 个硬链接</span>
                     <em v-if="isNewFile(file)" class="new-badge">NEW</em>
                   </strong>
                   <span>{{ file.path }}</span>
@@ -631,6 +636,27 @@ function closeDirectoryManager() {
   directoryManagerOpen.value = false
 }
 
+function selectPlayback() {
+  selectedPaths.value = [...scan.value.playback_dirs]
+  selectedPathsTouched.value = true
+  directoryManagerOpen.value = false
+  message.value = '已选播放库，排除标准下载、处理目录和回收站。点击全量扫描开始。'
+}
+async function loadChildren(path) {
+  try {
+    const data = await api('/api/scan/children?path=' + encodeURIComponent(path))
+    if (!data.paths.length) {
+      message.value = '没有可选子目录'
+      return
+    }
+    scan.value.selectable_scan_dirs = [...new Set([...scan.value.selectable_scan_dirs, ...data.paths])]
+    directoryManagerTab.value = 'all'
+    directoryManagerQuery.value = path
+  } catch (error) {
+    errorMessage.value = error.message
+  }
+}
+
 function applyDirectorySelection() {
   const available = new Set(scan.value.selectable_scan_dirs || [])
   selectedPaths.value = draftSelectedPaths.value.filter((path) => available.has(path))
@@ -760,6 +786,11 @@ function fileRowClass(group, file) {
 
 function submitPaths(action, paths) {
   if (!paths.length) return
+  if (action === '/move/jobs') {
+    sessionStorage.setItem('reviewPaths', JSON.stringify(paths))
+    window.location.assign('/library?scan=1')
+    return
+  }
   submittingAction.value = true
   const form = document.createElement('form')
   form.method = 'POST'
@@ -807,6 +838,10 @@ function formatStatus(status) {
 </script>
 
 <style scoped>
+.group-poster { width: 60px; max-height: 86px; object-fit: cover; border-radius: var(--mm-radius-sm); }
+.directory-picker-list .dir-row:has(.children) { grid-template-columns: auto auto 1fr auto; }
+.children { color: var(--mm-primary); font-size: 12px; white-space: nowrap; }
+
 .duplicates-view {
   display: grid;
   gap: 12px;

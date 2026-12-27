@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -40,6 +40,7 @@ class MovieFile:
     chinese_markers: tuple[str, ...]
     subtitles: tuple[SubtitleMatch, ...]
     cover_path: Path | None
+    linked_paths: tuple[str, ...] = ()
 
     @property
     def size_label(self) -> str:
@@ -122,6 +123,7 @@ def scan_libraries(
             continue
         videos.extend(iter_video_files(media_dir, excluded_roots))
 
+    videos = list(dict.fromkeys(videos))
     total = len(videos)
     if progress:
         progress(0, total, None)
@@ -138,7 +140,22 @@ def build_scan_result(
     media_dirs: list[Path],
     missing_dirs: list[Path] | None = None,
 ) -> ScanResult:
-    file_list = list(files)
+    # Merge actual hard links only. Names and file sizes are not proof of identity.
+    unique = {}
+    for movie in files:
+        key = movie.path
+        try:
+            info = movie.path.stat()
+            if info.st_nlink > 1 and info.st_ino:
+                key = (info.st_dev, info.st_ino)
+        except OSError:
+            pass
+        if key not in unique:
+            unique[key] = replace(movie, linked_paths=())
+        elif unique[key].path != movie.path:
+            first = unique[key]
+            unique[key] = replace(first, linked_paths=(*first.linked_paths, str(movie.path)))
+    file_list = list(unique.values())
     grouped: dict[str, list[MovieFile]] = {}
     for item in file_list:
         grouped.setdefault(item.group_key, []).append(item)
@@ -185,7 +202,7 @@ def iter_video_files(root: Path, excluded_roots: tuple[Path, ...]) -> Iterable[P
                 resolved_child = child.resolve()
             except OSError:
                 resolved_child = child.absolute()
-            if is_under_any(resolved_child, excluded_roots):
+            if child.is_symlink() or is_under_any(resolved_child, excluded_roots):
                 continue
             if child.is_dir():
                 stack.append(child)

@@ -165,6 +165,8 @@ class WeChatCommands:
         av = verification["payload"]
         self.subscription_library.apply_jellyfin_status(av, arm_library_notification=True, confirmation_source="baseline")
         saved = self.services.subscriptions().subscribe_av(av)
+        if not saved:
+            return {"status": "skipped", "message": "该番号已设置不再下载", "stats": {"pushed": 0, "completed": 0, "predownload": 0}}
         download_result = {"status": "skipped", "message": ""}
         if not subscription_is_in_library(saved):
             download_result = self.acquisition.download_av_from_mteam(saved)

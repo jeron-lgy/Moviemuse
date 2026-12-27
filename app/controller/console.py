@@ -53,5 +53,6 @@ class ConsolePages:
 
     def register_media_routes(self, app: FastAPI) -> None:
         app.add_api_route("/cover", self.cover, methods=["GET"])
+        app.add_api_route("/library", self.duplicates_page, methods=["GET"], response_class=HTMLResponse)
         app.add_api_route("/duplicates", self.duplicates_page, methods=["GET"], response_class=HTMLResponse)
         app.add_api_route("/scan-api", self.scan_api_page, methods=["GET"], response_class=HTMLResponse)

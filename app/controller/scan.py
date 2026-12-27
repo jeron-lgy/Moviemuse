@@ -14,6 +14,19 @@ from .scanner import ScanResult
 from .system_settings import SystemSettingsService
 
 
+PLAYBACK = ("moviemuse/library", "study_h265", "processed", "study3", "jav/app")
+
+
+def exclusions(roots, trash):
+    return [trash] + [base / name for base in roots for name in
+                      ("moviemuse/processing", "moviemuse/downloads", "moviemuse/trash", "trash")]
+
+
+def playback_dirs(roots, trash):
+    return selected_scan_dirs(roots, [str(base / name) for base in roots for name in PLAYBACK],
+                              exclusions(roots, trash))
+
+
 def selectable_scan_dirs(media_dirs: list[Path], excluded_dirs: list[Path] | None = None) -> list[Path]:
     choices: list[Path] = []
     excluded_roots = resolved_roots(excluded_dirs or [])
@@ -25,7 +38,8 @@ def selectable_scan_dirs(media_dirs: list[Path], excluded_dirs: list[Path] | Non
                 child_path = child.resolve()
             except OSError:
                 child_path = child.absolute()
-            if child.is_dir() and not is_under_any(child_path, excluded_roots):
+            if (not child.is_symlink() and child.is_dir() and child.name != "moviemuse"
+                    and not is_under_any(child_path, excluded_roots)):
                 choices.append(child)
     return choices
 
@@ -42,7 +56,9 @@ def selected_scan_dirs(
     selected: list[Path] = []
     for raw_dir in raw_dirs:
         candidate = Path(raw_dir).resolve()
-        if any(is_relative_to(candidate, root) for root in roots) and not is_under_any(candidate, excluded_roots):
+        if (candidate.is_dir() and any(candidate != root and is_relative_to(candidate, root)
+                                      and candidate != root / "moviemuse" for root in roots)
+                and not is_under_any(candidate, excluded_roots)):
             selected.append(candidate)
     return selected
 
@@ -73,6 +89,7 @@ def scan_file_payload(file: Any) -> dict[str, object]:
         "subtitles": [str(sub.path) for sub in file.subtitles],
         "group_key": file.group_key,
         "group_source": file.group_source,
+        "linked_paths": list(file.linked_paths),
         "cover_path": str(file.cover_path) if file.cover_path else None,
     }
 
@@ -100,25 +117,22 @@ def register_scan_routes(
         raw_dirs = settings_data.get("selected_scan_dirs")
         if not isinstance(raw_dirs, list):
             raw_dirs = []
-        choice_by_key = {scan_dir_identity(path): path for path in choices}
         selected: list[Path] = []
         seen: set[str] = set()
-        for path in selected_scan_dirs(media_dirs, [str(item) for item in raw_dirs], [trash_dir]):
+        for path in selected_scan_dirs(media_dirs, [str(item) for item in raw_dirs], exclusions(media_dirs, trash_dir)):
             key = scan_dir_identity(path)
-            if key in choice_by_key and key not in seen:
-                selected.append(choice_by_key[key])
+            if key not in seen:
+                selected.append(path)
                 seen.add(key)
         return selected
 
     def save_duplicate_scan_dirs(media_dirs: list[Path], trash_dir: Path, raw_dirs: list[str], allow_empty: bool = False) -> list[Path]:
-        choices = selectable_scan_dirs(media_dirs, [trash_dir])
-        choice_by_key = {scan_dir_identity(path): path for path in choices}
         selected: list[Path] = []
         seen: set[str] = set()
-        for path in selected_scan_dirs(media_dirs, raw_dirs, [trash_dir]):
+        for path in selected_scan_dirs(media_dirs, raw_dirs, exclusions(media_dirs, trash_dir)):
             key = scan_dir_identity(path)
-            if key in choice_by_key and key not in seen:
-                selected.append(choice_by_key[key])
+            if key not in seen:
+                selected.append(path)
                 seen.add(key)
         if not selected and not allow_empty:
             raise HTTPException(status_code=400, detail="请至少选择一个媒体子目录")
@@ -156,8 +170,10 @@ def register_scan_routes(
         scan_stale = scan_cache.scan_stale()
         result = snapshot.result or ScanResult(tuple(), 0, 0, tuple(media_dirs), tuple(), tuple())
         duplicate_group_keys = {group.key for group in result.groups}
-        scan_choices = selectable_scan_dirs(media_dirs, [trash_dir])
+        scan_choices = selectable_scan_dirs(media_dirs, exclusions(media_dirs, trash_dir))
         saved_scan_dirs = saved_duplicate_scan_dirs(media_dirs, trash_dir, scan_choices)
+        playback = playback_dirs(media_dirs, trash_dir)
+        scan_choices = list(dict.fromkeys(scan_choices + playback + saved_scan_dirs))
         return {
             "status": snapshot.status,
             "mode": snapshot.mode,
@@ -178,6 +194,7 @@ def register_scan_routes(
             "can_reset": snapshot.status == "running",
             "can_cancel": snapshot.status == "running",
             "active_scan_dirs": [str(path) for path in snapshot.scanned_dirs],
+            "playback_dirs": list(map(str, playback)),
             "selectable_scan_dirs": [str(path) for path in scan_choices],
             "selected_scan_dirs": [str(path) for path in saved_scan_dirs],
             "total_files": result.total_files,
@@ -194,6 +211,14 @@ def register_scan_routes(
             ],
         }
 
+    @app.get("/api/scan/children")
+    def children(path: str):
+        roots, trash, _ = settings()
+        allowed = selected_scan_dirs(roots, [path], exclusions(roots, trash))
+        if not allowed:
+            raise HTTPException(400, "目录超出扫描范围")
+        return {"paths": list(map(str, selectable_scan_dirs(allowed, exclusions(roots, trash))))}
+
     @app.post("/api/scan/selection")
     def api_save_scan_selection(paths: list[str] = Form(default=[])) -> dict[str, object]:
         media_dirs, trash_dir, _ = settings()
@@ -209,7 +234,7 @@ def register_scan_routes(
         scan_cache.configure(data_dir)
         scan_dirs = save_duplicate_scan_dirs(media_dirs, trash_dir, paths)
         scan_mode = "full" if mode == "full" else "incremental"
-        started = scan_cache.start(scan_dirs, force=False, mode=scan_mode, excluded_dirs=[trash_dir], completion_callback=notify_scan_completed)
+        started = scan_cache.start(scan_dirs, force=False, mode=scan_mode, excluded_dirs=exclusions(media_dirs, trash_dir), completion_callback=notify_scan_completed)
         if not started:
             raise HTTPException(status_code=409, detail="已有扫描任务在运行")
         return {"status": "running", "started": started, "mode": scan_mode, "scan_dirs": [str(path) for path in scan_dirs]}
@@ -242,13 +267,13 @@ def register_scan_routes(
     def scan_run(paths: list[str] = Form(default=[]), mode: str = Form(default="incremental")) -> RedirectResponse:
         media_dirs, trash_dir, data_dir = settings()
         scan_cache.configure(data_dir)
-        scan_dirs = selected_scan_dirs(media_dirs, paths, [trash_dir])
+        scan_dirs = selected_scan_dirs(media_dirs, paths, exclusions(media_dirs, trash_dir))
         if scan_dirs:
             scan_cache.start(
                 scan_dirs,
                 force=False,
                 mode="full" if mode == "full" else "incremental",
-                excluded_dirs=[trash_dir],
+                excluded_dirs=exclusions(media_dirs, trash_dir),
                 completion_callback=notify_scan_completed,
             )
         return RedirectResponse("/", status_code=303)

@@ -1,0 +1,255 @@
+"""All deletion tests use synthetic bytes under TemporaryDirectory and in-process HTTP transports."""
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import httpx
+from fastapi import HTTPException
+
+from app.controller.media_clients import MediaClients
+from app.controller.media_library import MediaLibrary
+from app.controller.media_recycle import RETENTION
+from app.controller.postprocessing import standard
+from app.controller.scan import playback_dirs, selected_scan_dirs, exclusions
+from app.controller.scanner import scan_libraries
+from app.controller.subscription_service import SubscriptionService
+from app.controller.subscriptions import resident, trial
+from app.controller.torrents import torrent_info_hash
+
+AV = "TEST-101"
+ITEM = "a" * 32
+RAW = b"d4:infod6:lengthi6e4:name12:TEST-101.mp4ee"
+HASH = torrent_info_hash(RAW)
+
+
+class LibraryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "media"
+        self.data = self.root.parent / "data"
+        self.trash = self.root / "moviemuse/trash"
+        self.trash.mkdir(parents=True)
+        self.enterContext(patch.object(standard, "ROOT", self.root / "moviemuse"))
+        self.enterContext(patch("app.controller.media_library.settings", return_value=([self.root], self.trash, self.data)))
+        self.enterContext(patch("app.controller.media_library.scan_cache")).snapshot.return_value.result = None
+        self.enterContext(patch.object(trial, "downloader", side_effect=lambda settings:settings))
+        self.job = dict(av=AV, hash=HASH, phase="done", run="mmstd-" + "a"*16, source=AV+".mp4")
+        self.enterContext(patch.object(resident, "jobs", return_value=[self.job]))
+        slot, self.work = standard.paths(self.job)
+        self.source, self.target = slot.source, slot.target
+        self.side = self.target.with_suffix(".zh-CN.srt")
+        self.other = self.target.with_name("OTHER-009.nfo")
+        for p in (self.source, self.target, self.work, self.side, self.other):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"source" if p == self.source else b"done")
+
+        def identity(p):
+            return dict(size=p.stat().st_size, mtime_ns=p.stat().st_mtime_ns)
+        self.job.update(product_size=4, change=dict(product=identity(self.target)),
+            record=dict(hash=HASH, item=ITEM, source=str(self.source), path=str(self.target), identity=identity(self.source)))
+        self.subs = SubscriptionService(self.data)
+        self.row = self.subs.subscribe_av(dict(id=AV, jellyfin_path=str(self.target), jellyfin_item_id=ITEM,
+                                           qb_hash=HASH, download_status="completed"))
+        self.subs.update_av_download(AV,dict(qb_hash=HASH))
+        self.tasks = []
+        services = SimpleNamespace(subscriptions=lambda:self.subs, system_settings=lambda:SimpleNamespace(get=dict),
+            postprocess=lambda:SimpleNamespace(list_tasks=lambda **kw:self.tasks))
+        self.seed = dict(hash=HASH, progress=1, amount_left=0, state="stalledUP", save_path=str(self.source.parent),
+                         content_path=str(self.source))
+        self.seeds = [self.seed]
+        self.logged = []
+        self.playing = self.multi = self.absent = False
+        self.library = MediaLibrary(services, self.connect)
+        self.key = self.library.listing()["items"][0]["key"]
+        self.assertTrue(HASH)
+
+    def connect(self, config):
+        http = httpx.Client(base_url="http://fake", transport=httpx.MockTransport(self.request))
+        with patch("app.controller.media_clients.httpx.Client", return_value=http):
+            client = MediaClients(dict(jellyfin=dict(url="http://fake", username="fake", api_key="test"),
+                                       qbittorrent=dict(url="http://fake", api_key="test")))
+        return client
+
+    def request(self, req):
+        path = req.url.path
+        self.logged.append((req.method,path))
+        if path == "/Users":
+            return httpx.Response(200,json=[dict(Name="fake", Id="user")])
+        if path.startswith("/Users/"):
+            return httpx.Response(404 if self.absent else 200)
+        if path == "/Library/VirtualFolders":
+            return httpx.Response(200,json=[dict(ItemId=key, Locations=[str(self.root/"moviemuse/library")]) for key in "12"])
+        if path == "/Items":
+            items = [] if self.absent else [dict(Id=ITEM, Name=AV, Path=str(self.target))]
+            return httpx.Response(200,json=dict(Items=items, TotalRecordCount=len(items)))
+        if path == "/Sessions":
+            return httpx.Response(200,json=[{"NowPlayingItem":{"Id":ITEM}}] if self.playing else [])
+        if path == "/Library/Refresh":
+            return httpx.Response(204)
+        verb = path.split("/")[-1]
+        if verb == "info":
+            return httpx.Response(200,json=self.seeds)
+        if verb == "files":
+            return httpx.Response(200,json=[dict(name=self.source.name,size=6)]*(2 if self.multi else 1))
+        if verb == "export":
+            return httpx.Response(200,content=RAW)
+        if verb == "stop":
+            self.seed["state"] = "stoppedUP"
+        elif verb == "delete":
+            self.assertIn(b"deleteFiles=false", req.content)
+            self.assertIn(HASH.encode(), req.content)
+            self.seeds.clear()
+        elif verb == "add":
+            self.assertIn(b'name="stopped"\r\n\r\ntrue', req.content)
+            self.assertIn(RAW,req.content)
+            self.seeds.append(self.seed)
+        else:
+            self.fail(path)
+        return httpx.Response(200)
+
+    def preview(self, mode="all", block=True):
+        return self.library.preview(dict(keys=[self.key,self.key], mode=mode, block=block))
+
+    def apply(self, preview):
+        return self.library.commit(dict(token=preview["token"], confirm=True))
+
+    def manage(self, action, key, **extra):
+        return self.library.manage(dict(action=action,key=key,confirm=True,**extra))
+
+    def test_scan_coalesces_hardlinks_and_excludes_staging(self):
+        alias = self.root/"study3"/"sub"/self.target.name
+        alias.parent.mkdir(parents=True)
+        os.link(self.target, alias)
+        roots = playback_dirs([self.root], self.trash)
+        self.assertEqual(len(roots), 2)
+        excluded = exclusions([self.root], self.trash)
+        self.assertEqual(selected_scan_dirs([self.root], list(map(str,[alias.parent,self.trash,self.source.parent])),
+                                            excluded), [alias.parent])
+        scan = scan_libraries(roots+[alias.parent],excluded)
+        self.assertEqual((len(scan.groups),scan.total_files,len(scan.files[0].linked_paths)), (0,1,1))
+        alias.unlink()
+        alias.write_bytes(b"other")
+        self.assertEqual(len(scan_libraries(roots, excluded).groups),1)
+
+    def test_cleanup_and_restore(self):
+        self.assertEqual(len(self.library.listing()["items"]), 1)
+        before = self.subs.get_subscribed_av()
+        plan = self.preview()
+        self.assertEqual([len(p["files"]) for p in plan["items"]], [4], plan)
+        self.assertFalse(any(method=="POST" for method,_ in self.logged))
+        with self.assertRaises(HTTPException):
+            self.library.commit(dict(token=plan["token"]))
+        result = self.apply(plan)
+        self.assertFalse(result["skipped"], result)
+        key, = result["done"]
+        with self.assertRaises(HTTPException):
+            self.apply(plan)
+        self.assertFalse(self.source.exists() or self.target.exists() or self.side.exists() or self.work.exists())
+        self.assertTrue(self.other.exists())
+        self.assertFalse(self.seeds or self.subs.get_subscribed_av())
+        self.assertTrue(self.subs.download_blocked("test101"))
+        self.assertEqual(self.subs.subscribe_av(dict(id=AV)), {})
+        with self.assertRaises(HTTPException):
+            trial.eligible_state(AV,self.subs)
+        self.target.write_bytes(b"replacement")
+        with self.assertRaises(HTTPException):
+            self.manage("restore", key)
+        self.assertEqual(self.target.read_bytes(),b"replacement")
+        self.target.unlink()
+        self.manage("restore", key)
+        self.assertEqual(self.target.read_bytes(),b"done")
+        self.assertEqual(self.source.read_bytes(),b"source")
+        self.assertTrue(self.work.exists() and self.side.exists() and self.seeds)
+        self.assertFalse(self.subs.download_blocked(AV))
+        self.assertEqual(self.subs.get_subscribed_av(),before)
+
+    def test_playback_only_purge_requires_explicit_confirmation_and_age(self):
+        key, = self.apply(self.preview("playback",False))["done"]
+        self.assertTrue(self.seeds and self.source.exists() and self.work.exists())
+        self.assertFalse(self.target.exists())
+        with self.assertRaises(HTTPException):
+            self.manage("purge",key)
+        recycle = self.library.recycle()
+        row = recycle.read(key)
+        row["created"] -= RETENTION+1
+        recycle.save(row,"recycled")
+        with self.assertRaises(HTTPException):
+            self.library.manage(dict(action="purge",key=key))
+        self.manage("purge",key)
+        self.assertFalse((recycle.bin/key).exists())
+        self.assertTrue(self.other.exists())
+
+    def test_source_only(self):
+        self.assertTrue(self.apply(self.preview("source",False))["done"])
+        self.assertTrue(self.target.exists() and self.side.exists())
+        self.assertFalse(self.source.exists() or self.work.exists() or self.seeds)
+
+    def test_rollback_if_move_fails(self):
+        with patch("app.controller.media_recycle.os.link",side_effect=OSError):
+            result = self.apply(self.preview())
+        self.assertTrue(result["skipped"])
+        self.assertTrue(self.seeds and self.target.exists() and self.source.exists())
+        self.assertFalse(self.subs.download_blocked(AV))
+
+    def test_pending_requires_both_and_rechecks(self):
+        self.target.unlink()
+        self.library.poll()
+        self.assertFalse(any(c.get("pending") for c in self.library.listing(True)["items"]))
+        self.absent = True
+        self.library.poll()
+        self.assertTrue(self.library.listing()["items"][0]["pending"])
+        self.assertFalse(any(m=="POST" for m,_ in self.logged))
+        preview = self.preview()
+        self.absent = False
+        self.assertTrue(self.apply(preview)["skipped"])
+        self.assertTrue(self.source.exists() and self.seeds)
+        self.absent = True
+        self.assertTrue(self.apply(self.preview())["done"])
+        self.assertFalse(self.source.exists() or self.seeds)
+        self.assertFalse(self.library.listing()["items"])
+
+    def test_legacy_link_and_native_deletion(self):
+        self.target.unlink()
+        os.link(self.source, self.target)
+        with patch.object(resident, "jobs", return_value=[]):
+            self.library.listing(True)
+            self.assertEqual(self.preview()["items"][0]["hash"], HASH)
+            self.target.unlink()
+            self.absent = True
+            self.library.listing(True)
+            result = self.apply(self.preview())
+            self.assertTrue(result["done"])
+            self.assertFalse(self.source.exists() or self.seeds)
+            self.assertTrue(self.work.exists())
+
+    def test_guard_conditions(self):
+        self.playing = True
+        self.assertTrue(self.preview()["skipped"])
+        self.playing = False
+        self.multi = True
+        self.assertTrue(self.preview()["skipped"])
+        self.multi = False
+        self.tasks.append(dict(status="waiting_worker", input_path=str(self.source)))
+        self.assertTrue(self.preview()["skipped"])
+        self.tasks.clear()
+        plan = self.preview()
+        self.target.write_bytes(b"changed")
+        self.assertTrue(self.apply(plan)["skipped"])
+        self.assertTrue(self.source.exists() and self.seeds)
+
+    def test_block_without_moving_files(self):
+        self.manage("block",self.key)
+        rule, = self.subs.download_exclusions().values()
+        self.assertTrue(self.subs.download_blocked(AV))
+        self.manage("unblock",rule["av"],origin=rule["origin"])
+        self.assertFalse(self.subs.download_blocked(AV))
+        self.assertTrue(self.target.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

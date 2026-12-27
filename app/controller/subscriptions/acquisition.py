@@ -161,6 +161,8 @@ class SubscriptionAcquisition:
     def download_av_from_mteam(self, av: dict[str, Any], *, save_to_subscription: bool = True, post_task: dict[str, Any] | None = None, single_trial=None) -> dict[str, Any]:
         av_id = str(av.get("id") or "").strip()
         with subscription_download_lock(av_id):
+            if getattr(self.services.subscriptions(), "download_blocked", lambda _: False)(av_id) is True:
+                return {"status": "skipped", "message": "已列入不再下载", "av_id": av_id}
             return self._download_av_from_mteam(av, save_to_subscription=save_to_subscription, post_task=post_task, single_trial=single_trial)
 
     def _download_av_from_mteam(self, av: dict[str, Any], *, save_to_subscription: bool = True, post_task: dict[str, Any] | None = None, single_trial=None) -> dict[str, Any]:
@@ -516,6 +518,8 @@ class SubscriptionAcquisition:
         if not av_id:
             return {"av_id": av_id, "status": "error", "message": "缺少番号"}
         settings_data = self.services.system_settings().get()
+        if getattr(service, "download_blocked", lambda _: False)(av_id) is True:
+            return {"av_id": av_id, "status": "error", "message": "该番号已设为不再下载"}
         wash_settings = service.get_settings().get("wash", {})
         post_task = self.wash_requests.ensure_wash_postprocess_task(av, mode)
         self.services.postprocess().update_task(

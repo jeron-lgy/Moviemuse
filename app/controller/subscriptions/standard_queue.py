@@ -33,6 +33,7 @@ class StandardQueue:
         self.working = set()
         self.turns = {}
         self.next_scan = 0
+        self.check_deletions = None
         self.started = time.time()
         self.last_error = ""
         self.lock = threading.Lock()
@@ -45,7 +46,7 @@ class StandardQueue:
         """One production owner for new downloads and dispatch. Never adopt old qB jobs."""
         from ..database_backups import backup_if_due
         startup = True
-        next_backup = 0
+        next_backup = next_check = 0
         self.draining = self.reload_pending = False
         while not stop.is_set():
             try:
@@ -55,6 +56,9 @@ class StandardQueue:
                     startup = False
                 self.tick()
                 if not self.reload_pending and os.getenv("MOVIEMUSE_ACCEPTANCE") != "1":
+                    if self.check_deletions and time.monotonic() >= next_check:
+                        next_check = time.monotonic() + 300
+                        self.run("library_check", self.check_deletions)
                     request = post.next_manual_run()
                     if request:
                         self.run("manual_batch", self.dispatch_requested, *request)
@@ -144,6 +148,9 @@ class StandardQueue:
         history = resident.jobs()
         enrolled = resident.enrolled(history)
         blocked = {j["av"] for j in history if j["phase"] not in resident.TERMINAL} | set(scan["seen"])
+        exclusions = getattr(service, "download_exclusions", dict)()
+        if isinstance(exclusions, dict):
+            blocked.update(exclusions)
         rows = sorted(service.get_subscribed_av(), key=lambda r: r.get("date") or "")
         row = next((r for r in rows if r["id"] not in blocked and r["id"] in enrolled
                     and trial.existing_allowed(r, state, enrolled)), None)

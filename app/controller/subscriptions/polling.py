@@ -86,6 +86,8 @@ class SubscriptionPolling:
                     payload["actresses"] = [actor.get("name", "") for actor in actors] or [actress.get("name", "")]
                     self.subscription_library.apply_jellyfin_status(payload, arm_library_notification=True, confirmation_source="baseline")
                     saved = service.subscribe_av(payload)
+                    if not saved:
+                        continue
                     added.append(saved)
                     self.services.log("info", "subscription", "自动订阅新增番号", {
                         "av_id": av_id,
@@ -187,6 +189,8 @@ class SubscriptionPolling:
                 payload["actresses"] = actors or [{"id": actress_id, "name": actress.get("name", "")}]
                 self.subscription_library.apply_jellyfin_status(payload, arm_library_notification=True, confirmation_source="baseline")
                 saved = service.subscribe_av(payload)
+                if not saved:
+                    continue
                 added.append(saved)
                 self.services.log("info", "subscription", "女优一键订阅新增番号", {
                     "stage": "actress_subscribe_latest_added",

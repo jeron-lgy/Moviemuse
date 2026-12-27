@@ -11,6 +11,7 @@ const MakersView = () => import('./views/MakersView.vue')
 const DmmRankingsView = () => import('./views/DmmRankingsView.vue')
 const SubscriptionSettingsView = () => import('./views/SubscriptionSettingsView.vue')
 const AutomationView = () => import('./views/AutomationView.vue')
+const MediaLibraryView = () => import('./views/MediaLibraryView.vue')
 const DuplicatesView = () => import('./views/DuplicatesView.vue')
 const LogsView = () => import('./views/LogsView.vue')
 const ScanApiView = () => import('./views/ScanApiView.vue')
@@ -31,6 +32,7 @@ export const routes = [
   { path: '/subscription-wash', redirect: '/system' },
   { path: '/notifications', redirect: '/system' },
   { path: '/system', name: 'system', component: SubscriptionSettingsView, meta: { title: '系统' } },
+  { path: '/library', name: 'library', component: MediaLibraryView, meta: { title: '封面媒体库' } },
   { path: '/duplicates', name: 'duplicates', component: DuplicatesView, meta: { title: '重复视频' } },
   { path: '/automation', name: 'automation', component: AutomationView, meta: { title: '自动任务' } },
   { path: '/logs', name: 'logs', component: LogsView, meta: { title: '日志系统' } },

@@ -79,6 +79,8 @@ class SubscriptionService:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("""CREATE TABLE IF NOT EXISTS download_exclusions(
+                av TEXT PRIMARY KEY, origin TEXT NOT NULL, created REAL NOT NULL)""")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS subscription_av (
@@ -651,12 +653,35 @@ class SubscriptionService:
 
     # ========== 番号订阅 ==========
 
+    def download_exclusions(self):
+        with self._connect() as conn:
+            return {r["av"]: dict(r) for r in conn.execute("SELECT * FROM download_exclusions ORDER BY created DESC")}
+
+    def exclude_download(self, number, origin, *, remove=False):
+        from .catalog import canonical_av_id
+        av = canonical_av_id(number)
+        if not av:
+            raise ValueError("缺少有效番号")
+        with self._lock, self._connect() as conn:
+            if remove:
+                return conn.execute("DELETE FROM download_exclusions WHERE av=? AND origin=?", (av, origin)).rowcount
+            return conn.execute("INSERT OR IGNORE INTO download_exclusions VALUES(?,?,?)",
+                                (av, origin, time.time())).rowcount
+
+    def download_blocked(self, number):
+        from .catalog import canonical_av_id
+        with self._connect() as conn:
+            return bool(conn.execute("SELECT 1 FROM download_exclusions WHERE av=?",
+                                     (canonical_av_id(number),)).fetchone())
+
     def subscribe_av(self, av: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             av_id = av.get("id", "")
             if not av_id:
                 return {}
             existing = self.data["av"].get(av_id, {})
+            if not existing and self.download_blocked(av_id):
+                return {}
             self.data["av"][av_id] = {
                 "id": av_id,
                 "title": av.get("title", existing.get("title", "")),
@@ -782,6 +807,25 @@ class SubscriptionService:
             if changed:
                 self._save()
             return changed
+
+    def change_recycled_subscription(self, row, *, restore=False):
+        """Compare against the reviewed subscription. Preserve every original field on undo."""
+        with self._lock:
+            av = row["id"]
+            current = next((r for r in self.get_subscribed_av() if r["id"] == av), None)
+            if current == (row if restore else None):
+                return
+            if current != (None if restore else row):
+                raise ValueError("订阅已变化，未覆盖")
+            if restore:
+                self.data["av"][av] = row
+            else:
+                del self.data["av"][av]
+            try:
+                self._save()
+            except Exception:
+                self.data = self._load()
+                raise
 
     def unsubscribe_av(self, av_id: str) -> bool:
         with self._lock:

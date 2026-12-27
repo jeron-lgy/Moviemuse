@@ -1,0 +1,213 @@
+"""Per-title journals and reversible, no-overwrite moves on the media volume."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from .media_clients import check, Refused
+from .scanner import VIDEO_EXTS
+
+RETENTION = 7 * 86400
+
+
+def inside(path, roots):
+    return path.is_absolute() and ".." not in path.parts and any(
+        root != path and path.is_relative_to(root) for root in roots)
+
+
+def straight(path):
+    check(path.resolve() == path.absolute() and not path.is_symlink(), "不处理符号链接或重定向目录")
+
+
+def stamp(path):
+    straight(path)
+    s = path.lstat()
+    check(stat.S_ISREG(s.st_mode), "仅支持普通文件")
+    return dict(size=s.st_size, mtime=s.st_mtime_ns, device=s.st_dev, inode=s.st_ino, links=s.st_nlink)
+
+
+def fingerprint(path):
+    # Unraid shfs inode numbers can change across a reboot.
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        for offset in sorted({0, max(0, size // 2 - 32768), max(0, size - 65536)}):
+            stream.seek(offset)
+            h.update(stream.read(65536))
+    return h.hexdigest()
+
+
+def related(video, role):
+    yield video, role
+    peers = list(video.parent.iterdir())
+    unique = not any(p != video and p.suffix.lower() in VIDEO_EXTS for p in peers)
+    stem = re.escape(video.stem)
+    match = re.compile(stem + r"(?:\.nfo|(?:\.[\w-]+){0,4}\.(?:srt|ass|ssa|vtt|sub|idx|sup)"
+                       r"|(?:-(?:poster|thumb|fanart))?\.(?:jpg|png|webp|jpeg))$", re.I)
+    for p in sorted(peers):
+        if match.fullmatch(p.name) and (unique or not any(
+                q != video and q.suffix.lower() in VIDEO_EXTS and p.name.casefold().startswith(q.stem.casefold()+".")
+                for q in peers)):
+            yield p, "配套文件"
+
+
+def describe(p, role):
+    return dict(path=str(p), role=role, **stamp(p))
+
+
+def write_private(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(uuid4().hex + ".tmp")
+    with tmp.open("xb") as stream:
+        tmp.chmod(0o600)
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+
+
+def save_json(path, value):
+    write_private(path, json.dumps(value, ensure_ascii=False).encode())
+
+
+def same(path, info):
+    s = stamp(path)
+    check(s["size"] == info["size"] and s["mtime"] == info["mtime"]
+          and fingerprint(path) == info["fingerprint"], "文件已变化，未覆盖或删除")
+
+
+def move(src, dst, info):
+    straight(dst)
+    check(not dst.exists(), "目标位置已占用")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    same(src, info)
+    # link is atomic with respect to an existing destination. Never copy across mounts.
+    os.link(src, dst, follow_symlinks=False)
+    check(src.samefile(dst), "无法核实硬链接")
+    src.unlink()
+
+
+class Recycle:
+    def __init__(self, data, trash, roots, subs):
+        self.dir = data / "media-recycle"
+        self.bin = trash / "library"
+        self.roots = roots
+        self.subs = subs
+
+    def read(self, key):
+        check(re.fullmatch("[a-f0-9]{32}", key), "无效回收记录")
+        row = json.loads((self.dir / (key + ".json")).read_bytes())
+        check(row["key"] == key and row["bin"] == str(self.bin), "回收站目录已变化")
+        return row
+
+    def entries(self):
+        for path in self.dir.glob("*.json"):
+            yield self.read(path.stem)
+
+    def save(self, row, state):
+        row.update(state=state)
+        save_json(self.dir / (row["key"] + ".json"), row)
+
+    def files(self, row):
+        for i, info in enumerate(row["files"]):
+            src = Path(info["path"])
+            dst = self.bin / row["key"] / (str(i) + src.suffix)
+            check(inside(src, self.roots) and not inside(src, [self.bin.parent]), "恢复位置不在媒体目录内")
+            straight(src)
+            straight(dst)
+            yield src, dst, info
+
+    def put(self, plan, client):
+        seed = plan["seed"]
+        row = dict(plan, key=uuid4().hex, created=time.time(), bin=str(self.bin),
+                   files=[dict(f, fingerprint=fingerprint(Path(f["path"]))) for f in plan["files"]])
+        pairs = list(self.files(row))
+        for src, dst, info in pairs:
+            current = stamp(src)
+            check(all(current[k] == info[k] for k in current), "文件在确认时发生变化")
+            check(not dst.exists(), "回收站已占用")
+        raw = client.export(seed["hash"]) if seed else None
+        if raw:
+            write_private(self.dir / (row["key"] + ".torrent"), raw)
+        self.save(row, "preparing")
+        try:
+            if row["block"]:
+                self.subs.exclude_download(row["av"], row["key"])
+            if seed:
+                client.detach(seed)
+            for src, dst, info in pairs:
+                move(src, dst, info)
+            if any(info["role"] == "标准库归属标记" for _, _, info in pairs):
+                folder = Path(row["path"]).parent
+                if folder.is_dir() and not any(folder.iterdir()):
+                    folder.rmdir()
+            if row["subscription"]:
+                self.subs.change_recycled_subscription(row["subscription"])
+            self.save(row, "recycled")
+        except Exception as exc:
+            self.save(row, "review")
+            try:
+                self.restore(row, client)
+            except Exception:
+                raise Refused("未完成，请在回收站检查并恢复") from exc
+            raise Refused("操作中止，已回滚，原种请在 qB 核对做种状态") from exc
+        return row["key"]
+
+    def restore(self, row, client):
+        check(row["state"] in {"review","preparing","recycled","restoring"}, "此记录不可恢复")
+        pairs = list(self.files(row))
+        for src, dst, info in pairs:
+            if row["state"] == "recycled":
+                check(dst.exists() and not src.exists(), "原路径被占用或回收文件缺失")
+            if dst.exists():
+                check(not src.exists() or src.samefile(dst), "原位置已有其他文件")
+            same(dst if dst.exists() else src, info)
+        seed = row["seed"]
+        raw = (self.dir / (row["key"] + ".torrent")).read_bytes() if seed else None
+        if seed:
+            current = client.torrents().get(seed["hash"])
+            check(not current or (row["state"] != "recycled" and
+                  current["content_path"] == seed["content_path"]), "原种已被重新添加")
+        self.save(row, "restoring")
+        for src, dst, info in reversed(pairs):
+            if dst.exists():
+                if src.exists():
+                    check(src.samefile(dst), "原位置已有其他文件")
+                    dst.unlink()
+                else:
+                    move(dst, src, info)
+        if seed:
+            client.restore(seed, raw)
+        if row["subscription"]:
+            self.subs.change_recycled_subscription(row["subscription"], restore=True)
+        if row["block"]:
+            self.subs.exclude_download(row["av"], row["key"], remove=True)
+        self.save(row, "restored")
+        self.finish(row)
+
+    def purge(self, row):
+        check(row["state"] in {"recycled","purging"} and time.time() >= row["created"] + RETENTION,
+              "回收保护期为 7 天")
+        pairs = list(self.files(row))
+        for _, dst, info in pairs:
+            if row["state"] != "purging" or dst.exists():
+                same(dst, info)
+        self.save(row, "purging")
+        for _, dst, info in pairs:
+            if dst.exists():
+                same(dst, info)
+                dst.unlink()
+        self.save(row, "purged")
+        self.finish(row)
+
+    def finish(self, row):
+        (self.dir / (row["key"] + ".torrent")).unlink(missing_ok=True)
+        folder = self.bin / row["key"]
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()

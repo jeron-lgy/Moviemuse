@@ -231,6 +231,8 @@ def matches_title(av_id, item):
 
 
 def eligible_state(av_id, service, *, existing=False):
+    if getattr(service, "download_blocked", lambda _: False)(av_id) is True:
+        raise HTTPException(409, "已列入不再下载，请先在媒体库解除")
     state = available_state()
     if state.get("resident"):
         guard_active(av_id)
