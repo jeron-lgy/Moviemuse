@@ -93,6 +93,20 @@ def same(path, info):
           and fingerprint(path) == info["fingerprint"], "文件已变化，未覆盖或删除")
 
 
+def check_links(pairs, *, restored=False):
+    """Check only relationships witnessed inside this manifest, never guess from equal bytes."""
+    anchors = {}
+    for src, dst, info in pairs:
+        if not info.get("inode") or info.get("links", 1) < 2:
+            continue
+        identity = (info["device"], info["inode"])
+        path = src if restored or not dst.exists() else dst
+        if identity in anchors:
+            check(path.samefile(anchors[identity]), "原片和播放版的硬链接关系已变化，请核对")
+        else:
+            anchors[identity] = path
+
+
 def move(src, dst, info):
     straight(dst)
     check(not dst.exists(), "目标位置已占用")
@@ -229,6 +243,7 @@ class Recycle:
             if dst.exists():
                 check(not src.exists() or src.samefile(dst), "原位置已有其他文件")
             same(dst if dst.exists() else src, info)
+        check_links(pairs)
         seed = row["seed"]
         raw = (self.dir / (row["key"] + ".torrent")).read_bytes() if seed else None
         if seed:
@@ -246,6 +261,7 @@ class Recycle:
                     dst.unlink()
                 else:
                     move(dst, src, info)
+        check_links(pairs, restored=True)
         if row["subscription"]:
             self.subs.change_recycled_subscription(row["subscription"], restore=True)
         if row["block"]:

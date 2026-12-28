@@ -1,11 +1,13 @@
 """Exercise qB over a local HTTP transport, including the stoppedDL/0% restore."""
 import time
+import os
 from unittest.mock import patch
 
 import httpx
 from fastapi import HTTPException
 
 from app.controller.media_library import MediaLibrary
+from app.controller.subscriptions import resident
 
 if __package__:
     from .test_media_library import HASH, LibraryFixture
@@ -285,3 +287,45 @@ class RecoveryTests(LibraryFixture):
         with self.assertRaises(HTTPException):
             self.manage("recheck", self.key_id)
         self.assertTrue(self.backup.exists())
+
+
+class LinkedRecoveryTests(LibraryFixture):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(resident, "jobs", return_value=[]))
+        self.target.unlink()
+        os.link(self.source, self.target)
+        self.library.listing(True)
+        self.key_id, = self.apply(self.preview())["done"]
+        self.recycle = self.library.recycle()
+        self.pairs = list(self.recycle.files(self.recycle.read(self.key_id)))
+        self.backup = self.recycle.dir / (self.key_id + ".torrent")
+
+    @staticmethod
+    def split_link(path):
+        info = path.stat()
+        contents = path.read_bytes()
+        path.unlink()
+        path.write_bytes(contents)
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    def test_split_link_with_unchanged_bytes_in_trash_is_not_restored_as_two_copies(self):
+        dst, = [p for src, p, _ in self.pairs if src == self.target]
+        self.split_link(dst)
+        with self.assertRaises(HTTPException) as exc:
+            self.manage("restore", self.key_id)
+        self.assertIn("硬链接", exc.exception.detail)
+        self.assertTrue(self.backup.exists())
+        self.assertFalse(self.target.exists() or self.seeds)
+
+    def test_link_split_during_qb_check_cannot_report_success(self):
+        self.manage("restore", self.key_id)
+        self.assertTrue(self.source.samefile(self.target))
+        self.split_link(self.target)
+        self.seed.update(completed=6, size=6)
+        with patch("time.time", return_value=time.time()+10):
+            self.library.reconcile_restores()
+        self.assertTrue(self.backup.exists())
+        record = self.recycle.read(self.key_id)
+        self.assertEqual(record["state"], "verifying")
+        self.assertIn("硬链接", record["verification"]["message"])

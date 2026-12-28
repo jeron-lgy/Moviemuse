@@ -495,7 +495,7 @@ function manage(op,row,message){
     const r=await postJson('/api/library/manage',{action:op,key:row.key||row.av,origin:row.origin,confirm:true})
     detailBox.value?.close()
     await load(false)
-    notice.value=[r.verification?.running?'已还原文件，校验将自动继续':r.verification?.message,r.warning].filter(Boolean).join(' · ') || '操作完成'
+    notice.value=r.verification?.running ? (r.warning||'') : [r.verification?.message,r.warning].filter(Boolean).join(' · ') || '操作完成'
   })
 }
 let timer,clock,recoveryTimer,disposed=false
@@ -512,7 +512,8 @@ function pollRecovery(){
       if(settled.length){
         await load(false,true)
         if(tab.value==='trash'){
-          const verified=settled.filter(r=>!data.value.trash.some(t=>t.key===r.key))
+          const verified=settled.filter(r=>data.value.events.some(event=>
+            event.record_key===r.key && event.action==='restored' && event.verification?.phase==='verified'))
           if(verified.length)notice.value=verified.length+' 颗种子已校验并保持停止，可在操作记录查看'
         }
       }else{

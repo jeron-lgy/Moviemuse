@@ -9,7 +9,7 @@ import time
 import httpx
 
 from .media_clients import Refused, check
-from .media_recycle import fingerprint, same, stamp
+from .media_recycle import check_links, fingerprint, same, stamp
 
 RUNNING = {"pending", "checking", "waiting"}
 CHECKING = {"checkingDL", "checkingUP"}
@@ -51,7 +51,9 @@ def retry(recycle, row):
 
 def _source(row, recycle):
     seed = row["seed"]
-    original, = [(src, info) for src, _, info in recycle.files(row)
+    pairs = list(recycle.files(row))
+    check_links(pairs, restored=True)
+    original, = [(src, info) for src, _, info in pairs
                  if info["role"] == "做种原片" and str(src) == seed["content_path"]]
     same(original[0], row["verification"].get("repaired") or original[1])
     return original[1]["size"]

@@ -162,7 +162,7 @@ class Organization:
         events = list(self.history)
         for row in journals:
             for event in row.get("events") or [dict(state=row["state"], at=row["created"])]:
-                events.append(dict(action=event["state"], at=event["at"], label=row["av"] or row["path"],
+                events.append(dict(action=event["state"], record_key=row["key"], at=event["at"], label=row["av"] or row["path"],
                                    path=row["path"], count=len(row["files"]), automatic=row.get("automatic", False),
                                    seed=bool(row["seed"]), hash=(row["seed"] or {}).get("hash"), mode=row["mode"],
                                    previous_versions=row.get("previous_versions", []),
