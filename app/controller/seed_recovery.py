@@ -111,6 +111,14 @@ def _inspect(client, recycle, row, busy):
                 or (count is not None or "pieces_have" in proof)
                 and (type(count) is not int or count <= 0 or count != proof.get("pieces_have"))):
             return "review", "完成字节或分片数量不一致，已保留备份"
+        # qB answers info, files and piece queries separately. A user can take over
+        # or replace the task while those replies are in flight.
+        _source(row, recycle)
+        latest = client.restored_torrent(seed)
+        if not latest or latest.get("added_on") != added_on or not _attributes(seed, latest):
+            return "review", "qB 任务归属已变化，已保留备份，请核对"
+        if any(latest.get(k) != item.get(k) for k in ("state", "size", "completed", "progress", "amount_left")):
+            return "review", "校验期间 qB 任务状态已变化，已保留备份，请核对"
         return "verified", "种子已校验 100%，保持停止"
     if status.get("observed") or (status.get("requested") and
                                    0 < item.get("completed", 0) < size and

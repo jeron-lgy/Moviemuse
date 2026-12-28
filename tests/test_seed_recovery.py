@@ -69,6 +69,25 @@ class RecoveryTests(LibraryFixture):
         self.assertEqual(self.logged.count(("POST", "/api/v2/torrents/add")), 1)
         self.assertFalse(any(p.endswith(("/start", "/resume", "/delete")) for _, p in self.logged))
 
+    def test_user_starts_the_torrent_during_final_piece_read(self):
+        self.manage("restore", self.key_id)
+        self.complete()
+        original = self.request
+
+        def started(req):
+            response = original(req)
+            if req.url.path.endswith("/properties"):
+                self.seed["state"] = "uploading"
+            return response
+
+        with patch.object(self, "request", side_effect=started):
+            result = self.tick()
+        self.assertEqual(result["state"], "verifying")
+        self.assertEqual(result["verification"]["phase"], "review")
+        self.assertTrue(self.backup.exists())
+        self.assertFalse(self.checks)
+        self.assertFalse(any(p.endswith(("/start", "/resume", "/stop")) for _, p in self.logged))
+
     def test_existing_check_survives_disconnect_restart_and_duplicate_click(self):
         self.manage("restore", self.key_id)
         self.seed["state"] = "checkingDL"
