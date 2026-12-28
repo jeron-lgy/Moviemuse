@@ -79,7 +79,7 @@ python3 offline_backup.py restore --backup /path/to/new-backup --to /path/to/new
 将 [docker-compose.release.yml](docker-compose.release.yml) 保存到部署目录，在同目录的 `.env` 设置版本和路径。以下为新安装示例。
 
 ```dotenv
-MOVIEMUSE_IMAGE_TAG=v3.2.0
+MOVIEMUSE_IMAGE_TAG=v3.2.9
 MOVIEMUSE_MEDIA_DIR=/mnt/user/media
 MOVIEMUSE_DATA_DIR=/mnt/user/appdata/moviemuse/data
 MOVIEMUSE_HTTP_PORT=18188
