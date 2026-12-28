@@ -154,7 +154,7 @@ class MediaLibrary:
 
     def collect(self, client, recycle, *, poll=False):
         roots, trash, data = settings()
-        playback = playback_dirs(roots, trash)
+        playback_roots = playback_dirs(roots, trash)
         jobs = resident.jobs()
         post = self.services.postprocess()
         tasks = post.list_tasks(limit=None)
@@ -177,9 +177,9 @@ class MediaLibrary:
                     cards[str(path)] = dict(card_for(path), size=f.size_bytes, group=f.group_key, scan=True,
                                             codec="")
         try:
-            for item, source, name in client.catalog(playback):
+            for item, source, name in client.catalog(playback_roots):
                 path = Path(name)
-                if (not inside(path, playback) or in_recycle_dir(path) or inside(path, exclusions(roots, trash))
+                if (not inside(path, playback_roots) or in_recycle_dir(path) or inside(path, exclusions(roots, trash))
                         or path.suffix.lower() not in VIDEO_EXTS):
                     continue
                 card = cards.setdefault(name, card_for(path))
@@ -293,7 +293,7 @@ class MediaLibrary:
                                  linked=sum(bool(c.get("original")) for c in cards.values()),
                                  armed=sum(bool(ledger.rows.get(c["key"], {}).get("armed"))
                                            for c in cards.values() if c["ids"]))
-            waiting = ledger.missing(client, playback, recycle, cards, poll)
+            waiting = ledger.missing(client, playback_roots, recycle, cards, poll)
             ledger.save()
             for record in waiting:
                 card = card_for(Path(record["path"]), record["av"])

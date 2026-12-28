@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 
+from app.controller.media_links import MediaLinks, key_for
 from app.controller.postprocess_service import PostprocessService
 from app.controller.postprocessing import standard
 from app.controller.subscriptions import maintenance, resident, trial
@@ -206,6 +207,40 @@ class PlaybackHistoryTests(LibraryFixture):
         os.utime(self.target, ns=(original.st_atime_ns, original.st_mtime_ns))
         self.assertTrue(self.card().get("blocked"))
         self.assertFalse(self.preview("playback", False)["items"])
+
+    def test_offline_does_not_turn_a_replaced_file_into_a_verified_version(self):
+        self.upgrade()
+        self.target.write_bytes(b"not the verified output")
+        with patch("app.controller.media_clients.MediaClients.torrents", side_effect=httpx.ConnectError("offline")):
+            card = self.card()
+        self.assertTrue(card.get("blocked"))
+        self.assertNotIn("current_version", card)
+
+    def test_a_superseded_receipt_cannot_be_reused_if_its_successor_is_lost(self):
+        versions, bindings = self.post.library_lineage([AV])
+        versions[0]["status"] = "superseded"
+        with patch.object(self.post, "library_lineage", return_value=(versions, bindings)):
+            self.assertTrue(self.card().get("blocked"))
+            self.assertFalse(self.preview()["items"])
+
+    def test_missing_item_and_live_upgraded_item_can_coexist_in_same_library(self):
+        self.upgrade()
+        ledger = MediaLinks(self.data)
+        other = str(self.target.parent.parent / "TEST-991" / "TEST-991.mp4")
+        ledger.rows[key_for(other)] = dict(path=other, ids=["b"*32], av="TEST-991",
+                                           hash="", original="", binding="历史订阅")
+        ledger.save()
+        with patch("app.controller.media_clients.MediaClients.missing", return_value=True):
+            items = self.library.listing(True)["items"]
+        self.assertEqual([card["path"] for card in items if card.get("pending")], [other])
+        self.assertEqual([card["path"] for card in items if card.get("current_version")], [str(self.target)])
+
+    def test_invalid_journal_path_blocks_only_the_corresponding_standard_item(self):
+        self.jobs.append(dict(self.job, av="TEST-992", source="../bad.mp4", record={}))
+        self.assertEqual(self.card()["current_version"]["id"], self.active["id"])
+        self.job["source"] = "../bad.mp4"
+        self.assertTrue(self.card().get("blocked"))
+        self.assertFalse(self.preview()["items"])
 
     def test_work_copy_preview_distinguishes_retired_version_from_current_receipt(self):
         self.upgrade()

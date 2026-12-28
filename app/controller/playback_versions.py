@@ -17,8 +17,21 @@ def finished(jobs):
     by_path = defaultdict(list)
     for job in jobs:
         if job["phase"] == "done":
-            slot, work = standard.paths(job)
-            by_path[str(slot.target)].append((job, slot.source, work))
+            try:
+                slot, work = standard.paths(job)
+            except (KeyError, TypeError, ValueError):
+                # Never silently fall back to an unmanaged file on a corrupt receipt.
+                # Mark the affected playback names, without opening the recorded paths.
+                record, av = job.get("record"), job.get("av")
+                names = set()
+                if isinstance(record, dict) and isinstance(record.get("path"), str):
+                    names.add(record["path"])
+                if isinstance(av, str) and standard.STANDARD_LIBRARY_ID.fullmatch(av):
+                    names.update(str(standard.ROOT / "library" / av / (av + ext)) for ext in (".mp4", ".mkv"))
+                for name in names:
+                    by_path[name].append((job, None, None))
+            else:
+                by_path[str(slot.target)].append((job, slot.source, work))
     return by_path
 
 
@@ -112,6 +125,7 @@ class PlaybackVersions:
             if task.get("status") == "completed" and task.get("output_path") and task.get("input_path"):
                 self.outputs[task["output_path"]].add(task.get("id"))
         self.active = defaultdict(list)
+        self.retired = set()
         self.by_id = {}
         numbers = {job["av"] for job in jobs if job["phase"] == "done" and job.get("task")}
         versions, self.bindings = post.library_lineage(numbers) if numbers else ([], {})
@@ -119,8 +133,10 @@ class PlaybackVersions:
             self.by_id[version["id"]] = version
             if version["status"] == "active":
                 self.active[version["av_id"]].append(version)
+            elif version["status"] == "superseded":
+                self.retired.add(version["av_id"])
 
-    def resolve(self, name, ids, subscriptions):
+    def resolve(self, name, ids, subscriptions, *, missing=False):
         rows = self.ready.get(name)
         if not rows:
             return Playback()
@@ -128,6 +144,7 @@ class PlaybackVersions:
         work = self.inflight[av]
         stage, task = "", ""
         try:
+            check(all(src is not None for _, src, _ in rows), "标准库入库路径异常，请核对原任务")
             check(len(work) <= 1, "存在多个进行中的洗版任务")
             if work:
                 task = work[0].get("task", "")
@@ -141,6 +158,7 @@ class PlaybackVersions:
             check(len(active) <= 1, "同一影片有多个活动版本")
             if len(rows) == 1 and not rows[0][0].get("upgrade") and not active:
                 # Older single-release journals may predate media_versions.
+                check(av not in self.retired, "只有历史版本，请核对当前播放关联")
                 current, previous = Edition(*rows[0], {}), ()
             else:
                 check(active, "找不到唯一活动版本，请核对历史关联")
@@ -159,6 +177,9 @@ class PlaybackVersions:
                     check(sub["id"] == av, "订阅与当前影片编号不符")
                 check(not sub.get("qb_hash") or sub["qb_hash"] == current.job["hash"],
                       "订阅与当前版本指向不同种子")
+            if not missing:
+                change = current.job["change"]
+                ownership(Path(name), change["product"], change.get("digest"))
             return Playback(current, tuple(previous), stage=stage, task=task)
         except Refused as exc:
             return Playback(problem=str(exc))

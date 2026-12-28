@@ -58,7 +58,7 @@ class MediaLinks:
         refs = [(s["jellyfin_path"], s["id"], s["jellyfin_item_id"], s["qb_hash"]) for s in subs
                 if s.get("jellyfin_path") and s.get("jellyfin_item_id") and s.get("qb_hash")]
         for path, items in finished(jobs).items():
-            if len(items) == 1:
+            if len(items) == 1 and items[0][1] is not None:
                 job = items[0][0]
                 refs.append((path, job["av"], job["record"]["item"], job["hash"]))
         for path, av, item, digest in refs:
@@ -130,7 +130,6 @@ class MediaLinks:
                 if record["item"] not in ids:
                     problem = "入库条目已变化"
                 try:
-                    ownership(target, job["change"]["product"], job["change"].get("digest"))
                     ownership(src, record["identity"], record.get("sha256"))
                 except (Refused, OSError, KeyError):
                     problem = "标准库文件与入库回执不符"

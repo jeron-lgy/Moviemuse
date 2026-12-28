@@ -96,7 +96,7 @@ class Inventory:
                   "订阅与播放条目不一致，先核对入库")
             check((sub.get("wash") or {}).get("status") in (None,"","completed","expired","failed","cancelled"),
                   "存在进行中的洗版")
-        playback = self.versions.resolve(str(target), ids, rows)
+        playback = self.versions.resolve(str(target), ids, rows, missing=pending)
         check(not playback.problem, playback.problem)
         check(not playback.stage, "正在确认新版，请稍后重新预览")
         check(playback.reference == card.get("version_ref", []) or
@@ -126,8 +126,6 @@ class Inventory:
                 check_number(target)
             except MetadataConflict as exc:
                 raise Refused(str(exc)) from exc
-            if not pending:
-                ownership(target, job["change"]["product"], job["change"].get("digest"))
             if mode != "playback":
                 ownership(source, record["identity"], record.get("sha256"))
                 if work.exists():
