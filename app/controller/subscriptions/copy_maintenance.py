@@ -123,6 +123,25 @@ def excluded_files(job):
     return counts
 
 
+def historical_copy(edition):
+    """Display only. No proof, handoff, opt-in or cleanup action for a superseded release."""
+    job, path = edition.job, edition.work
+    phase = journal_for(job).get("phase")
+    require(phase in {None, "archived", "released"}, "旧版交接中断，请核对原任务")
+    require(not path.is_symlink() and path.resolve() == path, "旧版工作副本位置已变化")
+    size = 0
+    if path.exists():
+        info = path.lstat()
+        require(phase != "released" and path.is_file() and info.st_size == job["product_size"]
+                and info.st_nlink == 1, "旧版工作副本状态已变化")
+        size = info.st_size
+    action = "released" if phase == "released" else "superseded"
+    message = "旧版工作副本已清理" if phase == "released" else (
+        "洗版前的工作副本，保留原文件" if size else "旧版没有在用的工作副本")
+    return dict(id=job["av"], run=job["run"], action=action, reason=message,
+                bytes=size, archived=phase == "archived", **excluded_files(job))
+
+
 def _local(services, job, row):
     av = job["av"]
     require(resident.enabled() and job["standard"] and job["resident"] and job["phase"] == "done"
@@ -141,7 +160,8 @@ def _local(services, job, row):
     data = task["data"]
     done = data["worker_done"]
     attempt = data["worker_job_id"]
-    active = [v for v in post.list_versions(av, limit=500) if v["status"] == "active"]
+    versions, _ = post.library_lineage([av])
+    active = [v for v in versions if v["status"] == "active"]
     require(len(active) == 1 and active[0]["id"] == data["version_id"] and active[0]["path"] == str(slot.target)
             and active[0]["file_size"] == job["product_size"], "活动版本不唯一或已变化")
     meta = active[0]["metadata"]

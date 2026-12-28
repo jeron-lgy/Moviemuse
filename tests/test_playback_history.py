@@ -1,13 +1,13 @@
 """A single Jellyfin item can outlive several verified standard-library releases."""
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
 from app.controller.postprocess_service import PostprocessService
 from app.controller.postprocessing import standard
-from app.controller.subscriptions import resident
+from app.controller.subscriptions import maintenance, resident, trial
 from app.shared.transcode_output import file_identity, output_digest
 
 if __package__:
@@ -206,3 +206,23 @@ class PlaybackHistoryTests(LibraryFixture):
         os.utime(self.target, ns=(original.st_atime_ns, original.st_mtime_ns))
         self.assertTrue(self.card().get("blocked"))
         self.assertFalse(self.preview("playback", False)["items"])
+
+    def test_work_copy_preview_distinguishes_retired_version_from_current_receipt(self):
+        self.upgrade()
+        ctrl = maintenance.Maintenance(Mock(services=self.library.services))
+        ctrl.progress["finished"] = 0
+        rows = {AV: self.subs.get_subscribed_av()[0]}
+        with patch.object(trial, "ROOT", self.data), patch.object(maintenance, "_cached", None), \
+                patch.object(maintenance.review, "groups", return_value=(rows, {AV}, set())), \
+                patch.object(maintenance.review, "inspect_history", return_value=[]), \
+                patch.object(maintenance.copies, "worker_inventory", return_value=None):
+            ctrl._preview(False)
+            retired, active = ctrl.plan["copies"]
+            self.assertEqual(retired["action"], "superseded", retired)
+            self.assertNotIn("_evidence", retired)
+            self.assertFalse(retired.get("can_archive"))
+            self.assertEqual(active["action"], "review")  # current Worker still needs to be reachable
+            self.assertEqual(ctrl.plan["summary"]["due_bytes"], 0)
+            self.jobs[-1]["upgrade"]["hash"] = "c"*40
+            ctrl._preview(False)
+            self.assertEqual([i["action"] for i in ctrl.plan["copies"]], ["review", "review"])

@@ -139,7 +139,7 @@ function cancel() {
 }
 const endpoint = '/api/subscriptions/standard/maintenance'
 const choices = [[24, '24 小时'], [168, '7 天'], [0, '确认后立即清理'], [-1, '永久保留']]
-const labels = { archive: '可交接', cleanup: '已到期', released: '已清理', retain: '保留中', review: '人工核对',
+const labels = { archive: '可交接', cleanup: '已到期', released: '已清理', retain: '保留中', superseded: '历史版本', review: '人工核对',
   managed: '标准库', repair: '可修复', keep: '保留', waiting: '等待资源', align: '仅校正状态',
   rebind: '同路径换 ID', relocate: '跨目录关联', choose: '手动选择' }
 const buttonNames = { archive: '交接回执', cleanup: '清理到期副本', repair: '修复订阅记录' }

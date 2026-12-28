@@ -11,6 +11,7 @@ import httpx
 from fastapi import HTTPException
 
 from ..postprocessing.standard import require
+from ..playback_versions import PlaybackVersions
 from . import copy_maintenance as copies, history_links, resident, subscription_review as review, trial
 
 TTL = 30 * 60
@@ -136,7 +137,17 @@ class Maintenance:
         settings = copies.policy()
         rows, managed, waiting = review.groups(self.services)
         history = [row for av, row in rows.items() if av not in managed | waiting]
-        jobs = [] if history_only else [j for j in resident.jobs() if j["phase"] == "done" and j.get("hash")]
+        journals = [] if history_only else resident.jobs()
+        jobs = [j for j in journals if j["phase"] == "done" and j.get("hash")]
+        retired = {}
+        if any(j.get("upgrade") for j in jobs):
+            post = self.services.postprocess()
+            versions = PlaybackVersions(post, journals, post.list_tasks(limit=None))
+            for name, entries in versions.ready.items():
+                if len(entries) > 1:
+                    row = rows.get(entries[0][0]["av"])
+                    current = versions.resolve(name, [], [row] if row else [])
+                    retired.update((e.job["run"], e) for e in current.previous)
         with self.lock:
             self.progress.update(total=len(history) + len(jobs), stage="历史订阅与媒体库比对")
         records = review.inspect_history(self.services, history, self._advance)
@@ -155,8 +166,11 @@ class Maintenance:
             with self.lock:
                 self.progress.update(current=job["av"], stage="核对做种、AV1、字幕与副本凭据")
             try:
-                require(inventory, "算力端离线或回执不完整")
-                item = self.copies.inspect(job, rows.get(job["av"]), settings, inventory)
+                if job["run"] in retired:
+                    item = copies.historical_copy(retired[job["run"]])
+                else:
+                    require(inventory, "算力端离线或回执不完整")
+                    item = self.copies.inspect(job, rows.get(job["av"]), settings, inventory)
             except Exception as exc:
                 item = dict(id=job["av"], run=job["run"], action="review", reason=_error(exc), bytes=0)
             items.append(item)

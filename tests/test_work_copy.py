@@ -133,9 +133,9 @@ class RetireTests(LibraryFixture):
         self.task = task
         post.get_task.return_value=task
         post.get_qb_torrent.return_value=dict(task_id=job["task"],av_id=job["av"],category="moviemuse-new",tags=job["run"])
-        post.list_versions.return_value=[dict(id="version",path=str(self.slot.target),status="active",
+        post.library_lineage.return_value=([dict(id="version",path=str(self.slot.target),status="active",
             file_size=job["product_size"],metadata=dict(task_id=job["task"],worker_output=str(self.path),
-                                                      output_sha256=self.digest))]
+                                                      output_sha256=self.digest))], {})
         self.compute=Mock()
         self.compute.status.return_value=dict(advertisement(),online=True,worker_id="device")
         self.compute.get.side_effect=lambda path:dict(storage=dict(history_complete=True),worker_id="device",
