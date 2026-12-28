@@ -71,7 +71,7 @@ def present_subscription(row, job=None, *, enrolled=False, finding=None):
             note = " · ".join([stage["name"], stage["text"]])
         else:
             note = {"checking": "正在匹配资源", "adding": "正在提交 qB", "confirming": "核对下载回执",
-                    "metadata": "等待刮削与识别", "linking": "正在准备播放路径",
+                    "metadata": "等待 Jellyfin 识别", "linking": "正在准备播放路径",
                     "stage": "正在核对原片"}.get(phase, "请在任务中心查看进度")
     elif wash == "error":
         key, note = "review", "洗版异常，原版本保留"

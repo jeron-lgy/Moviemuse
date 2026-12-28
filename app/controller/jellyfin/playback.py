@@ -16,18 +16,38 @@ class JellyfinPlayback:
     path: str
     user_id: str
 
-    def lookup(self, expected_id: str = "") -> dict | None:
-        # Search across libraries so a monitored seeding path cannot pass as a second copy.
-        data = self.client.get("/Items", params={
+    def lookup(self, expected_id: str = "", *, linked: bool = False) -> dict | None:
+        # Before creating a directory, continue to reject any competing match.
+        params = {
             "Recursive": "true", "CollapseBoxSetItems": "false", "IncludeItemTypes": "Movie,Video,Episode",
-            "SearchTerm": self.number, "Limit": 2, "UserId": self.user_id,
-            "Fields": "Path,MediaSources,MediaStreams", "EnableUserData": "true",
-        }).raise_for_status().json()
-        if data["TotalRecordCount"] == 0 and not data["Items"]:
-            return None
-        if data["TotalRecordCount"] != 1 or len(data["Items"]) != 1:
+            "UserId": self.user_id, "Fields": "Path,MediaSources,MediaStreams", "EnableUserData": "true",
+        }
+        query = {"Ids": expected_id} if expected_id else {"SearchTerm": self.number}
+        data = self.client.get("/Items", params={**params, **query, "Limit": 40 if linked else 2}).raise_for_status().json()
+        items = data["Items"]
+        if linked and not expected_id:
+            if data["TotalRecordCount"] != len(items):
+                raise ValueError("Jellyfin 存在多个匹配条目")
+            if not items:
+                # An imported, translated title need not contain the number.
+                recent = self.client.get("/Items", params={**params, "SortBy": "DateCreated",
+                    "SortOrder": "Descending", "Limit": 100}).raise_for_status().json()
+                items = [i for i in recent["Items"] if i.get("Path") == self.path]
+            else:
+                exact = [i for i in items if i.get("Path") == self.path]
+                if not exact:
+                    raise ValueError("Jellyfin 条目身份或路径不一致")
+                if any(not i.get("Path") or (i["Path"] != self.path and any(
+                        s.get("Path") == self.path for s in i.get("MediaSources") or [])) for i in items):
+                    raise ValueError("Jellyfin 存在多个匹配条目")
+                items = exact
+        elif data["TotalRecordCount"] != len(items):
             raise ValueError("Jellyfin 存在多个匹配条目")
-        item = data["Items"][0]
+        if not items:
+            return None
+        if len(items) != 1:
+            raise ValueError("Jellyfin 存在多个匹配条目")
+        item = items[0]
         if (not item.get("Id") or (expected_id and item["Id"] != expected_id)
                 or item.get("Path") != self.path):
             raise ValueError("Jellyfin 条目身份或路径不一致")
@@ -103,10 +123,10 @@ class JellyfinPlayback:
                 return False
         return True
 
-    def notify(self, item_id: str = "") -> None:
+    def notify(self, item_id: str = "", *, images: bool = False) -> None:
         if item_id:
             self.client.post(f"/Items/{item_id}/Refresh", params={
-                "metadataRefreshMode": "Default", "imageRefreshMode": "None",
+                "metadataRefreshMode": "Default", "imageRefreshMode": "Default" if images else "None",
                 "replaceAllMetadata": "false", "replaceAllImages": "false",
             }).raise_for_status()
         else:

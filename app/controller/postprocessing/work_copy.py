@@ -9,6 +9,7 @@ import stat
 
 from . import standard
 from .instant_play import _directory
+from .playback_metadata import check_number
 from .standard import require
 
 
@@ -81,6 +82,7 @@ def check_files(job, journal, *, deep):
     owner = _stamp(marker.lstat())
     require(owner[2] == 32 and owner[5] == os.geteuid() and marker.read_text("ascii") == record["owner"],
             "播放目录归属标记不符")
+    check_number(slot.target)
     caption = slot.target.with_suffix(".zh-CN.srt")
     def snapshot():
         paired = current == product and _staging_pair(product, journal)

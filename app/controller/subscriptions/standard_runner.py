@@ -16,7 +16,7 @@ from .release import archive_source
 from ..jellyfin.library import jellyfin_auth_headers
 from ..jellyfin.playback import JellyfinPlayback
 from ..postprocessing import standard
-from ..postprocessing.instant_play import metadata_receipt, check_av1_streams
+from ..postprocessing.instant_play import check_av1_streams
 from ..postprocessing.standard import require
 from ..worker_binding import matches_node, matches_receipt
 from ...shared.compute_protocol import VERSION
@@ -174,7 +174,7 @@ class LibraryJob:
                 if not os.path.lexists(slot.target):
                     require(not gate.lookup(), "已有同番号播放条目")
                 record = standard.expose(slot, job["record"])
-                self.step("metadata", "原片已链接，等待原生 MDC-NG 和 Jellyfin", record=record,
+                self.step("metadata", "原片已链接，等待 Jellyfin 识别", record=record,
                           linked_at=time.time(), notified=False)
                 phase = "metadata"
             if phase == "metadata":
@@ -198,13 +198,9 @@ class LibraryJob:
         record = standard.refresh(slot, job["record"])
         if record != job["record"]:
             self.step("metadata", job["message"], record=record)
-        try:
-            meta = metadata_receipt(slot.target, os.geteuid(), native=True)
-        except (FileNotFoundError, ValueError, SyntaxError):
-            if time.time() - job["linked_at"] > 600:
-                self.step("metadata", "原片已链接，等待本片 NFO 和三张图片，将继续复查", retry_at=time.time()+120)
-            return
-        item = gate.lookup()
+        # On recovery an earlier task handoff must still refer to the same item.
+        prior = (task.get("data") or {}).get("instant_play") or {}
+        item = gate.lookup(prior.get("item", ""), linked=True)
         if not item:
             # One retry for this physical directory per interval. Retrying each
             # missing item separately can postpone the library monitor indefinitely.
@@ -217,15 +213,17 @@ class LibraryJob:
                 self.step("metadata", "等待 Jellyfin 确认原片", retry_at=time.time()+25)
             return
         require(item["codec"] == record["original_codec"] and item["size"] == job["size"], "原片识别异常")
-        if item["title"] != meta["title"] or not item["poster"]:
-            if time.time() - job.get("last_refresh", 0) > 90:
-                gate.client.post("/Items/" + item["id"] + "/Refresh", params={
-                    "metadataRefreshMode":"FullRefresh", "imageRefreshMode":"Default",
-                    "replaceAllMetadata":"false", "replaceAllImages":"false"}).raise_for_status()
-                self.step("metadata", "等待 Jellyfin 读取本片 NFO 和海报", last_refresh=time.time())
-            return
-        record.update(item=item["id"], metadata=meta)
+        if task["status"] != "downloading":
+            require(prior.get("owner") == record["owner"] and prior.get("item") == item["id"], "非本次文件交接")
+        record.update(item=item["id"])
         record = standard.refresh(slot, record)
+        meta = record["metadata"]
+        if not item.get("poster") and "海报" not in meta.get("missing", []):
+            # Artwork refresh is best effort. It must not delay a valid handoff.
+            try:
+                gate.notify(item["id"], images=True)
+            except httpx.HTTPError:
+                self.event("metadata_refresh", "Jellyfin 海报刷新暂未成功，视频继续处理")
         self.post.update_qb_torrent(self.digest, status="downloaded", completed_at=time.time())
         require(self.sub.update_av_download(self.av, dict(download_status="processing",
                 download_message="原片可播，等待 AV1")), "订阅已变化")
@@ -233,9 +231,8 @@ class LibraryJob:
             require(not os.path.lexists(product.parent) and self.post.update_task(self.task, expected_status="downloading",
                     input_path=str(slot.source), output_path=str(product), needs_subtitle=True,
                     status="waiting_worker", data={"instant_play":record}), "任务变化，未派发")
-            self.event("playback_original", "原片可播，原生刮削验收通过", item=item["id"], run=job["run"])
-        else:
-            require(task["data"]["instant_play"]["owner"] == record["owner"], "非本次文件交接")
+            self.event("playback_original", "原片可播，已核对播放来源", item=item["id"], run=job["run"],
+                       missing=meta.get("missing", []))
         self.step("processing", "原片可播，等待 Worker", record=record)
 
     def worker(self, slot, product, task):
@@ -277,7 +274,7 @@ class LibraryJob:
         self.verify(slot)
         updated = standard.refresh(slot, job["record"])
         if updated != job["record"]:
-            self.step("processing", "缓存迁移后已重新核对原片和刮削文件", record=updated)
+            self.step("processing", "已重新核对原片和播放资料", record=updated)
         if resume:
             # Dispatch revalidates the complete product against the original receipt.
             require(product.is_file() and not product.is_symlink() and product.parent.resolve() == product.parent,

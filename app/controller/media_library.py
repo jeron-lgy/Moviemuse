@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, Response
 from ..shared.runtime import settings
 from .catalog import canonical_av_id
 from .media_cleanup import Inventory, finished
+from .postprocessing.playback_metadata import MetadataConflict, observe
 from .media_clients import MediaClients, Refused, check
 from .media_recycle import Recycle, RETENTION, inside
 from .scan import exclusions, playback_dirs
@@ -145,6 +146,8 @@ class MediaLibrary:
         playback = playback_dirs(roots, trash)
         jobs = resident.jobs()
         ready = finished(jobs)
+        linked = {j["record"]["path"] for j in jobs if j["phase"] not in resident.TERMINAL
+                  and (j.get("record") or {}).get("item") and j["record"].get("path")}
         cards, notes = {}, []
         scan_cache.configure(data)
         scan = scan_cache.snapshot().result
@@ -214,6 +217,11 @@ class MediaLibrary:
             card["subscribed"] = path in subscribed
             identity = (info.st_dev, info.st_ino) if info.st_nlink > 1 and info.st_ino else path
             aliases[identity].append(path)
+            if path in linked or path in ready:
+                try:
+                    card["metadata"] = observe(p, info.st_uid, summary=True)
+                except MetadataConflict as exc:
+                    card["metadata"] = {"conflict": str(exc)}
             if path in ready:
                 job = ready[path][-1][0]
                 card.update(standard=True, av=job["av"])

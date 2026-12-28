@@ -112,16 +112,12 @@ def refresh(slot, record, *, full=False, change=None, settled=False):
     """Rebind moved files only after caller checks qB and the original job.
 
     A new inode alone is never proof. Check a private marker, both digests,
-    current hard-link topology and all previously accepted metadata.
+    current hard-link topology and any explicit film number. Artwork is mutable.
     """
     updated = dict(record, folder=_directory(slot.target.parent), identity=file_identity(slot.source))
-    old = record.get("metadata")
-    if old:
-        fresh = metadata_receipt(slot.target, os.geteuid(), native=True)
-        require({k:v["sha256"] for k,v in fresh["files"].items()} ==
-                {k:v["sha256"] for k,v in old["files"].items()}, "刮削文件内容变化")
-        updated["metadata"] = fresh
     slot._check_location(updated)
+    if record.get("item") or record.get("metadata"):
+        updated["metadata"] = metadata_receipt(slot.target, os.geteuid(), native=True)
     require(slot.source.lstat().st_uid == os.geteuid() and slot.target.parent.stat().st_uid == os.geteuid(),
             "媒体属主变化")
     if record.get("upgrade"):
@@ -136,7 +132,7 @@ def refresh(slot, record, *, full=False, change=None, settled=False):
     folder_changed = updated["folder"] != record["folder"]
     # A new cache-backed sidecar can change only the directory view on shfs.
     # The original is still bound to the exact previously hashed inode + ctime.
-    if folder_changed and old and record.get("owner") and change is None and not record.get("upgrade"):
+    if folder_changed and record.get("item") and record.get("owner") and change is None and not record.get("upgrade"):
         folder_disk = storage_location(slot.target.parent)
         video_disk = storage_location(slot.target)
         if folder_disk and video_disk and folder_disk != video_disk:
@@ -227,7 +223,7 @@ def rebind_caption(slot, old, record, prior):
         legacy = ("location" not in prior and old["identity"] != record["identity"]
                   and old["sha256"] == record["sha256"])
         require((moved or legacy) and old["sha256"] == record["sha256"] and prior.get("retained")
-                and old["owner"] == record["owner"] and old.get("metadata") and record.get("metadata")
+                and old["owner"] == record["owner"] and old["run"] == record["run"] and old["hash"] == record["hash"]
                 and old.get("item") and old["item"] == record.get("item") and prior["identity"]["size"] == identity["size"]
                 and prior["identity"]["mtime_ns"] == identity["mtime_ns"], "字幕归属与原片不匹配")
         prior = dict(prior, identity=identity)

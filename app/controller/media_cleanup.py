@@ -6,9 +6,10 @@ from copy import deepcopy
 from pathlib import Path
 
 from .catalog import canonical_av_id
-from .media_clients import check
+from .media_clients import Refused, check
 from .media_recycle import describe, fingerprint, inside, related, stamp, straight
 from .postprocessing import standard
+from .postprocessing.playback_metadata import MetadataConflict, check_number
 from .postprocess_service import TERMINAL_TASK_STATUSES
 from .scanner import VIDEO_EXTS, in_recycle_dir
 from .subscriptions import resident
@@ -115,6 +116,10 @@ class Inventory:
             record = job["record"]
             check(job["av"] == av and record["hash"] == digest and record["path"] == str(target)
                   and record["source"] == str(source), "标准库入库记录不匹配")
+            try:
+                check_number(target)
+            except MetadataConflict as exc:
+                raise Refused(str(exc)) from exc
             if not pending:
                 ownership(target, job["change"]["product"])
             if mode != "playback":

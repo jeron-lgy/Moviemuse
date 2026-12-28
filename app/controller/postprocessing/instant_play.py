@@ -16,6 +16,7 @@ from typing import Callable
 from ...shared.ffmpeg import run_ffprobe
 from ...shared.transcode_output import check_video_streams, file_identity, staging_path
 from .identity import output_digest
+from . import playback_metadata
 
 
 def _directory(path: Path) -> int:
@@ -82,17 +83,11 @@ def copy_verified(source: Path, dest: Path, sha256: str) -> dict:
 def metadata_receipt(video: Path, writer_uid: int, *, native: bool = False) -> dict:
     """Read only fixed local sidecar names from one new movie directory."""
     _directory(video.parent)
+    if native:
+        return playback_metadata.observe(video, writer_uid)
     result = {}
     for name in (video.stem + ".nfo", "poster.jpg", "thumb.jpg", "fanart.jpg"):
         path = video.with_name(name)
-        if native and name.endswith(".jpg"):
-            options = [video.with_name(prefix + name) for prefix in ("", video.stem + "-", video.stem + "_")]
-            matches = [p for p in options if os.path.lexists(p)]
-            if not matches:
-                raise FileNotFoundError(name)
-            if len(matches) != 1:
-                raise ValueError("同一类型的刮削图片不唯一")
-            path, = matches
         identity = file_identity(path)
         _check(path, identity, 1)
         if path.lstat().st_uid != writer_uid or identity["size"] > 16 * 1024 * 1024:
@@ -112,10 +107,7 @@ def metadata_receipt(video: Path, writer_uid: int, *, native: bool = False) -> d
                 raise ValueError("刮削图片格式异常")
         _check(path, identity, 1)
         result[path.name] = dict(identity=identity, sha256=digest)
-    receipt = dict(files=result, writer=writer_uid, title=title)
-    if native:
-        receipt["native"] = True
-    return receipt
+    return dict(files=result, writer=writer_uid, title=title)
 
 
 def aligned_clocks(original, product):
@@ -205,7 +197,9 @@ class PlaybackLink:
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
                     or info.st_size != 32 or marker.read_text("ascii") != record["owner"]):
                 raise ValueError("播放目录归属标记不符")
-        if metadata and metadata_receipt(self.target, metadata["writer"], native=metadata.get("native", False)) != metadata:
+        if record.get("owner") or (metadata and metadata.get("native")):
+            playback_metadata.check_number(self.target)
+        elif metadata and metadata_receipt(self.target, metadata["writer"]) != metadata:
             raise ValueError("已确认的影片元数据发生变化")
 
     @contextmanager
@@ -260,7 +254,7 @@ class PlaybackLink:
             return
         volume = storage_location(stage)
         movie_volume = storage_location(self.target)
-        if (not record.get("owner") or not record.get("metadata") or stage.parent != folder
+        if (not record.get("owner") or not record.get("item") or stage.parent != folder
                 or not re.fullmatch(r"\.moviemuse-[a-f0-9]{32}\.part", stage.name)
                 or not volume or not movie_volume or volume == movie_volume
                 or storage_location(folder) != volume or stage.lstat().st_uid != os.geteuid()):

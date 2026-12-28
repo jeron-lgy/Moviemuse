@@ -45,7 +45,7 @@ def snapshot(job, task):
     downloaded = state not in ("checking","adding","confirming","downloading")
     add("download", "下载", downloaded, "下载中" if state == "downloading" else "等待推送",
         "已完成", data.get("qb_progress"))
-    add("original", "片源核对" if upgrade else "原片与刮削", linked,
+    add("original", "片源核对" if upgrade else "原片播放", linked,
         {"linking":"建链中","metadata":"识别中","stage":"核验中"}.get(state, ""),
         "已核对" if upgrade else "可播放")
     encoding = {"waiting_worker":"waiting","ready_to_run":"waiting","dispatching":"派发中",
@@ -95,7 +95,8 @@ def snapshot(job, task):
     return dict(stages=stages, active=active["key"], status=key, message=text, updated=job.get("updated",0),
                 original=linked, original_subtitles=confirmed, published=published or finished,
                 final_subtitles=bool(final_caption), manual_subtitle_selection=manual_selection,
-                upgrade=upgrade, phase=phase)
+                upgrade=upgrade, phase=phase,
+                metadata_missing=((job.get("record") or {}).get("metadata") or {}).get("missing", []))
 
 
 def attach(tasks, jobs):

@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from ...shared.runtime import local_now
 from . import trial, resident
 from .standard_runner import LibraryJob
+from ..postprocessing.playback_metadata import MetadataConflict
 
 LOG = logging.getLogger(__name__)
 
@@ -191,7 +192,7 @@ class StandardQueue:
             failures = current.get("failures", 0) + 1
             reason = type(exc).__name__
             retryable = isinstance(exc, (httpx.HTTPError, OSError, TimeoutError))
-            if isinstance(exc, ValueError) and str(exc) in (
+            if isinstance(exc, MetadataConflict) or isinstance(exc, ValueError) and str(exc) in (
                 "文件身份或硬链接数已变化，拒绝替换", "原片摘要不符", "刮削文件内容变化",
                 "任务与订阅或 qB 绑定不符", "不支持此原片编码", "原下载路径或大小变化",
                 "qB 任务标识或下载目录不匹配，拒绝接管", "非私有下载",
@@ -203,7 +204,7 @@ class StandardQueue:
                 "自动洗版已暂停或影片受保护", "旧版视频或字幕已变化", "洗版路径或版本不匹配",
                 "当前策略不允许替换", "拒绝重绑旧任务", "旧版托管任务不匹配", "新版本回执不匹配",
                 "新版时长不同，保留旧版", "新版画面或音轨降级", "原片内容相同", "原版接管记录不完整，拒绝洗版",
-                "原片识别异常", "Jellyfin 存在多个匹配条目", "媒体库目录范围变化", "播放目录不独占",
+                "原片识别异常", "Jellyfin 存在多个匹配条目", "Jellyfin 播放源不唯一或路径不一致", "媒体库目录范围变化", "播放目录不独占",
                 "下载文件或新播放目录归属异常", "Jellyfin 条目身份或路径不一致", "字幕未验收",
                 "字幕内容或时间轴异常", "字幕时间轴不一致", "AV1 编码、时长、画面尺寸或音轨验收失败"):
                 reason = str(exc)

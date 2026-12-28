@@ -22,11 +22,8 @@ def _live(slot, name):
 
 def _folder(slot, parent):
     record = dict(parent["record"],folder=_directory(slot.target.parent),source=str(slot.source))
-    fresh = metadata_receipt(slot.target,os.geteuid(),native=True)
-    require({k:v["sha256"] for k,v in fresh["files"].items()} ==
-            {k:v["sha256"] for k,v in record["metadata"]["files"].items()}, "刮削文件内容变化")
-    record["metadata"] = fresh
     slot._check_location(record)
+    record["metadata"] = metadata_receipt(slot.target, os.geteuid(), native=True)
     return record
 
 
