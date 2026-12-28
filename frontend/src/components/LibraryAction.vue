@@ -1,7 +1,7 @@
 <template>
   <dialog ref="box" aria-labelledby="action-title" class="library-dialog" @close="emit('close')" @cancel="busy && $event.preventDefault()">
     <header><h2 id="action-title">{{ result?'处理结果':review?'确认回收清单':heading }}</h2>
-      <button :disabled="busy" aria-label="关闭" @click="box.close()"><X :size="21"/></button></header>
+      <button :disabled="!!busy" aria-label="关闭" @click="box.close()"><X :size="21"/></button></header>
     <main>
       <template v-if="result">
         <h3>已回收 {{ result.done.length }} 项 · 跳过 {{ result.skipped.length }} 项</h3>
@@ -11,6 +11,7 @@
         <div class="totals">
           <span v-for="(title,k) in labels" :key="k">{{ title }} <strong>{{ totals[k] }}</strong></span>
         </div>
+        <p v-if="hidden" class="amber">已选范围内有 {{ hidden }} 部不在当前筛选结果中，请核对下方清单。</p>
         <p>涉及文件 {{ size(totals.bytes) }}，移入回收站不会立即释放空间。保护期至少 7 天。</p>
         <p v-if="mode==='duplicates'">保留 {{ groups.reduce((s,g)=>s+g.files.length,0)-review.items.length }} 版 · 仅回收列出的版本及配套文件，保留种子和订阅。</p>
         <template v-if="mode==='duplicates'">
@@ -58,7 +59,8 @@
           <summary>{{ i.av || filename(i.path) }} · {{ i.files.length }} 个文件 {{ i.hash?'· 移除种子':'' }} {{ i.unsubscribe?'· 取消订阅':'' }} {{ i.block?'· 不再下载':'' }}
             <template v-if="mode==='duplicates'">
               <span class="muted">{{ i.selection_reason || '手动标记' }} · 保留字幕 {{ i.subtitles?.length || 0 }} 份</span>
-              <span v-for="p in kept[i.path]" :key="p" class="green">保留　{{ p }}</span>
+              <span v-if="!i.identical && kept[i.path]?.difference" class="amber">{{ kept[i.path].difference }}</span>
+              <span v-for="p in kept[i.path]?.paths" :key="p" class="green">保留　{{ p }}</span>
               <span class="amber">回收　{{ i.path }}</span>
             </template>
           </summary>
@@ -82,7 +84,7 @@ import { X } from '@lucide/vue'
 import { BaseButton } from './ui'
 import { postJson } from '../lib/api'
 import { subtitleLink } from '../lib/taskLinks.mjs'
-import { modes,modeHelp,targets,tally,size,filename } from '../lib/library.mjs'
+import { modes,modeHelp,targets,tally,size,filename,versionDifference } from '../lib/library.mjs'
 const props=defineProps({groups:Array,decisions:Object,initial:String,hidden:Number,suggested:Array})
 const emit=defineEmits(['close','changed'])
 const box=ref(null),busy=ref(''),error=ref(''),mode=ref(props.initial),block=ref(false)
@@ -110,9 +112,10 @@ const kept=computed(()=>{
   const drops=new Set(review.value.items.map(i=>i.path))
   const result={}
   for(const g of props.groups){
-    const paths=g.files.map(f=>f.path)
-    const keep=paths.filter(p=>!drops.has(p))
-    for(const path of paths)if(drops.has(path))result[path]=keep
+    const keep=g.files.filter(f=>!drops.has(f.path))
+    for(const f of g.files)if(drops.has(f.path))result[f.path]={
+      paths:keep.map(row=>row.path), difference:versionDifference(f,keep)
+    }
   }
   return result
 })

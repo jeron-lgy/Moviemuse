@@ -1,10 +1,8 @@
 ﻿<template>
   <section class="subscriptions-view" @click="closeActionMenu">
-    <PageHeader kicker="订阅管理" title="订阅" description="查看正在订阅、Jellyfin 已可播放和正在洗版的番号。">
+    <PageHeader kicker="订阅管理" title="订阅" description="追踪资源、下载和洗版进度。入库后仍可继续追踪新版。">
       <template #actions>
         <BaseButton type="button" @click="refetchAll">刷新</BaseButton>
-        <BaseButton v-if="trial?.resident" type="button" aria-haspopup="dialog" :aria-expanded="maintenanceOpen"
-          @click="showMaintenance()">入库核对与副本</BaseButton>
         <BaseButton v-if="trial?.resident" type="button" @click="router.push('/system?tab=strategy')">洗版策略</BaseButton>
         <BaseButton v-if="trial?.resident" type="button" :disabled="!!busyId" @click="toggleAutomatic">
           {{ trial.automatic ? '暂停自动订阅' : '开启自动订阅' }}
@@ -14,7 +12,7 @@
           {{ checkingLibrary ? '查重中…' : `重新查重（${failedChecks.length}）` }}
         </BaseButton>
         <BaseButton type="button" :disabled="cleanupBusy" @click="cleanupDirtySubscriptions">
-          {{ cleanupBusy ? '清理中' : '清理脏订阅' }}
+          {{ cleanupBusy ? '清理中' : '清理异常订阅' }}
         </BaseButton>
         <BaseButton v-if="!preview" variant="primary" type="button" :disabled="downloadingPending" @click="downloadPending">
           {{ downloadingPending ? '执行中' : '一键下载订阅中' }}
@@ -22,14 +20,14 @@
       </template>
     </PageHeader>
 
-    <NoticeBanner v-if="trial">{{ trial.av }} {{ trial.message }}{{ trial.phase === 'armed' ? (trial.standard ? ' 已有订阅可单独选择「下载到标准库」。' : ' · 从搜索页手动订阅新番号并勾选「单片实测」。已有订阅仅检查资源。') : '' }}</NoticeBanner>
+    <div v-if="trial?.resident" class="resident-status">
+      <span>{{ trial.automatic ? '自动订阅已开启' : '自动订阅已暂停' }} · {{ trial.waiting || 0 }} 部等待自动匹配</span>
+      <BaseButton v-if="attentionCount" size="sm" @click="showAttention">待处理 {{ attentionCount }} 部</BaseButton>
+    </div>
+    <NoticeBanner v-else-if="trial">{{ trial.av }} {{ trial.message }}{{ trial.phase === 'armed' ? (trial.standard ? ' 已有订阅可单独选择「下载到标准库」。' : ' · 从搜索页手动订阅新番号并勾选「单片实测」。已有订阅仅检查资源。') : '' }}</NoticeBanner>
     <NoticeBanner v-else-if="preview">订阅预览 · 修改仅保存在开发副本。可检查 Jellyfin 和 MTeam，不会推送下载。</NoticeBanner>
     <NoticeBanner v-if="notice">{{ notice }}</NoticeBanner>
     <NoticeBanner v-if="error" tone="error">{{ error.message }}</NoticeBanner>
-    <MaintenanceReview v-if="trial?.resident && maintenanceOpen"
-      :initial-search="maintenanceSearch" :initial-tier="maintenanceTier"
-      @close="closeMaintenance" @refresh="avQuery.refetch()" />
-
     <nav class="top-tabs">
       <button :class="{ active: mainTab === 'av' }" type="button" @click="mainTab = 'av'">
         订阅番号 <span>{{ avItems.length }}</span>
@@ -47,20 +45,23 @@
     </div>
 
     <section v-if="mainTab === 'av'" class="tab-panel">
-      <div v-if="!filterText || trial?.resident" class="state-tabs">
-        <select v-if="trial?.resident" v-model="scope" class="scope-filter" aria-label="订阅范围" @change="avState = 'all'">
-          <option value="all">全部范围</option>
-          <option value="standard">标准库</option>
-          <option value="history">历史入库与订阅</option>
-          <option value="verified">已核实播放</option>
-          <option value="version">版本不一致</option>
-          <option value="missing">原文件缺失</option>
-          <option value="transcode">待转码</option>
-          <option value="subtitle">未识别中文字幕</option>
-        </select>
+      <div v-if="!isLoading && (!filterText || trial?.resident)" class="state-tabs">
         <button v-for="state in avStates" :key="state.key" :class="{ active: avState === state.key }" type="button" @click="avState = state.key">
           {{ state.label }} <span>{{ state.count }}</span>
         </button>
+        <select v-if="trial?.resident" v-model="scope" class="scope-filter" aria-label="订阅范围" @change="avState = 'all'">
+          <option value="all">更多筛选</option>
+          <optgroup label="订阅范围">
+            <option value="standard">标准库</option>
+            <option value="history">历史入库与订阅</option>
+          </optgroup>
+          <optgroup label="处理阶段">
+            <option value="downloading">下载中</option>
+            <option value="original">原片可播</option>
+            <option value="washing">洗版中</option>
+            <option value="review">待处理</option>
+          </optgroup>
+        </select>
       </div>
 
       <BaseCard as="div" class="empty" v-if="isLoading">正在读取订阅番号...</BaseCard>
@@ -80,9 +81,10 @@
           <template v-if="item.presentation" #status>
             <div class="state-line">
               <StatusPill :tone="statusTone(item.presentation.key)">{{ item.presentation.label }}</StatusPill>
-              <span>{{ item.presentation.scope === 'history' ? '历史' : '标准库' }}{{ item.presentation.tier ? ' · ' + item.presentation.tier : '' }}</span>
+              <span v-if="item.presentation.scope === 'history'">历史{{ item.presentation.tier ? ' · ' + item.presentation.tier : '' }}</span>
+              <span v-else-if="item.standard_progress?.upgrade">旧版可播</span>
               <strong v-if="item.presentation.percent != null">{{ item.presentation.percent }}%</strong>
-              <small>{{ item.presentation.note }}</small>
+              <small>{{ item.standard_phase === 'held' ? item.download_message : item.presentation.note }}</small>
             </div>
           </template>
           <template #menu>
@@ -91,6 +93,8 @@
                 <span></span><span></span><span></span>
               </button>
               <div v-if="actionMenuId === item.id" class="more-panel" @click.stop>
+                <button v-if="trial?.resident && inLibrary(item)" type="button" @click="navigate({ path: '/system', query: { tab: 'strategy', av: item.id } })">洗版试算</button>
+                <button v-if="trial?.resident && item.presentation?.tier" type="button" @click="showMaintenance(item.id)">查看关联</button>
                 <button type="button" @click="setAvStatus(item, 'pending')">重新订阅</button>
               </div>
             </div>
@@ -98,18 +102,18 @@
 
           <template #actions>
             <template v-if="item.standard_phase || (trial?.standard && trial.av === item.id && !['done', 'skipped'].includes(trial.phase))">
-              <BaseButton v-if="item.standard_resume" type="button" :disabled="!!busyId" @click.stop="resumeStandard(item)">重新核对</BaseButton>
-              <BaseButton variant="primary" type="button" @click.stop="router.push('/subtitles')">{{ (item.standard_phase || trial.phase) === 'held' ? '等待核对' : '查看任务' }}</BaseButton>
+              <BaseButton v-if="item.standard_resume && !item.standard_task_id" type="button" :disabled="!!busyId" @click.stop="resumeStandard(item)">重新核对</BaseButton>
+              <BaseButton v-else-if="trial?.resident && (item.standard_item_id || inLibrary(item))" type="button" @click.stop="navigate(filmLink(item))">查看影片</BaseButton>
+              <BaseButton variant="primary" type="button" @click.stop="navigate(taskLink(item))">{{ (item.standard_phase || trial.phase) === 'held' ? '核对任务' : '查看任务' }}</BaseButton>
             </template>
             <template v-else-if="trial?.resident && item.presentation?.key === 'review'">
               <BaseButton variant="primary" type="button" @click.stop="showMaintenance(item.id)">核对记录</BaseButton>
-              <BaseButton variant="danger" type="button" :disabled="busyId === item.id" @click.stop="removeAv(item)">取消</BaseButton>
+              <BaseButton variant="danger" type="button" :disabled="busyId === item.id" @click.stop="removeAv(item)">取消订阅</BaseButton>
             </template>
             <template v-else-if="itemDisplayStatus(item) === 'in_library'">
-              <BaseButton v-if="trial?.resident && item.presentation?.tier" type="button" @click.stop="showMaintenance(item.id)">查看关联</BaseButton>
-              <BaseButton v-else-if="trial?.resident" type="button" @click.stop="router.push({ path: '/system', query: { tab: 'strategy', av: item.id } })">洗版试算</BaseButton>
+              <BaseButton v-if="trial?.resident" variant="primary" type="button" @click.stop="navigate(filmLink(item))">查看影片</BaseButton>
               <BaseButton v-else variant="primary" type="button" :disabled="busyId === item.id" @click.stop="openWashDialog(item)">洗版</BaseButton>
-              <BaseButton variant="danger" type="button" :disabled="busyId === item.id" @click.stop="removeAv(item)">取消</BaseButton>
+              <BaseButton variant="danger" type="button" :disabled="busyId === item.id" @click.stop="removeAv(item)">取消订阅</BaseButton>
             </template>
             <template v-else-if="itemDisplayStatus(item) === 'washing'">
               <BaseButton variant="primary" type="button" disabled>洗版中</BaseButton>
@@ -119,7 +123,7 @@
               <BaseButton v-if="trial?.standard && trial.phase === 'armed' && item.standard_available"
                 variant="primary" type="button" :disabled="!!busyId" @click.stop="standardDownload(item)">下载到标准库</BaseButton>
               <BaseButton variant="primary" type="button" :disabled="busyId === item.id" @click.stop="downloadAv(item)">{{ preview ? '检查资源' : '下载' }}</BaseButton>
-              <BaseButton variant="danger" type="button" :disabled="busyId === item.id" @click.stop="removeAv(item)">取消</BaseButton>
+              <BaseButton variant="danger" type="button" :disabled="busyId === item.id" @click.stop="removeAv(item)">取消订阅</BaseButton>
             </template>
           </template>
         </SubscriptionMovieCard>
@@ -225,39 +229,33 @@ import { useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import MovieDetailDialog from '../components/MovieDetailDialog.vue'
 import CoverActions from '../components/CoverActions.vue'
-import MaintenanceReview from '../components/MaintenanceReview.vue'
+import { subscriptionTabs, matchesTab, inLibrary, filmLink, reviewLink } from '../lib/filmNavigation.mjs'
+import { taskLink, resumeUrl } from '../lib/taskLinks.mjs'
 import { StatusPill } from '../components/ui'
 import SubscriptionMovieCard from '../components/SubscriptionMovieCard.vue'
 import { api, postJson } from '../lib/api'
 import { imageProxyUrl } from '../lib/images'
 import { standardNote } from '../lib/standardProgress.mjs'
 
-const mainTab = ref('av')
+const saved = window.history.state?.subscriptionFilters || {}
+const mainTab = ref(saved.tab || 'av')
 const route = useRoute()
-const maintenanceOpen = ref(false)
-const maintenanceSearch = ref('')
-const maintenanceTier = ref('')
-const scope = ref('all')
-function showMaintenance(id = '', tier = '') {
-  maintenanceSearch.value = id
-  maintenanceTier.value = tier
-  maintenanceOpen.value = true
+const scope = ref(saved.scope || 'all')
+function navigate(target) {
+  const subscriptionFilters = { tab: mainTab.value, scope: scope.value, state: avState.value, text: filterText.value }
+  window.history.replaceState({ ...window.history.state, subscriptionFilters }, '')
+  closeActionMenu()
+  return router.push(target)
 }
-function closeMaintenance() {
-  maintenanceOpen.value = false
-  if (route.query.review) {
-    const query = { ...route.query }
-    delete query.review
-    delete query.av
-    router.replace({ query, hash: route.hash })
-  }
+function showMaintenance(id) {
+  return navigate(reviewLink(id))
 }
 function statusTone(key) {
   if (key === 'review') return 'danger'
   if (['original', 'library'].includes(key)) return 'success'
   return key === 'waiting' ? 'neutral' : 'primary'
 }
-const filterText = ref('')
+const filterText = ref(saved.text ?? (typeof route.query.q === 'string' ? route.query.q : ''))
 const router = useRouter()
 const avState = ref('subscribing')
 const busyId = ref('')
@@ -293,16 +291,22 @@ const actressQuery = useQuery({
 const isLoading = computed(() => avQuery.isLoading.value)
 const preview = computed(() => avQuery.data.value?.subscription_preview === true)
 const trial = computed(() => avQuery.data.value?.single_trial)
-watch([() => route.query.review, () => trial.value?.resident, () => route.query.av], ([review, resident, av]) => {
-  if (resident && review === '1') showMaintenance()
-  if (resident && typeof review === 'string' && /^[A-E]$/.test(review)) {
-    const id = typeof av === 'string' && /^[a-z0-9-]{1,40}$/i.test(av) ? av.toUpperCase() : ''
-    showMaintenance(id, review)
+// Preserve bookmarks and notifications that used the old subscription review URL.
+watch([() => route.query.review, () => route.query.av], ([review, av]) => {
+  if (typeof review === 'string' && /^(1|[A-E])$/.test(review)) {
+    router.replace(reviewLink(typeof av === 'string' ? av : '', review))
   }
 }, { immediate: true })
 const isActressLoading = computed(() => actressQuery.isLoading.value)
 const error = computed(() => avQuery.error.value || actressQuery.error.value)
 const avItems = computed(() => sortBySubscribedAt(avQuery.data.value?.subscriptions || []))
+const attentionCount = computed(() => avItems.value.filter(item => item.presentation?.key === 'review').length)
+function showAttention() {
+  mainTab.value = 'av'
+  filterText.value = ''
+  avState.value = 'all'
+  scope.value = 'review'
+}
 const failedChecks = computed(() => avItems.value.filter(item =>
   item.download_status === 'dedupe_error' && itemDisplayStatus(item) !== 'in_library'
 ))
@@ -312,11 +316,11 @@ function sortBySubscribedAt(items) {
   return [...items].sort((a, b) => Number(b?.subscribed_at || 0) - Number(a?.subscribed_at || 0))
 }
 
-const phases = [['all', '全部'], ['waiting', '等待资源'], ['downloading', '下载中'], ['original', '原片可播'],
-  ['library', '已入库'], ['washing', '洗版中'], ['review', '待处理']]
-watch(() => trial.value?.resident, enabled => { avState.value = enabled ? 'all' : 'subscribing' }, { immediate: true })
+watch(() => trial.value?.resident, enabled => {
+  avState.value = enabled ? (saved.state || 'all') : 'subscribing'
+}, { immediate: true })
 const avStates = computed(() => trial.value?.resident
-  ? phases.map(([key, label]) => ({ key, label, count: scopedAvs.value.filter(item => itemMatchesState(item, key)).length }))
+  ? subscriptionTabs.map(([key, label]) => ({ key, label, count: scopedAvs.value.filter(item => itemMatchesState(item, key)).length }))
   : [
   { key: 'subscribing', label: '订阅中', count: avItems.value.filter((item) => itemDisplayStatus(item) === 'subscribing').length },
   { key: 'in_library', label: '已入库', count: avItems.value.filter((item) => itemDisplayStatus(item) === 'in_library').length },
@@ -331,10 +335,7 @@ const filterKey = computed(() => searchKey(filterText.value))
 const scopedAvs = computed(() => avItems.value.filter((item) => {
   if (trial.value?.resident && scope.value !== 'all') {
     const view = item.presentation || {}
-    const options = { verified: view.audit_code === 'ok', version: view.audit_code === 'version',
-      missing: view.audit_code === 'missing', transcode: view.audit_code === 'ok' && view.needs_transcode,
-      subtitle: view.audit_code === 'ok' && view.needs_subtitle }
-    if (!(scope.value in options ? options[scope.value] : view.scope === scope.value)) return false
+    if (view.scope !== scope.value && view.key !== scope.value) return false
   }
   if (!filterText.value) return true
   return [item.id, item.title, ...actresses(item).map(actor => actor.name)]
@@ -360,7 +361,7 @@ function itemDisplayStatus(item) {
 }
 
 function itemMatchesState(item, state) {
-  if (trial.value?.resident) return state === 'all' || item.presentation?.key === state
+  if (trial.value?.resident) return matchesTab(item, state)
   return itemDisplayStatus(item) === state
 }
 
@@ -545,7 +546,7 @@ function standardDownload(item) {
 }
 
 function resumeStandard(item) {
-  runBusy(item.id, () => postJson(`/api/subscriptions/av/${encodeURIComponent(item.id)}/standard-resume`), `${item.id} 已提交复查`)
+  runBusy(item.id, () => postJson(resumeUrl(item.id, item.standard_task_id)), `${item.id} 已提交复查`)
 }
 
 function toggleAutomatic() {
@@ -779,7 +780,22 @@ function removeActress(item) {
   gap: 18px;
 }
 
+.resident-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  color: var(--mm-muted);
+  font-size: var(--mm-font-size-sm);
+}
+@media (max-width: 600px) {
+  .state-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+  .state-tabs button { display: grid; place-items: center; padding: 4px 0; font-size: 14px; }
+  .state-tabs span { margin-left: 0; }
+  .state-tabs .scope-filter { grid-column: 1 / -1; width: 100%; margin: 4px 0 8px; }
+}
 .scope-filter {
+  margin-left: auto;
   align-self: center;
   border-radius: var(--mm-radius-sm);
   color: var(--mm-text);

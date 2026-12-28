@@ -35,7 +35,7 @@ export function workList(data, scan) {
     g.bytes=g.files.reduce((s,f)=>s+f.size,0)
     g.duplicate=g.files.length>1
     g.pending=!!first.pending
-    g.conflict=g.files.some(f=>f.blocked || (f.playback_role!=='archived' && ((!f.original && f.binding==='历史转码记录') || /不符|冲突|已变化|多个历史|不可访问/.test(f.reason||''))))
+    g.conflict=g.files.some(f=>f.metadata?.conflict || f.blocked || (f.playback_role!=='archived' && ((!f.original && f.binding==='历史转码记录') || /不符|冲突|已变化|多个历史|不可访问/.test(f.reason||''))))
     g.empty=!g.pending && g.files.some(f=>!f.size)
     g.attention=g.pending || g.conflict || g.empty
     g.status=g.pending?'播放版已移除':g.empty?'空文件':g.conflict?'关联待核对':g.remembered?'已保留多版':g.duplicate?'重复版本':first.ids.length?'已入库':'本地文件'
@@ -53,6 +53,23 @@ export function byStatus(g, filter) {
   if(filter==='nosub') return g.files.some(f=>!f.subtitle)
   return !!g[filter] || g.files.some(f=>!!f[filter])
 }
+// Explain what changes in the playable copies, without altering the user's picks.
+export function versionDifference(drop, retained) {
+  const playback = retained.filter(row => !row.seeding)
+  const keep = playback.length ? playback : retained
+  if (!keep.length) return ''
+  const notes = []
+  if (drop.height && keep.every(row => row.height && row.height < drop.height)) {
+    notes.push('分辨率降低 ' + drop.height + 'p → ' + Math.max(...keep.map(row => row.height)) + 'p')
+  }
+  if (drop.subtitle && !keep.some(row => row.subtitle)) notes.push('保留版未识别到中文字幕')
+  const codec = (row) => ({ avc: 'h264', h265: 'hevc' })[row.codec?.toLowerCase()] || row.codec?.toLowerCase()
+  if (codec(drop) && keep.every(row => codec(row) && codec(row) !== codec(drop))) {
+    notes.push('编码不同，体积不能直接比较画质')
+  }
+  return notes.join(' · ')
+}
+
 export function toggleDirectory(paths,path){
   if(paths.includes(path))return paths.filter(p=>p!==path)
   const inside=(child,parent)=>child.startsWith(parent+'/')||child.startsWith(parent+'\\')

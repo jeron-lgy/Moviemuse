@@ -7,6 +7,9 @@
 .media-hub .grow {flex:1;min-width:0}
 .media-hub .muted,.media-hub .empty,.media-hub .record p {color:var(--mm-muted);font-size:13px;overflow-wrap:anywhere}
 .media-hub .empty {padding:52px 0;text-align:center}
+.media-hub .unmatched {border:1px solid var(--mm-border);border-radius:var(--mm-radius-md);padding:12px 16px;max-height:320px;overflow:auto}
+.media-hub .unmatched summary {cursor:pointer;color:var(--mm-muted)}
+.media-hub .unmatched .tools {border-top:1px solid var(--mm-border);margin-top:10px;padding-top:10px;font-size:var(--mm-font-size-sm)}
 .media-hub .green {color:var(--mm-success)}
 .media-hub .warn {color:var(--mm-danger);overflow-wrap:anywhere}
 .media-hub .amber {color:var(--mm-warning)}

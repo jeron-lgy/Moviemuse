@@ -15,7 +15,7 @@
     </nav>
     <NoticeBanner v-if="failure" tone="error">{{ failure }}</NoticeBanner>
     <NoticeBanner v-if="notice">{{ notice }}
-      <BaseButton v-if="taskRoute" size="sm" @click="router.push(taskRoute)">查看任务</BaseButton>
+      <BaseButton v-if="taskRoute" size="sm" @click="viewTasks">查看任务</BaseButton>
     </NoticeBanner>
     <NoticeBanner v-for="n in data.notes" :key="n" tone="error">{{ n }}</NoticeBanner>
     <template v-if="tab==='media'">
@@ -27,7 +27,7 @@
         <span class="muted grow">{{ running?'扫描中 · '+scan.processed_files+' / '+scan.scan_total_files:scopeDirty?'目录已调整，需重新扫描':'最近扫描 '+date(scan.finished_at) }}</span>
         <button :disabled="!ready" @click="settingsOpen=true"><i :class="{on:data.automatic}"></i>自动回收 · {{ data.automatic?'已开':'已关' }}</button>
         <button v-if="!running" :disabled="!!busy || !ready" @click="runScan('full')">全量扫描</button>
-        <button @click="openMaintenance('')">入库核对与副本</button>
+        <button v-if="data.resident" @click="openMaintenance('')">播放关联核对</button>
         </div>
       </section>
       <div v-if="running" class="scan-progress">
@@ -46,7 +46,7 @@
           <button v-for="(name,k) in scopes" :key="k" :aria-pressed="scope===k" @click="change(k)">{{ name }} <b>{{ counts[k] }}</b></button>
         </div>
         <div class="grow"></div>
-        <BaseButton v-if="['duplicates','attention'].includes(scope)" variant="primary" :disabled="!filtered.length||!!busy||running" @click="suggest(false)"><WandSparkles :size="16"/>智能整理 ({{ filtered.length }})</BaseButton>
+        <BaseButton v-if="!chosen.size && ['duplicates','attention'].includes(scope)" variant="primary" :disabled="!organizable.length||!!busy||running" @click="suggest"><WandSparkles :size="16"/>整理筛选结果 {{ organizable.length }} 部</BaseButton>
         <div class="segmented">
           <button title="封面视图" aria-label="封面视图" :aria-pressed="!compare" @click="compare=false"><LayoutGrid :size="16"/>封面</button>
           <button title="版本对比" aria-label="版本对比" :aria-pressed="compare" @click="compare=true"><Columns2 :size="16"/>版本对比</button>
@@ -58,6 +58,9 @@
           <option v-if="reviewCount" value="review">智能整理待核对 · {{ reviewCount }}</option>
           <option v-if="preservedCount" value="preserved">智能整理已保护 · {{ preservedCount }}</option>
           <option v-for="(name,k) in filters" :value="k" :key="k">{{ name }}{{ kindCounts[k]!=null?' · '+kindCounts[k]:'' }}</option>
+          <optgroup v-if="data.resident && scope==='all'" label="历史入库核对">
+            <option v-for="(name,k) in auditFilters" :value="'audit-'+k" :key="k">{{ name }}</option>
+          </optgroup>
         </select>
         <select v-model="folder" aria-label="目录筛选"><option value="">全部目录</option><option v-for="p in folders" :key="p" :value="p">{{ p }}</option></select>
         <select v-model="codec" aria-label="编码筛选"><option value="">全部编码</option><option v-for="c in codecs" :key="c">{{ c }}</option></select>
@@ -66,6 +69,18 @@
         </select>
         <label class="hub-search grow"><Search :size="16"/><input v-model.trim="query" type="search" placeholder="搜索番号、片名或路径" aria-label="搜索影片"/></label>
       </div>
+      <template v-if="auditActive">
+        <p v-if="audits.isFetching.value" class="muted">正在读取历史核对记录…</p>
+        <NoticeBanner v-else-if="audits.error.value" tone="error">{{ audits.error.value.message }}</NoticeBanner>
+        <p v-else class="muted">按已保存的历史核对结果筛选。<button @click="openMaintenance('')">重新核对</button></p>
+        <details v-if="unmatched.length" class="unmatched" open>
+          <summary>未匹配到当前文件的记录 · {{ unmatched.length }} 条，仅供核对</summary>
+          <div v-for="row in unmatched" :key="row.id" class="tools">
+            <strong>{{ row.id }}</strong><span class="grow">{{ row.presentation.note }}</span>
+            <BaseButton size="sm" @click="openMaintenance(row.id)">核对关联</BaseButton>
+          </div>
+        </details>
+      </template>
       <p v-if="filter==='pending'" class="muted">播放文件及 Jellyfin 条目已消失。可核对原片与种子，也可在详情选择忽略并保留。</p>
       <p v-if="scope==='duplicates' && filter!=='remembered' && validKeeps" class="muted">已隐藏保留名单中的 {{ validKeeps }} 组。<button @click="filter='remembered'">查看已保留版本</button></p>
     </template>
@@ -83,7 +98,7 @@
       </template>
     </div>
     <p v-if="busy" class="empty" role="status">{{ busy }}</p>
-    <p v-else-if="!visible.length" class="empty">{{ empty }}</p>
+    <p v-else-if="!visible.length" class="empty">{{ unmatched.length ? '当前筛选没有可操作的文件。' : empty }}</p>
     <template v-else-if="tab==='media'">
       <div v-if="compare" class="compare-list">
         <LibraryVersions v-for="g in visible" :key="g.key" :group="g" :selected="chosen.has(g.key)" :decision="decisions[g.key]"
@@ -92,7 +107,7 @@
       <div v-else class="cover-grid">
         <article class="media-tile" v-for="g in visible" :key="g.key" :class="{selected:chosen.has(g.key)}">
           <SubscriptionMovieCard variant="compact" :item="{id:g.code, title:g.title,date:g.date?.slice(0,10)||'—'}" :show-actors="false"
-            :cover-url="g.pending?'':'/api/library/cover/'+g.cover.key" :cover-placeholder="g.pending?'播放版已移除':'暂无封面'" @detail="openDetails(g)">
+            :cover-url="coverUrl(g)" :cover-placeholder="g.pending?'播放版已移除':'暂无封面'" @detail="openDetails(g)">
             <template #actions>
               <BaseButton size="sm" @click="openDetails(g)">查看详情</BaseButton>
               <BaseButton v-if="g.duplicate" size="sm" variant="primary" @click="showVersions(g)">对比版本</BaseButton>
@@ -148,7 +163,7 @@
         <button @click="clear">{{ chosen.size?'清空选择':'清除整理标记' }}</button>
       </div>
       <div v-if="chosen.size" class="tools actions">
-        <BaseButton v-if="selected.some(g=>g.duplicate||g.attention)" size="sm" :disabled="!!busy||running" @click="suggest(true)"><WandSparkles :size="15"/>整理已选</BaseButton>
+        <BaseButton v-if="organizable.length" size="sm" :disabled="!!busy||running" @click="suggest"><WandSparkles :size="15"/>整理已选 {{ organizable.length }} 部</BaseButton>
         <BaseButton size="sm" :disabled="!!busy" @click="act('subtitle')">生成字幕</BaseButton>
         <BaseButton size="sm" :disabled="!!busy" @click="act('block')">不再下载</BaseButton>
         <span class="grow"></span>
@@ -167,6 +182,8 @@
           <section v-for="f in detail.files" :key="f.key" class="record">
             <strong>{{ filename(f.path) }} · {{ size(f.size) }}</strong><p>{{ f.path }}</p>
             <p>{{ features(f).join(' · ') }}</p>
+            <p v-if="f.metadata?.conflict" class="warn">{{ f.metadata.conflict }}，请核对影片归属。</p>
+            <p v-else-if="f.metadata?.missing?.length" class="muted">资料待补 · {{ f.metadata.missing.join('、') }}，不影响视频处理</p>
             <p v-if="f.binding">{{ f.binding }} · {{ f.reason || '已关联' }}</p>
             <p v-if="f.original">独立原片 · {{ f.original }}</p>
             <p v-if="f.history && f.history!==f.original">历史输入（仅供核对） · {{ f.history }}</p>
@@ -177,7 +194,8 @@
           </section>
         </main>
         <footer>
-          <BaseButton v-if="detail.cover.av" @click="openMaintenance(detail.cover.av)">入库核对与副本</BaseButton>
+          <BaseButton v-if="data.resident && detail.cover.av" @click="openMaintenance(detail.cover.av)">核对播放关联</BaseButton>
+          <BaseButton v-if="detail.files.some(f=>f.subscribed) && detail.cover.av" @click="router.push({path:'/subscriptions', query:{q:detail.cover.av}})">查看订阅</BaseButton>
           <BaseButton v-if="detail.duplicate" @click="showVersions(detail)">版本对比</BaseButton>
           <BaseButton variant="primary" @click="toggle(detail);detailBox.close()">{{ chosen.has(detail.key)?'取消选择':'选择影片' }}</BaseButton>
         </footer>
@@ -185,13 +203,15 @@
     </dialog>
     <LibraryAction v-if="action" v-bind="action" @close="action=null" @changed="changed"/>
     <LibrarySettings v-if="settingsOpen" :data="data" @close="settingsOpen=false" @refresh="reloadSettings"/>
-    <MaintenanceReview v-if="maintenance!==null" :initial-search="maintenance" @close="maintenance=null" @refresh="refresh(true)"/>
+    <MaintenanceReview v-if="maintenance!==null" :initial-search="maintenance" :initial-tier="initialTier" @close="closeMaintenance" @refresh="refreshReview"/>
   </section>
 </template>
 
 <script setup>
 import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick, defineAsyncComponent, shallowRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useQuery, useQueryClient } from '@tanstack/vue-query'
+import { auditFilters, auditMatches, findFilm } from '../lib/filmNavigation.mjs'
 import { Settings2, RefreshCw, ScanSearch, Archive, ChevronDown, ChevronLeft, ChevronRight, Search, X, WandSparkles, LayoutGrid, Columns2, Film, Layers3, Files, CircleAlert } from '@lucide/vue'
 import { BaseButton, PageHeader, NoticeBanner } from '../components/ui'
 import SubscriptionMovieCard from '../components/SubscriptionMovieCard.vue'
@@ -206,8 +226,9 @@ const route=useRoute(), router=useRouter()
 const tabs={media:'影片管理',trash:'回收站',blocks:'不再下载',events:'操作记录'}
 const scopes={all:'全部影片',duplicates:'重复版本',attention:'待处理',selected:'已选择'}
 const filters={...kinds,pending:'播放版已移除',conflict:'关联待核对',empty:'空文件',local:'仅本地文件',remembered:'已保留多版',scan:'本地扫描',changed:'本次新增或变更',seeding:'做种路径',hardlink:'硬链接',history:'有转码记录',original:'已关联独立原片',standard:'标准库',watched:'已看',unseen:'未看',favorite:'收藏',nosub:'未识别字幕',busy:'任务占用'}
-const tab=ref('media'), scope=ref(route.query.view==='duplicates'?'duplicates':'all'), compare=ref(scope.value==='duplicates')
-const query=ref(''), recordQuery=ref(''), filter=ref(''), codec=ref(''), folder=ref(''), order=ref(compare.value?'code':'date')
+const saved=window.history.state?.libraryFilters
+const tab=ref('media'), scope=ref(saved?.scope || (route.query.view==='duplicates'?'duplicates':'all')), compare=ref(saved?.compare ?? scope.value==='duplicates')
+const query=ref(saved?.query || ''), recordQuery=ref(''), filter=ref(saved?.filter || ''), codec=ref(saved?.codec || ''), folder=ref(saved?.folder || ''), order=ref(saved?.order || (compare.value?'code':'date'))
 const page=ref(1), ready=ref(false), failure=ref(''), notice=ref(''), busy=ref(''), now=ref(Date.now()/1000)
 const data=shallowRef({items:[],blocks:[],trash:[],events:[],remembered:[],notes:[],coverage:{}})
 const scan=shallowRef({selected_scan_dirs:[],selectable_scan_dirs:[],playback_dirs:[]})
@@ -218,6 +239,16 @@ watch(notice, value=>{if(!value)taskRoute.value=null})
 const reviewCount=computed(()=>Object.values(advice.value).filter(a=>a.review).length)
 const preservedCount=computed(()=>Object.values(advice.value).filter(a=>a.preserved).length)
 const works=computed(()=>workList(data.value,scan.value))
+const initialTier=ref('')
+const cache=useQueryClient()
+const auditKey=computed(()=>filter.value.startsWith('audit-') ? filter.value.slice(6) : '')
+const auditActive=computed(()=>tab.value==='media' && scope.value==='all' && Object.hasOwn(auditFilters,auditKey.value))
+const audits=useQuery({
+  queryKey:['subscriptions','av'], queryFn:()=>api('/api/subscriptions/av'),
+  enabled:auditActive, staleTime:60000
+})
+const auditResult=computed(()=>auditActive.value ? auditMatches(works.value, audits.data.value?.subscriptions || [], auditKey.value) : null)
+const unmatched=computed(()=>(auditResult.value?.missing || []).filter(r=>[r.id,r.title,r.jellyfin_path].join(' ').toLowerCase().includes(query.value.toLowerCase())))
 const records=computed(()=>({trash:data.value.trash,blocks:data.value.blocks,events:data.value.events}))
 const selected=computed(()=>works.value.filter(g=>chosen.value.has(g.key)))
 const selectedFiles=computed(()=>selected.value.reduce((s,g)=>s+g.files.length,0))
@@ -246,7 +277,9 @@ const filtered=computed(()=>{
     if(scope.value==='selected'&&!chosen.value.has(g.key))return false
     if(scope.value==='duplicates'&&g.remembered&&filter.value!=='remembered')return false
     if(scope.value==='duplicates'&&!g.duplicate || scope.value==='attention'&&!g.attention)return false
-    if(['review','preserved'].includes(filter.value) ? !advice.value[g.key]?.[filter.value] : !byStatus(g,filter.value))return false
+    if(auditActive.value){
+      if(!auditResult.value.linked.has(g.key))return false
+    }else if(['review','preserved'].includes(filter.value) ? !advice.value[g.key]?.[filter.value] : !byStatus(g,filter.value))return false
     if(!g.text.includes(query.value.toLowerCase()))return false
     return g.files.some(f=>(!codec.value||f.codec?.toUpperCase()===codec.value)&&(!folder.value||[f.path,...f.links].some(p=>p.startsWith(folder.value+'/')||p.startsWith(folder.value+'\\'))))
   })
@@ -299,8 +332,10 @@ function showReview(status){
   compare.value=true
   nextTick(()=>document.querySelector('.hub-pages')?.scrollIntoView({block:'start'}))
 }
-async function suggest(onlySelected){
-  const rows=(onlySelected?selected.value:filtered.value).filter(g=>(g.duplicate||g.attention)&&!g.remembered)
+const organizable=computed(()=>(chosen.value.size?selected.value:filtered.value).filter(g=>(g.duplicate||g.attention)&&!g.remembered))
+async function suggest(){
+  const onlySelected=chosen.value.size>0
+  const rows=organizable.value
   if(!rows.length){notice.value='当前范围没有需要整理的影片。';return}
   await run('正在核对版本、字幕和保护条件…',async()=>{
     const request=Object.fromEntries(rows.map(g=>[g.key,g.version]))
@@ -325,7 +360,7 @@ async function suggest(onlySelected){
         marked+=plan.drop.length
       }else chosen.value.delete(g.key)
     }
-    if(onlySelected && marked)change('selected')
+    if(onlySelected && marked && !hidden.value)change('selected')
     compare.value=true
     page.value=1
     notice.value=result.strategy.name+' · 已勾选 '+marked+' 份待回收，'+preserved+' 部已保护，'+reviewed+' 部需核对。'+(manual?'保留 '+manual+' 部手动选择。':'')+'尚未移动任何文件。'
@@ -333,8 +368,40 @@ async function suggest(onlySelected){
     document.querySelector('.primary-row')?.scrollIntoView({block:'start'})
   })
 }
+function coverUrl(g){
+  if(g.pending)return ''
+  const tag=g.cover.poster_tag
+  return '/api/library/cover/'+g.cover.key+(tag?'?v='+encodeURIComponent(tag):'')
+}
 function openDetails(g){detail.value=g;detailBox.value.showModal()}
-function openMaintenance(av){detailBox.value?.close();maintenance.value=av}
+function openMaintenance(av,tier=''){
+  detailBox.value?.close()
+  initialTier.value=tier
+  maintenance.value=av
+}
+function closeMaintenance(){
+  maintenance.value=null
+  if(route.query.review)router.replace({path:'/library'})
+}
+function refreshReview(){
+  cache.invalidateQueries({queryKey:['subscriptions','av'],refetchType:'none'})
+  return refresh(true)
+}
+function followLink(){
+  if(!ready.value || disposed)return
+  const {review,av,film,play}=route.query
+  if(typeof review==='string' && /^(1|[A-E])$/.test(review)){
+    openMaintenance(typeof av==='string'?av:'',review==='1'?'':review)
+  }else if(typeof film==='string' && film){
+    const group=findFilm(works.value,film,typeof play==='string'?play:'',data.value.items)
+    if(group)openDetails(group)
+    else{
+      query.value=film
+      notice.value='未找到唯一匹配的播放记录，请同步媒体库或核对播放关联。'
+    }
+  }
+}
+watch([()=>route.query.film,()=>route.query.play,()=>route.query.review,()=>route.query.av],followLink)
 function showVersions(g){
   detailBox.value?.close()
   change('duplicates',g.remembered?'remembered':'')
@@ -404,8 +471,16 @@ async function load(refresh){
   ready.value=true
   poll()
 }
-function refresh(force=false){return run('正在同步扫描结果、播放库和种子…',()=>load(force))}
+function refresh(force=false){
+  if(force && auditActive.value)audits.refetch()
+  return run('正在同步扫描结果、播放库和种子…',()=>load(force))}
 function reloadSettings(message){return run('正在更新设置…',async()=>{await load(false);notice.value=message||''})}
+function viewTasks(){
+  const libraryFilters={scope:scope.value, compare:compare.value, query:query.value, filter:filter.value,
+    codec:codec.value, folder:folder.value, order:order.value, page:page.value}
+  window.history.replaceState({...window.history.state,libraryFilters},'')
+  router.push(taskRoute.value)
+}
 function changed(message,reload,tasks=null){
   clear()
   return run('正在更新媒体库…',async()=>{await load(reload);notice.value=message;taskRoute.value=tasks})
@@ -428,7 +503,9 @@ function cancelScan(){
 onMounted(async()=>{
   clock=setInterval(()=>{now.value=Date.now()/1000},30000)
   await refresh(false)
-  if(route.query.item){
+  if(saved)page.value=Math.min(saved.page,pages.value)
+  else if(route.query.film || route.query.review)followLink()
+  else if(route.query.item){
     choose(works.value.filter(g=>g.files.some(f=>f.ids.includes(route.query.item))))
     change('selected')
   }else if(route.query.scan&&sessionStorage.reviewPaths){

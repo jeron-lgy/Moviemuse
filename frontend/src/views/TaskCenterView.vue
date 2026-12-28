@@ -9,7 +9,7 @@
       </template>
     </PageHeader>
 
-    <section class="service-grid">
+    <section v-if="!focus" class="service-grid">
       <BaseCard as="button" class="service-card" type="button" @click="computeDialog = true">
         <span>算力端</span>
         <strong>{{ backendStateLabel }}</strong>
@@ -53,9 +53,10 @@
           <p v-else>翻页保留选择，切换分组、状态或来源会清空选择。</p>
         </div>
         <div class="bulk-actions">
+          <BaseButton v-if="focus && backLabel" type="button" :disabled="busy" @click="router.back()">{{ backLabel }}</BaseButton>
           <BaseButton v-if="focus" type="button" :disabled="busy" @click="router.replace('/subtitles')">查看全部任务</BaseButton>
-          <BaseButton type="button" :disabled="busy || !visibleJobs.length" @click="toggleSelectVisible">{{ allVisibleSelected ? '取消本页全选' : '全选本页' }}</BaseButton>
-          <BaseButton type="button" :disabled="busy || !visibleJobs.length" @click="selectMatching">全选筛选结果（{{ taskPagination.total }}）</BaseButton>
+          <BaseButton v-if="!focus || pageCount > 1" type="button" :disabled="busy || !visibleJobs.length" @click="toggleSelectVisible">{{ allVisibleSelected ? '取消本页全选' : '全选本页' }}</BaseButton>
+          <BaseButton v-if="!focus || taskPagination.total > 1" type="button" :disabled="busy || !visibleJobs.length" @click="selectMatching">全选筛选结果（{{ taskPagination.total }}）</BaseButton>
           <BaseButton v-if="selectedIds.size" type="button" :disabled="busy" @click="selectedIds.clear()">清空选择</BaseButton>
         </div>
       </div>
@@ -96,7 +97,7 @@
       />
 
       <div v-if="!visibleJobs.length" class="empty">{{ loading ? '正在读取任务…' : focus ? '暂未找到对应任务。新提交的任务会在收到回执后显示。' : '这个状态暂时没有任务。' }}</div>
-      <div v-if="taskPagination.total" class="pagination">
+      <div v-if="taskPagination.total && (!focus || pageCount > 1)" class="pagination">
         <select v-model.number="pageSize" aria-label="每页条数" :disabled="busy">
           <option v-for="n in [20, 50, 100]" :key="n" :value="n">每页 {{ n }} 条</option>
         </select>
@@ -338,6 +339,11 @@ import { standardDisplay } from '../lib/standardProgress.mjs'
 const route = useRoute()
 const router = useRouter()
 const focus = computed(() => typeof route.query.focus === 'string' ? route.query.focus : '')
+const backLabel = computed(() => {
+  if (!focus.value) return ''
+  const source = window.history.state?.back?.split('?')[0]
+  return source === '/subscriptions' ? '返回订阅' : source === '/library' ? '返回媒体库' : ''
+})
 const storageDialog = ref(false)
 const isCompareView = window.location.pathname === '/subtitles/compare'
 const pageSize = ref(20)
