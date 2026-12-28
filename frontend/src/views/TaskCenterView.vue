@@ -326,6 +326,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useQueryClient } from '@tanstack/vue-query'
 import { focusLabel, resumeUrl } from '../lib/taskLinks.mjs'
 import CompareView from '../components/CompareView.vue'
 import TaskDialog from '../components/TaskDialog.vue'
@@ -338,6 +339,7 @@ import { standardDisplay } from '../lib/standardProgress.mjs'
 
 const route = useRoute()
 const router = useRouter()
+const cache = useQueryClient()
 const focus = computed(() => typeof route.query.focus === 'string' ? route.query.focus : '')
 const backLabel = computed(() => {
   if (!focus.value) return ''
@@ -923,6 +925,7 @@ function toggleSelectVisible() {
 function resumeStandard(job) {
   return withTaskAction('resume', job.id, async () => {
     await postJson(resumeUrl(job.raw.av_id, job.rawId))
+    cache.invalidateQueries({ queryKey: ['subscriptions', 'av'], refetchType: 'none' })
     notice.value = job.title + ' 已提交复查，沿用原任务和下载记录。'
   })
 }

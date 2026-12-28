@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { auditMatches, filmLink, findFilm, matchesAudit, matchesTab, reviewLink, subscriptionTabs } from '../src/lib/filmNavigation.mjs'
+import { auditMatches, filmLink, findFilm, filmTask, matchesAudit, matchesTab, reviewLink, subscriptionTabs } from '../src/lib/filmNavigation.mjs'
 import { byStatus, versionDifference, workList, validPlan } from '../src/lib/library.mjs'
 
 const item = { id: 'AA-123', jellyfin_item_id: 'play', jellyfin_path: '/video.mp4', library_status: 'in_library' }
@@ -39,6 +39,17 @@ test('film links never carry batch selection and stale playback identifiers cann
   assert.equal(findFilm([group, group], item.id, 'play'), null)
   assert.equal(findFilm([group, group], item.id), null)
   assert.equal(findFilm([group], item.id, 'alias', [{ ...file, ids: ['alias'] }]), group)
+})
+
+test('film details link to one live task for that exact version, even through a hard link', () => {
+  const held = { ...item, standard_item_id: 'play', standard_phase: 'held', standard_task_id: 'job1' }
+  assert.equal(filmTask(group, [file], [held]), held)
+  assert.equal(filmTask(group, [file], [item]), null)
+  assert.equal(filmTask(group, [file], [{ ...held, standard_item_id: 'gone' }]), null)
+  assert.equal(filmTask(group, [file], [{ ...held, id: 'BB-123' }]), null)
+  assert.equal(filmTask(group, [file, { ...file, work: 'g2' }], [held]), null)
+  assert.equal(filmTask(group, [file], [held, { ...held, standard_task_id: 'job2' }]), null)
+  assert.equal(filmTask(group, [{ ...file, ids: [] }, { ...file, path: '/alias.mp4' }], [held]), held)
 })
 
 test('only saved verified records enter the transcode and subtitle filters, missing records stay reviewable', () => {

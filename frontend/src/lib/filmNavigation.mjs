@@ -50,6 +50,17 @@ export function findFilm(works, number, play = '', rows = works.flatMap(g => g.f
   return matches.length === 1 ? matches[0] : null
 }
 
+// Reuse the subscription's live task binding. A shared number alone cannot identify a playback version.
+export function filmTask(group, rows, items) {
+  if (!group) return null
+  const ids = new Set(rows.filter(f => f.work === group.key).flatMap(f => f.ids))
+  const matches = items.filter(item => {
+    const play = item.standard_item_id || item.jellyfin_item_id
+    return item.standard_phase && play && ids.has(play) && findFilm([group], item.id, play, rows)
+  })
+  return matches.length === 1 ? matches[0] : null
+}
+
 export function auditMatches(works, items, key) {
   const ids = new Map(), paths = new Map()
   function add(map, value, group) {

@@ -15,7 +15,7 @@
     </nav>
     <NoticeBanner v-if="failure" tone="error">{{ failure }}</NoticeBanner>
     <NoticeBanner v-if="notice">{{ notice }}
-      <BaseButton v-if="taskRoute" size="sm" @click="viewTasks">查看任务</BaseButton>
+      <BaseButton v-if="taskRoute" size="sm" @click="navigate(taskRoute)">查看任务</BaseButton>
     </NoticeBanner>
     <NoticeBanner v-for="n in data.notes" :key="n" tone="error">{{ n }}</NoticeBanner>
     <template v-if="tab==='media'">
@@ -179,6 +179,10 @@
         <header><h2>{{ detail.code }} · {{ detail.status }}</h2><button aria-label="关闭详情" @click="detailBox.close()"><X :size="20"/></button></header>
         <main>
           <h3>{{ detail.title }}</h3>
+          <p v-if="detailTask">
+            <BaseButton size="sm" @click="navigate(taskLink(detailTask))">{{ detailTask.standard_phase==='held' ? '核对任务' : '查看任务' }}</BaseButton>
+            {{ detailTask.standard_phase==='held' ? detailTask.download_message : detailTask.presentation?.note }}
+          </p>
           <section v-for="f in detail.files" :key="f.key" class="record">
             <strong>{{ filename(f.path) }} · {{ size(f.size) }}</strong><p>{{ f.path }}</p>
             <p>{{ features(f).join(' · ') }}</p>
@@ -195,7 +199,7 @@
         </main>
         <footer>
           <BaseButton v-if="data.resident && detail.cover.av" @click="openMaintenance(detail.cover.av)">核对播放关联</BaseButton>
-          <BaseButton v-if="detail.files.some(f=>f.subscribed) && detail.cover.av" @click="router.push({path:'/subscriptions', query:{q:detail.cover.av}})">查看订阅</BaseButton>
+          <BaseButton v-if="detail.files.some(f=>f.subscribed) && detail.cover.av" @click="navigate({path:'/subscriptions', query:{q:detail.cover.av}})">查看订阅</BaseButton>
           <BaseButton v-if="detail.duplicate" @click="showVersions(detail)">版本对比</BaseButton>
           <BaseButton variant="primary" @click="toggle(detail);detailBox.close()">{{ chosen.has(detail.key)?'取消选择':'选择影片' }}</BaseButton>
         </footer>
@@ -211,7 +215,8 @@
 import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick, defineAsyncComponent, shallowRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { auditFilters, auditMatches, findFilm } from '../lib/filmNavigation.mjs'
+import { auditFilters, auditMatches, findFilm, filmTask } from '../lib/filmNavigation.mjs'
+import { taskLink } from '../lib/taskLinks.mjs'
 import { Settings2, RefreshCw, ScanSearch, Archive, ChevronDown, ChevronLeft, ChevronRight, Search, X, WandSparkles, LayoutGrid, Columns2, Film, Layers3, Files, CircleAlert } from '@lucide/vue'
 import { BaseButton, PageHeader, NoticeBanner } from '../components/ui'
 import SubscriptionMovieCard from '../components/SubscriptionMovieCard.vue'
@@ -245,8 +250,10 @@ const auditKey=computed(()=>filter.value.startsWith('audit-') ? filter.value.sli
 const auditActive=computed(()=>tab.value==='media' && scope.value==='all' && Object.hasOwn(auditFilters,auditKey.value))
 const audits=useQuery({
   queryKey:['subscriptions','av'], queryFn:()=>api('/api/subscriptions/av'),
-  enabled:auditActive, staleTime:60000
+  enabled:computed(()=>auditActive.value || !!(data.value.resident && detail.value?.files.some(f=>f.metadata || f.subscribed || f.standard))),
+  staleTime:60000
 })
+const detailTask=computed(()=>filmTask(detail.value,data.value.items,audits.data.value?.subscriptions || []))
 const auditResult=computed(()=>auditActive.value ? auditMatches(works.value, audits.data.value?.subscriptions || [], auditKey.value) : null)
 const unmatched=computed(()=>(auditResult.value?.missing || []).filter(r=>[r.id,r.title,r.jellyfin_path].join(' ').toLowerCase().includes(query.value.toLowerCase())))
 const records=computed(()=>({trash:data.value.trash,blocks:data.value.blocks,events:data.value.events}))
@@ -475,11 +482,12 @@ function refresh(force=false){
   if(force && auditActive.value)audits.refetch()
   return run('正在同步扫描结果、播放库和种子…',()=>load(force))}
 function reloadSettings(message){return run('正在更新设置…',async()=>{await load(false);notice.value=message||''})}
-function viewTasks(){
+function navigate(target){
   const libraryFilters={scope:scope.value, compare:compare.value, query:query.value, filter:filter.value,
-    codec:codec.value, folder:folder.value, order:order.value, page:page.value}
+    codec:codec.value, folder:folder.value, order:order.value, page:page.value,
+    detail:detail.value && {key:detail.value.key,version:detail.value.version}}
   window.history.replaceState({...window.history.state,libraryFilters},'')
-  router.push(taskRoute.value)
+  router.push(target)
 }
 function changed(message,reload,tasks=null){
   clear()
@@ -503,8 +511,11 @@ function cancelScan(){
 onMounted(async()=>{
   clock=setInterval(()=>{now.value=Date.now()/1000},30000)
   await refresh(false)
-  if(saved)page.value=Math.min(saved.page,pages.value)
-  else if(route.query.film || route.query.review)followLink()
+  if(saved){
+    page.value=Math.min(saved.page,pages.value)
+    const previous=saved.detail && works.value.find(g=>g.key===saved.detail.key && g.version===saved.detail.version)
+    if(previous)openDetails(previous)
+  }else if(route.query.film || route.query.review)followLink()
   else if(route.query.item){
     choose(works.value.filter(g=>g.files.some(f=>f.ids.includes(route.query.item))))
     change('selected')
