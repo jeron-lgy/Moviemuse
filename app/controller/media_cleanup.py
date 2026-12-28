@@ -102,6 +102,8 @@ class Inventory:
         check(playback.reference == card.get("version_ref", []) or
               (pending and not playback.previous and not card.get("version_ref")),
               "播放版本已变化，请重新同步并预览")
+        if card.get("source_recycled") and (playback.previous or mode != "playback"):
+            raise Refused("原片已回收，请先在回收站恢复原片")
         if playback.previous:
             check(len(ids) == 1 and not card.get("blocked"), "播放关联待核对")
             if not pending:

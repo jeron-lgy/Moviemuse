@@ -5,10 +5,12 @@ from unittest.mock import Mock, patch
 
 import httpx
 
+from app.controller.media_clients import MediaClients
 from app.controller.media_links import MediaLinks, key_for
 from app.controller.postprocess_service import PostprocessService
 from app.controller.postprocessing import standard
 from app.controller.subscriptions import maintenance, resident, trial
+from app.controller.torrents import torrent_info_hash
 from app.shared.transcode_output import file_identity, output_digest
 
 if __package__:
@@ -46,11 +48,11 @@ class PlaybackHistoryTests(LibraryFixture):
                               data={"version_id": version["id"]})
         return version
 
-    def upgrade(self, height=1080):
+    def upgrade(self, height=1080, *, digest=None):
         old = self.jobs[-1]
         base = dict(version=self.active["id"], hash=old["hash"], run=old["run"], item=ITEM)
         index = len(self.jobs)
-        job = dict(av=AV, hash=str(index)*40, run="mmstd-" + str(index)*16, phase="done",
+        job = dict(av=AV, hash=digest or str(index)*40, run="mmstd-" + str(index)*16, phase="done",
                    source=AV+".mp4", upgrade=base)
         slot, work = standard.paths(job)
         files, retained = {}, {}
@@ -115,13 +117,33 @@ class PlaybackHistoryTests(LibraryFixture):
         self.assertEqual(card["current_version"]["task"], self.job["task"])
         self.assertIn("回收站", card["reason"])
         self.assertEqual(self.library.coverage["armed"], 0)
-        self.assertFalse(self.preview("source", False)["items"])
+        self.assertIn("原片已回收", self.preview("source", False)["skipped"][0]["reason"])
+        self.assertTrue(self.preview("playback", False)["items"])
         self.seeds.append(self.seed)
         self.assertFalse(self.card().get("source_recycled"))
         self.seeds.clear()
         self.source.write_bytes(b"replacement")
         self.assertFalse(self.card().get("source_recycled"))
         self.assertTrue(self.card()["blocked"])
+
+    def test_recycled_upgrade_explains_all_blocked_scopes_and_preserves_history(self):
+        raw = b"d4:infod6:lengthi6e4:name12:TEST-101.mp47:privatei1eee"
+        digest = torrent_info_hash(raw)
+        self.assertTrue(digest)
+        retained = self.upgrade(digest=digest)
+        self.card()
+        with patch.object(MediaClients, "export", return_value=raw) as export, \
+                patch.object(MediaClients, "detach", side_effect=lambda seed: self.seeds.pop()):
+            self.assertTrue(self.apply(self.preview("source", False))["done"])
+        export.assert_called_once_with(digest)
+        card = self.card()
+        self.assertTrue(card["source_recycled"] and card["blocked"])
+        self.assertEqual(card["previous_versions"][0]["path"], retained["video"])
+        self.assertEqual([t["hash"] for t in self.seeds], [HASH])
+        for mode in ("source", "playback", "all"):
+            result = self.preview(mode, False)
+            self.assertFalse(result["items"])
+            self.assertIn("原片已回收", result["skipped"][0]["reason"])
 
     def test_source_recycle_requires_matching_receipt_and_intact_backups(self):
         self.card()
