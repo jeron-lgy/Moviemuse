@@ -34,6 +34,16 @@ class Sidecars(unittest.TestCase):
         self.video.with_name("thumb.jpg").write_bytes(b"invalid")
         self.assertEqual(metadata.observe(self.video, self.uid, summary=True), {"missing": ["海报", "缩略图"]})
 
+    def test_placeholder_is_partial_but_an_edition_letter_is_significant(self):
+        for placeholder in ("Unknown", "N/A", "暂无"):
+            self.nfo.write_text(f"<movie><title>Title</title><num>{placeholder}</num></movie>", encoding="utf-8")
+            self.assertIn("NFO", metadata.observe(self.video, self.uid)["missing"])
+        for name, number in [("AA123V", "AA123R"), ("AA123R", "AA-123"), ("AA-123", "AA123V")]:
+            target = self.video.with_stem(name)
+            target.with_suffix(".nfo").write_text(f"<movie><num>{number}</num></movie>")
+            with self.assertRaises(metadata.MetadataConflict):
+                metadata.observe(target, self.uid)
+
     def test_mismatched_number_even_without_artwork(self):
         self.nfo.write_text("<movie><num>AA-123</num><num>BB-222</num></movie>")
         with self.assertRaisesRegex(metadata.MetadataConflict, "BB-222.*AA-123"):

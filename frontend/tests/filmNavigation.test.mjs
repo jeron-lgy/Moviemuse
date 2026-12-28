@@ -18,6 +18,16 @@ test('an upgrade remains visible as both in progress and in the library', () => 
   assert.equal(matchesTab({ presentation: { key: 'waiting' } }, 'active'), false)
 })
 
+test('a missing historical file cannot keep an old in-library badge, a paused upgrade keeps its old version', () => {
+  const review = { ...item, display_status: 'in_library', presentation: { key: 'review', audit_code: 'missing' } }
+  assert.equal(matchesTab(review, 'library'), false)
+  assert.equal(matchesTab(review, 'all'), true)
+  assert.equal(matchesTab(item, 'library'), true)
+  const paused = { ...item, presentation: { key: 'review' }, standard_phase: 'held', standard_progress: { upgrade: true } }
+  assert.equal(matchesTab(paused, 'library'), true)
+  assert.equal(matchesTab(paused, 'active'), true)
+})
+
 test('film links never carry batch selection and stale playback identifiers cannot pick a different copy', () => {
   assert.deepEqual(filmLink(item).query, { film: item.id, play: 'play' })
   assert.equal(filmLink({ ...item, standard_item_id: 'new' }).query.play, 'new')

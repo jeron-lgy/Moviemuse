@@ -8,7 +8,11 @@ export function inLibrary(item) {
 
 export function matchesTab(item, tab) {
   const key = item.presentation?.key
-  if (tab === 'library') return inLibrary(item)
+  if (tab === 'library') {
+    // A newer review supersedes the saved library flag, except when an upgrade paused.
+    if (key === 'review' && !item.standard_progress?.upgrade && item.wash?.status !== 'error') return false
+    return inLibrary(item)
+  }
   if (tab === 'active') return ['downloading', 'original', 'washing'].includes(key) ||
     !!item.standard_phase && !['checking', 'done', 'skipped'].includes(item.standard_phase)
   return tab === 'all' || key === tab

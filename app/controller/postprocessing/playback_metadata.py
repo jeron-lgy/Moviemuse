@@ -8,7 +8,7 @@ import stat
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from ..catalog import canonical_av_id
+from ..scanner import normalize_catalog_digits
 
 _LIMIT = 16 * 1024 * 1024
 _PICTURES = {"poster.jpg": "海报", "thumb.jpg": "缩略图", "fanart.jpg": "背景图"}
@@ -39,6 +39,15 @@ def _read(path: Path, uid: int, *, header=False):
     return raw, identity
 
 
+def _number(value: str) -> str:
+    # A trailing letter can be part of a complete standard-library ID.
+    raw = value.strip().upper()
+    plain = re.fullmatch(r"([A-Z]{2,16})[-_ ]?([0-9]{1,8})", raw)
+    if plain:
+        return plain[1] + "-" + normalize_catalog_digits(plain[2])
+    return raw
+
+
 def _movie(video: Path, uid: int):
     raw, identity = _read(video.with_suffix(".nfo"), uid)
     if b"<!DOCTYPE" in raw.upper():
@@ -46,9 +55,10 @@ def _movie(video: Path, uid: int):
     movie = ET.fromstring(raw.decode("utf-8-sig"))
     if movie.tag != "movie":
         raise ValueError("NFO 尚未就绪")
-    numbers = {(node.text or "").strip().upper() for node in movie.findall("num")} - {""}
+    numbers = {(node.text or "").strip().upper() for node in movie.findall("num")}
+    numbers -= {"", "-", "N/A", "NONE", "NULL", "UNKNOWN", "未知", "暂无"}
     for number in numbers:
-        if canonical_av_id(number) != canonical_av_id(video.stem):
+        if _number(number) != _number(video.stem):
             # Never include arbitrary NFO text in a log or a task notification.
             other = number if re.fullmatch(r"[A-Z0-9_-]{1,48}", number) else "其他番号"
             raise MetadataConflict(f"NFO 番号 {other} 与当前影片 {video.stem} 不符")
