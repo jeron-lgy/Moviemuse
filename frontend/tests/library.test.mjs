@@ -80,6 +80,18 @@ test('standard history remains searchable and is not another duplicate or a warn
   assert.equal(seedLabel('missing'),'未找到种子')
 })
 
+test('a verified recycled source is explained and still excluded from automatic cleanup',()=>{
+  const play=file('a',{ids:['one'],standard:true,source_recycled:true,blocked:true,binding:'历史转码记录'})
+  const g=group(play)
+  assert.equal(g.status,'原片已回收')
+  assert.ok(!g.attention && !g.conflict)
+  assert.deepEqual(targets([g],'source',{}),[])
+  assert.deepEqual(targets([g],'subtitle',{}),[play])
+  assert.ok(!validPlan(group(play,file('b')),{best:'a',drop:['b']}))
+  assert.ok(group(play,file('b',{blocked:true})).conflict)
+  assert.ok(group({...play,metadata:{conflict:'编号不符'}}).conflict)
+})
+
 test('one recovery confirmation describes just the effects of the journal',()=>{
   assert.equal(restorePrompt({}),'按原路径恢复文件？')
   const prompt=restorePrompt({unsubscribe:true,block:true,hash:'ab12',subtitles:[{}]})

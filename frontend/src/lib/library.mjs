@@ -39,6 +39,13 @@ export function features(f) {
   return [...new Set([f.codec?.toUpperCase(), f.resolution, f.subtitle, f.standard && '标准库', f.seeding && 'qB 做种',
     f.busy && '任务占用', f.nlink>1 && '硬链接', f.favorite && '收藏', f.watched && '已看', f.playProgress && '有续播进度', ...(f.roles || [])].filter(Boolean))]
 }
+function needsReview(file) {
+  if (file.metadata?.conflict) return true
+  if (file.source_recycled) return false
+  if (file.blocked) return true
+  return file.playback_role!=='archived' && ((!file.original && file.binding==='历史转码记录') ||
+    /不符|冲突|已变化|多个历史|不可访问/.test(file.reason||''))
+}
 export function workList(data, scan) {
   const works = new Map()
   const remembered = new Set((data.remembered || []).filter(r=>r.valid).map(r=>r.key))
@@ -58,11 +65,12 @@ export function workList(data, scan) {
     g.bytes=g.files.reduce((s,f)=>s+f.size,0)
     g.duplicate=g.files.length>1
     g.pending=!!first.pending
-    g.conflict=g.files.some(f=>f.metadata?.conflict || f.blocked || (f.playback_role!=='archived' && ((!f.original && f.binding==='历史转码记录') || /不符|冲突|已变化|多个历史|不可访问/.test(f.reason||''))))
+    g.conflict=g.files.some(needsReview)
     g.empty=!g.pending && g.files.some(f=>!f.size)
     g.attention=g.pending || g.conflict || g.empty
     g.status=g.pending?'播放版已移除':g.empty?'空文件':g.conflict?'关联待核对':g.remembered?'已保留多版':g.duplicate?'重复版本':first.ids.length?'已入库':'本地文件'
     if(!g.attention && !g.remembered && !g.duplicate){
+      if(first.source_recycled)g.status='原片已回收'
       if(first.upgrade_state==='processing')g.status='旧版可播 · 正在洗版'
       if(first.upgrade_state==='switching')g.status='正在确认新版'
     }
@@ -109,7 +117,8 @@ export function validPlan(group,plan){
   if(plan.drop.length===0)return true
   const keep=group.files.find(f=>f.key===plan.best)
   return !!keep?.size && !plan.drop.includes(keep.key) && new Set(plan.drop).size===plan.drop.length &&
-    !group.pending && !group.empty && !group.conflict && !group.kinds.includes('parts') &&
+    !group.pending && !group.empty && !group.conflict && !group.files.some(f=>f.source_recycled) &&
+    !group.kinds.includes('parts') &&
     (!group.kinds.includes('transcode') || (keep.playback_role==='playback' && group.files.some(f=>f.seeding && !plan.drop.includes(f.key)))) &&
     plan.drop.every(key=>group.files.some(f=>f.key===key && !f.protected && !f.watched && !f.favorite &&
       (!f.playProgress || (keep.playProgress && plan.priority?.[key])) &&
@@ -120,7 +129,7 @@ export function validPlan(group,plan){
 export function targets(groups, mode, decisions) {
   return groups.flatMap(g=>{
     if (mode==='duplicates') return g.files.filter(f=>decisions[g.key]?.includes(f.key))
-    if (mode==='source') return g.files.filter(f=>!f.pending && (f.original||f.standard||f.nlink>1))
+    if (mode==='source') return g.files.filter(f=>!f.pending && !f.source_recycled && (f.original||f.standard||f.nlink>1))
     if(mode==='playback' || mode==='subtitle') return g.files.filter(f=>!f.pending)
     return g.files
   })

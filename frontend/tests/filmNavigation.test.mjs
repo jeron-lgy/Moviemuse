@@ -103,5 +103,6 @@ test('film navigation follows the active edition even if the cached subscription
   assert.ok(filmTask(group,[current],[]).editionOnly)
   assert.equal(filmTask(group,[{...current,upgrade_task:'future',upgrade_state:'processing'}],[stale]).standard_task_id,'future')
   assert.equal(filmTask(group,[{...current,blocked:true}],[stale]),null)
+  assert.equal(filmTask(group,[{...current,blocked:true,source_recycled:true}],[stale]).standard_task_id,'active')
   assert.equal(filmTask(group,[current,{...file,work:'g2'}],[stale]),null)
 })

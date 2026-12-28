@@ -68,8 +68,16 @@ class MediaLinks:
                 self.rows[key] = dict(path=path, av=av, ids=[item], hash=digest, binding="历史订阅",
                                       original=previous[2] if len(previous) == 3 else "", reason="升级前记录，需手动核对")
 
-    def observe(self, cards, jobs, subs, tasks, torrents, roots, client, resolved):
+    def observe(self, cards, jobs, subs, tasks, torrents, roots, client, resolved, recycle):
         self.import_legacy(jobs, subs)
+        removed, sources = set(), defaultdict(list)
+        for record in recycle.entries():
+            if record["state"] == "restored":
+                continue
+            if record["mode"] != "source":
+                removed.add(record["path"])
+            elif record["state"] != "purged":
+                sources[record["path"]].append(record)
         subscriptions, outputs, direct, links = (defaultdict(list) for _ in range(4))
         for sub in subs:
             subscriptions[sub.get("jellyfin_path")].append(sub)
@@ -104,6 +112,7 @@ class MediaLinks:
                     binding="标准库", reason=playback.problem or "正在确认新版", blocked=True)
                 continue
             candidates = {}
+            source_missing = False
             problem = (card.get("metadata") or {}).get("conflict", "")
             if playback and playback.previous:
                 retired = {entry.job["task"] for entry in playback.previous}
@@ -131,6 +140,8 @@ class MediaLinks:
                     problem = "入库条目已变化"
                 try:
                     ownership(src, record["identity"], record.get("sha256"))
+                except FileNotFoundError:
+                    source_missing = True
                 except (Refused, OSError, KeyError):
                     problem = "标准库文件与入库回执不符"
                 candidates[job["hash"], str(src)] = "标准库回执"
@@ -167,6 +178,14 @@ class MediaLinks:
                 check(candidates, "缺少可核实的独立原片")
                 (digest, raw), label = next(iter(candidates.items()))
                 src = Path(raw)
+                if source_missing:
+                    if (not playback.stage and digest not in torrents and not direct[raw]
+                            and not client.shared_items.intersection(ids) and card["nlink"] == 1
+                            and all(t["input_path"] == raw for t in outputs[name])
+                            and recycle.holds_source(sources.get(name, ()), playback, client)):
+                        card["source_recycled"] = True
+                        raise Refused("原片和种子已移入回收站")
+                    raise Refused("标准库文件与入库回执不符")
                 check(raw != name and inside(src, roots) and not in_recycle_dir(src)
                       and src.suffix.lower() in VIDEO_EXTS and direct[raw] == [digest], "原片或 qB 路径已变化")
                 identity = source_stamp(src)
@@ -184,7 +203,7 @@ class MediaLinks:
                     row.update(armed=self.generation, scope=client.catalog_scope)
             except (Refused, OSError) as exc:
                 row["reason"] = str(exc) if isinstance(exc, Refused) else "原片不可访问"
-                row["blocked"] = bool(problem or len(candidates) > 1 or len(ids) != 1)
+                row["blocked"] = bool(problem or source_missing or len(candidates) > 1 or len(ids) != 1)
             self.rows[card["key"]] = row
             card.update(av=av, binding=row["binding"], original=row["original"], history=row.get("history", ""),
                         reason=row.get("reason", ""))
@@ -192,9 +211,9 @@ class MediaLinks:
                 card["blocked"] = True
             if row["hash"]:
                 card["hash"] = row["hash"]
+        return removed
 
-    def missing(self, client, playback, recycle, cards, poll):
-        known = {r["path"] for r in recycle.entries() if r["state"] != "restored" and r["mode"] != "source"}
+    def missing(self, client, playback, known, cards, poll):
         active_ids = {i for card in cards.values() for i in card["ids"]}
         active_codes = {canonical_av_id(c["av"]) for c in cards.values() if c["av"]}
         owners = Counter(r["original"] for r in self.rows.values() if r.get("original"))

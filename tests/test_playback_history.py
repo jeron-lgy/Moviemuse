@@ -104,6 +104,45 @@ class PlaybackHistoryTests(LibraryFixture):
         self.assertTrue(set(retained.values()).isdisjoint(f["path"] for f in item["files"]))
         self.assertFalse(any(method == "POST" for method, _ in self.logged))
 
+    def test_source_recycle_is_explained_without_granting_cleanup_authority(self):
+        self.library.automatic(dict(enabled=True, confirm=True))
+        self.card()
+        self.assertTrue(self.apply(self.preview("source", False))["done"])
+        card = self.card()
+        self.assertTrue(card.get("source_recycled"), card)
+        self.assertTrue(card["blocked"])
+        self.assertFalse(card["original"])
+        self.assertEqual(card["current_version"]["task"], self.job["task"])
+        self.assertIn("回收站", card["reason"])
+        self.assertEqual(self.library.coverage["armed"], 0)
+        self.assertFalse(self.preview("source", False)["items"])
+        self.seeds.append(self.seed)
+        self.assertFalse(self.card().get("source_recycled"))
+        self.seeds.clear()
+        self.source.write_bytes(b"replacement")
+        self.assertFalse(self.card().get("source_recycled"))
+        self.assertTrue(self.card()["blocked"])
+
+    def test_source_recycle_requires_matching_receipt_and_intact_backups(self):
+        self.card()
+        self.assertTrue(self.apply(self.preview("source", False))["done"])
+        recycle = self.library.recycle()
+        row, = recycle.entries()
+        with patch.object(type(recycle), "entries", return_value=[dict(row, version_ref=[])]):
+            self.assertFalse(self.card().get("source_recycled"))
+        with patch.object(type(recycle), "entries", return_value=[row, row]):
+            self.assertFalse(self.card().get("source_recycled"))
+        backup = recycle.dir / (row["key"] + ".torrent")
+        raw = backup.read_bytes()
+        backup.write_bytes(b"damaged")
+        self.assertFalse(self.card().get("source_recycled"))
+        backup.write_bytes(raw)
+        self.assertTrue(self.card()["source_recycled"])
+        dst, = [dst for _, dst, info in recycle.files(row) if info["role"] == "做种原片"]
+        dst.unlink()
+        self.assertFalse(self.card().get("source_recycled"))
+        self.assertTrue(self.card()["blocked"])
+
     def test_chain_does_not_require_old_seed_or_old_subtitles(self):
         first = self.upgrade()
         self.assertTrue(self.preview("playback", False)["skipped"])  # stale cached card

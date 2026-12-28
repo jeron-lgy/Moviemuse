@@ -216,7 +216,11 @@
               <p>Jellyfin · {{ f.name }}</p>
               <p>译名或手工修改可能不同。若已更正资料但标题仍旧，可在 Jellyfin 单独刷新本片元数据。</p>
             </details>
-            <p v-if="f.blocked && f.reason" class="warn">{{ f.reason }}</p>
+            <p v-if="f.source_recycled" class="current-edition">
+              <strong>原片已回收</strong> · 播放版仍可用
+              <button class="review-link" @click="showRecovery(f)">查看回收记录</button>
+            </p>
+            <p v-else-if="f.blocked && f.reason" class="warn">{{ f.reason }}</p>
             <p v-else-if="f.current_version" class="current-edition"><strong>当前来源</strong> · {{ [editionName(f.current_version),seedLabel(f.current_version.seed_state)].filter(Boolean).join(' · ') }}
               <span v-if="f.reason"> · {{ f.reason }}</span>
             </p>

@@ -153,6 +153,32 @@ class Recycle:
             straight(dst)
             yield src, dst, info
 
+    def holds_source(self, rows, playback, client):
+        """Explain a missing source for display only. Restore still rechecks every file."""
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        current = playback.current
+        try:
+            seed = row["seed"]
+            if (row["state"] != "recycled" or row.get("version_ref") != playback.reference
+                    or row["av"] != current.job["av"] or seed["hash"] != current.job["hash"]
+                    or seed["content_path"] != str(current.source)):
+                return False
+            (src, dst, info), = [pair for pair in self.files(row) if pair[2]["role"] == "做种原片"]
+            record = current.job["record"]
+            if (src != current.source or src.exists() or record["source"] != str(src)
+                    or record["path"] != row["path"] or record["hash"] != seed["hash"]
+                    or record["identity"]["size"] != info["size"] or record["identity"]["mtime_ns"] != info["mtime"]):
+                return False
+            same(dst, info)
+            backup = self.dir / (row["key"] + ".torrent")
+            straight(backup)
+            client.check_seed(seed, backup.read_bytes())
+            return True
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
+
     def preserve_subtitles(self, row):
         for op in row.get("subtitles", []):
             src, dst = Path(op["source"]), Path(op["target"])

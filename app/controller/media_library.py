@@ -282,7 +282,7 @@ class MediaLibrary:
         self.coverage = {}
         if not notes and client.catalog_scope:
             ledger = MediaLinks(data)
-            ledger.observe(cards, jobs, subscriptions, tasks, torrents, roots, client, resolved)
+            removed = ledger.observe(cards, jobs, subscriptions, tasks, torrents, roots, client, resolved, recycle)
             for record in self.recoveries.records():
                 name = record["path"]
                 if name in cards:
@@ -293,7 +293,7 @@ class MediaLibrary:
                                  linked=sum(bool(c.get("original")) for c in cards.values()),
                                  armed=sum(bool(ledger.rows.get(c["key"], {}).get("armed"))
                                            for c in cards.values() if c["ids"]))
-            waiting = ledger.missing(client, playback_roots, recycle, cards, poll)
+            waiting = ledger.missing(client, playback_roots, removed, cards, poll)
             ledger.save()
             for record in waiting:
                 card = card_for(Path(record["path"]), record["av"])

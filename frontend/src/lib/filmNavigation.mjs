@@ -65,7 +65,7 @@ export function filmTask(group, rows, items) {
     (f.upgrade_task || f.current_version?.task) && findFilm([group], f.av, f.ids[0], rows))
   if (bound.length !== 1) return matches[0] || null
   const file = bound[0]
-  if (file.blocked && file.upgrade_state !== 'held') return null
+  if (file.blocked && !file.source_recycled && file.upgrade_state !== 'held') return null
   const id = file.upgrade_task || file.current_version.task
   if (matches[0]?.standard_task_id === id) return matches[0]
   return { id:file.av, standard_phase:file.upgrade_state || 'done', standard_task_id:id,
