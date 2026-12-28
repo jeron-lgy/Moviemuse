@@ -23,7 +23,7 @@ URL = f"http://{CONSOLE_HOST}:18197"
 # Hash the pinned development image inputs, independent of checkout depth and CRLF.
 DEPS = {
     "deploy/unraid-frontend/requirements.txt": "35b00b9c4c9dc1ce1980d881f0835803eb1225d970c7f4d98a08850f6c5c9f8c",
-    "deploy/unraid-frontend/Dockerfile": "8649ae4abfb3dae66c858ba8109013b68328eb5682795cda5eab30af9c8043d7",
+    "deploy/unraid-frontend/Dockerfile": "0f46efe8f5ae921576629b08288712411f651ff550031182d3e8b3c846efaed2",
 }
 REFRESH = b"""<script>
 let devVersion
