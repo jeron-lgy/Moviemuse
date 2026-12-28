@@ -42,20 +42,32 @@ class ApplicationLifecycleTests(unittest.TestCase):
             self.stop.wait(5)
 
         self.lifecycle.catalog_poll = catalog_poll
+        recovery_started = threading.Event()
+
+        def recovery_poll():
+            recovery_started.set()
+            self.stop.wait(5)
+
+        self.lifecycle.recovery_poll = recovery_poll
         with patch("app.shared.subtitle_runtime.SubtitleService") as engine:
             with TestClient(self.app):
                 self.assertTrue(self.started.wait(2))
                 self.assertTrue(catalog_started.wait(2))
+                self.assertTrue(recovery_started.wait(2))
+                recovery = self.lifecycle.recovery_thread
                 thread = self.lifecycle.subscription_poll_thread
                 catalog = self.lifecycle.catalog_poll_thread
                 self.assertIsNot(thread, catalog)
                 self.lifecycle.start_subscription_polling()
                 self.assertIs(self.lifecycle.subscription_poll_thread, thread)
                 self.assertIs(self.lifecycle.catalog_poll_thread, catalog)
+                self.assertIs(self.lifecycle.recovery_thread, recovery)
             engine.assert_not_called()
         self.assertIsNone(self.lifecycle.catalog_poll_thread)
         self.assertTrue(self.stop.is_set())
         self.assertFalse(thread.is_alive())
+        self.assertFalse(recovery.is_alive())
+        self.assertIsNone(self.lifecycle.recovery_thread)
         self.assertIsNone(self.lifecycle.subscription_poll_thread)
         self.catalog.close.assert_called_once()
         self.library.close.assert_called_once()
@@ -63,6 +75,7 @@ class ApplicationLifecycleTests(unittest.TestCase):
     @patch("app.controller.lifecycle.compute_node_only", return_value=True)
     def test_worker_loads_and_releases_engine_without_catalog_or_polling(self, _):
         catalog_poll = self.lifecycle.catalog_poll = Mock()
+        self.lifecycle.recovery_poll = Mock()
         with (
             patch("app.shared.subtitle_runtime.settings", return_value=([], None, None)),
             patch("app.shared.subtitle_runtime.load_subtitle_settings"),
@@ -76,6 +89,7 @@ class ApplicationLifecycleTests(unittest.TestCase):
         self.lifecycle.network.apply_system_proxy_settings.assert_not_called()
         self.catalog.start.assert_not_called()
         catalog_poll.assert_not_called()
+        self.lifecycle.recovery_poll.assert_not_called()
         self.library.close.assert_not_called()
         self.catalog.close.assert_not_called()
 

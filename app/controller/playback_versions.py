@@ -131,6 +131,8 @@ class PlaybackVersions:
             check(len(work) <= 1, "存在多个进行中的洗版任务")
             if work:
                 task = work[0].get("task", "")
+                if work[0]["phase"] == "held":
+                    return Playback(problem="洗版已暂停，请核对原任务", stage="held", task=task)
                 stage = "processing"
                 if work[0]["phase"] in {"commit", "indexing", "settling", "confirmed"} or work[0].get("change"):
                     # The rename, SQLite activation, subscription and journal commits are separate.

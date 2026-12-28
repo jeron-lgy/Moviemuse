@@ -29,7 +29,12 @@ def queued_on_survivor(task, retained):
 
 
 class Inventory:
-    def __init__(self, services, roots, trash, client):
+    def __init__(self, services, roots, trash, client, recovering=()):
+        self.recovering = {f["path"] for row in recovering for f in row["files"]}
+        self.recovering_links = {(f["device"], f["inode"]) for row in recovering
+                                 for f in row["files"] if f.get("inode")}
+        self.recovering_seeds = {row["seed"]["hash"] for row in recovering}
+        self.recovering.update(row["path"] for row in recovering)
         self.roots, self.trash, self.client = roots, trash, client
         self.torrents = client.torrents()
         self.managed = defaultdict(set)
@@ -183,6 +188,9 @@ class Inventory:
             check(not any(self.managed.get(folder, set()) - allowed for folder in (p, *p.parents)),
                   "文件仍由其他种子使用，或需选择连同原片清理")
         paths = {str(p) for p in files}
+        check(not (paths | {str(target)}) & self.recovering and digest not in self.recovering_seeds
+              and not any((f["device"], f["inode"]) in self.recovering_links for f in files.values()),
+              "文件已还原，种子校验尚未完成，请在回收站查看")
         for row in self.subs:
             if row != sub:
                 check(row.get("jellyfin_path") not in paths and not (seed and row.get("qb_hash") == digest),

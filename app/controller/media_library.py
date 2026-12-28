@@ -27,7 +27,7 @@ from .media_links import MediaLinks, key_for, policy, set_policy
 from .duplicate_evidence import identity as file_identity
 from .library_organization import Organization, build_groups, check_version, duplicate_guard, validate_survivors
 from .library_subtitles import plan_subtitles
-from . import library_advice, library_roles
+from . import library_advice, library_roles, seed_recovery
 from .subscriptions import release_policy, resident, trial
 from .subscriptions.acquisition import subscription_download_lock
 
@@ -50,6 +50,7 @@ def card_for(path, av=""):
 def public(row):
     return dict(av=row["av"], path=row["path"], mode=row["mode"], hash=(row["seed"] or {}).get("hash"),
                 automatic=row.get("automatic", False), previous_versions=row.get("previous_versions", []),
+                verification=seed_recovery.progress(row),
                 block=row["block"], unsubscribe=bool(row["subscription"]), missing=row["pending"],
                 subtitles=[{k:op[k] for k in ("action","source","target")} for op in row.get("subtitles", [])],
                 files=[{k:f[k] for k in ("path","role","size","links")} for f in row["files"]])
@@ -78,6 +79,7 @@ class MediaLibrary:
         self.services = services
         self.connect = connect
         self.lock = threading.RLock()
+        self.recoveries = seed_recovery.RecoveryQueue(self)
         self.cards = {}
         self.groups = {}
         self.tokens = {}
@@ -91,7 +93,14 @@ class MediaLibrary:
 
     def recycle(self):
         roots, trash, data = settings()
-        return Recycle(data, trash, roots, self.services.subscriptions())
+        return Recycle(data, trash, roots, self.services.subscriptions(), self.recoveries.note)
+
+    def reconcile_restores(self):
+        self.recoveries.tick()
+
+    def recovery_status(self):
+        with self.lock:
+            return {r["key"]: seed_recovery.progress(r) for r in self.recoveries.records()}
 
     def automatic(self, payload: dict):
         enabled = payload.get("enabled")
@@ -119,7 +128,7 @@ class MediaLibrary:
                 check(os.getenv("MOVIEMUSE_ACCEPTANCE") != "1" and os.getenv("MOVIEMUSE_SAFE_MODE") != "1",
                       "安全模式下请手动核对")
                 check(card.get("armed") and card["armed"] == policy(recycle.dir.parent), "自动回收已关闭")
-                inv = Inventory(self.services, *settings()[:2], client)
+                inv = Inventory(self.services, *settings()[:2], client, self.recoveries.records())
                 plan = inv.plan(card, "all", False)
                 check(not plan["previous_versions"], "洗版历史请手动预览清理范围")
                 check(plan["seed"] and plan["seed"]["content_path"] == card["original"],
@@ -274,6 +283,11 @@ class MediaLibrary:
         if not notes and client.catalog_scope:
             ledger = MediaLinks(data)
             ledger.observe(cards, jobs, subscriptions, tasks, torrents, roots, client, resolved)
+            for record in self.recoveries.records():
+                name = record["path"]
+                if name in cards:
+                    cards[name]["recovering"] = True
+                    ledger.rows.get(cards[name]["key"], {}).pop("armed", None)
             self.coverage = dict(observed=sum(bool(c["ids"]) for c in cards.values()),
                                  history=sum(bool(c.get("history") or c.get("previous_versions")) for c in cards.values()),
                                  linked=sum(bool(c.get("original")) for c in cards.values()),
@@ -381,7 +395,7 @@ class MediaLibrary:
             automatic = set(suggested) if mode == "duplicates" else set()
             fresh = self._suggest({k: versions.get(k) for k in automatic})["plans"] if automatic else {}
             try:
-                inv = Inventory(self.services, *settings()[:2], client)
+                inv = Inventory(self.services, *settings()[:2], client, self.recoveries.records())
             except Exception as exc:
                 raise HTTPException(409, error(exc)) from exc
             for key in dict.fromkeys(keys):
@@ -441,7 +455,7 @@ class MediaLibrary:
                         check(group and group["version"] == card["version"] and not organization.remembered(group),
                               "保留设置或分组已变化，请重新预览")
                         validate_survivors(survivors)
-                        inv = Inventory(self.services, *settings()[:2], client)
+                        inv = Inventory(self.services, *settings()[:2], client, self.recoveries.records())
                         current = inv.plan(card, plan["mode"], plan["block"], survivors=survivors)
                         if survivors:
                             duplicate_plan(inv, current, group, card, survivors, plan["preferred"])
@@ -473,6 +487,7 @@ class MediaLibrary:
             raise HTTPException(400, "请明确确认操作")
         with self.lock, closing(self.client()) as client:
             recycle = self.recycle()
+            verification, refresh = None, False
             try:
                 if op == "unblock":
                     origin = recycle.subs.download_exclusions()[key]["origin"]
@@ -492,7 +507,12 @@ class MediaLibrary:
                     row = recycle.read(key)
                     with subscription_download_lock(row["av"]), trial.LOCK:
                         if op == "restore":
+                            refresh = row["state"] not in {"verifying", "restored"}
                             recycle.restore(row, client)
+                            verification = seed_recovery.progress(row)
+                        elif op == "recheck":
+                            seed_recovery.retry(recycle, row)
+                            verification = seed_recovery.progress(row)
                         elif op == "purge":
                             recycle.purge(row)
                         else:
@@ -502,7 +522,7 @@ class MediaLibrary:
             if op in {"unblock","block","dismiss"}:
                 Organization(recycle.dir.parent).record(op, key if op == "unblock" else card["av"] or card["path"])
             self.loaded = 0
-            return dict(ok=True, warning=self.refresh(client) if op == "restore" else "")
+            return dict(ok=True, warning=self.refresh(client) if refresh else "", verification=verification)
 
     def subtitle_paths(self, payload):
         keys = payload.get("keys")
@@ -529,6 +549,7 @@ class MediaLibrary:
         if queue:
             queue.check_deletions = self.poll
         app.get("/api/library")(self.listing)
+        app.get("/api/library/recoveries")(self.recovery_status)
         app.get("/api/library/cover/{key}")(self.cover)
         app.post("/api/library/preview")(self.preview)
         app.post("/api/library/commit")(self.commit)

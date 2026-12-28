@@ -35,6 +35,8 @@ class ApplicationLifecycle:
     review: dict | None = None
     catalog_poll: Callable[[], None] | None = None
     catalog_poll_thread: threading.Thread | None = None
+    recovery_poll: Callable[[], None] | None = None
+    recovery_thread: threading.Thread | None = None
 
     def start_subscription_polling(self) -> None:
         if not compute_node_only() and self.subscription_poll_thread is None:
@@ -58,20 +60,25 @@ class ApplicationLifecycle:
         if self.catalog_poll and (self.catalog_poll_thread is None or not self.catalog_poll_thread.is_alive()):
             self.catalog_poll_thread = threading.Thread(target=self.catalog_poll, name="catalog-poll", daemon=True)
             self.catalog_poll_thread.start()
+        if self.recovery_poll and (self.recovery_thread is None or not self.recovery_thread.is_alive()):
+            self.recovery_thread = threading.Thread(target=self.recovery_poll, name="library-recovery", daemon=True)
+            self.recovery_thread.start()
 
     def stop_subscription_polling(self) -> None:
         started_at = time.monotonic()
         timeout = max(3.0, float(os.getenv("MOVIEMUSE_SHUTDOWN_TIMEOUT_SECONDS", "12")))
         self.stop_event.set()
         deadline = started_at + min(5.0, timeout)
-        for thread in (self.subscription_poll_thread, self.catalog_poll_thread):
+        for thread in (self.subscription_poll_thread, self.catalog_poll_thread, self.recovery_thread):
             if thread and thread.is_alive():
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
         if self.subscription_poll_thread and not self.subscription_poll_thread.is_alive():
             self.subscription_poll_thread = None
         if self.catalog_poll_thread and not self.catalog_poll_thread.is_alive():
             self.catalog_poll_thread = None
-        poll_stopped = self.subscription_poll_thread is None and self.catalog_poll_thread is None
+        if self.recovery_thread and not self.recovery_thread.is_alive():
+            self.recovery_thread = None
+        poll_stopped = not any((self.subscription_poll_thread, self.catalog_poll_thread, self.recovery_thread))
 
         javlibrary_closed = True
         javdb_closed = True

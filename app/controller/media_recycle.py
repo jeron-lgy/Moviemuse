@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
+
 from .media_clients import check, Refused
 from .scanner import VIDEO_EXTS
 
@@ -103,7 +105,8 @@ def move(src, dst, info):
 
 
 class Recycle:
-    def __init__(self, data, trash, roots, subs):
+    def __init__(self, data, trash, roots, subs, on_save=None):
+        self.on_save = on_save
         self.dir = data / "media-recycle"
         self.bin = trash / "library"
         self.roots = roots
@@ -124,6 +127,8 @@ class Recycle:
             row.setdefault("events", []).append(dict(at=time.time(), state=state))
         row.update(state=state)
         save_json(self.dir / (row["key"] + ".json"), row)
+        if self.on_save:
+            self.on_save(row)
 
     def files(self, row):
         for i, info in enumerate(row["files"]):
@@ -208,10 +213,14 @@ class Recycle:
                 self.restore(row, client)
             except Exception:
                 raise Refused("未完成，请在回收站检查并恢复") from exc
+            if row["state"] == "verifying":
+                raise Refused("操作中止，文件已回滚，种子校验进度可在回收站查看") from exc
             raise Refused("操作中止，已回滚，原种请在 qB 核对做种状态") from exc
         return row["key"]
 
     def restore(self, row, client):
+        if row["state"] == "verifying" or (row["state"] == "restored" and row.get("verification")):
+            return
         check(row["state"] in {"review","preparing","recycled","restoring"}, "此记录不可恢复")
         pairs = list(self.files(row))
         for src, dst, info in pairs:
@@ -223,9 +232,12 @@ class Recycle:
         seed = row["seed"]
         raw = (self.dir / (row["key"] + ".torrent")).read_bytes() if seed else None
         if seed:
-            current = client.torrents().get(seed["hash"])
-            check(not current or (row["state"] != "recycled" and
-                  current["content_path"] == seed["content_path"]), "原种已被重新添加")
+            client.check_seed(seed, raw)
+            seed.setdefault("downloader", client.downloader_id())
+            check(any(str(src) == seed["content_path"] and info["role"] == "做种原片"
+                      for src, _, info in pairs), "回收清单缺少做种原片")
+            current = client.restored_torrent(seed)
+            check(not current or row["state"] != "recycled", "原种已被重新添加")
         self.save(row, "restoring")
         for src, dst, info in reversed(pairs):
             if dst.exists():
@@ -234,15 +246,37 @@ class Recycle:
                     dst.unlink()
                 else:
                     move(dst, src, info)
-        if seed:
-            client.restore(seed, raw)
         if row["subscription"]:
             self.subs.change_recycled_subscription(row["subscription"], restore=True)
         if row["block"]:
             self.subs.exclude_download(row["av"], row["key"], remove=True)
         self.undo_subtitles(row)
-        self.save(row, "restored")
-        self.finish(row)
+        if not seed:
+            self.save(row, "restored")
+            self.finish(row)
+            return
+
+        # Everything reversible is back in place. Persist the add intent before network I/O.
+        # Neither a lost acknowledgement nor a repeated click may post the same backup again.
+        now = time.time()
+        verification = row["verification"] = dict(phase="pending", message="文件已还原，等待种子校验",
+            started=now, intent=now, next=now+3, attempt=1)
+        if current:
+            # Compensation before detach or a legacy, interrupted restore. Never drive a
+            # task we didn't add. Even a matching path is not evidence of ownership.
+            verification.update(phase="review", message="文件已还原，qB 已有同名任务，请在下载器核对",
+                                external=True)
+            self.save(row, "verifying")
+            return
+        self.save(row, "verifying")
+        try:
+            client.restore(seed, raw)
+            verification["added"] = True
+        except httpx.HTTPError:
+            verification.update(phase="waiting", message="文件已还原，等待 qB 确认添加结果")
+        except Refused as exc:
+            verification.update(phase="review", message=str(exc), external=True)
+        self.save(row, "verifying")
 
     def purge(self, row):
         check(row["state"] in {"recycled","purging"} and time.time() >= row["created"] + RETENTION,

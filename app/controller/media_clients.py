@@ -95,7 +95,8 @@ class MediaClients:
         rows = self.jelly.get("/Items", params=params).raise_for_status().json()["Items"]
         check(len(rows) == 1 and rows[0]["Id"] == item_id, "播放条目已变化，请重新同步")
         sources = rows[0].get("MediaSources") or rows
-        check(len(sources) == 1 and sources[0].get("Path") == str(target),
+        check(len(sources) == 1 and not sources[0].get("IsRemote")
+              and (sources[0].get("Path") or rows[0].get("Path")) == str(target),
               "播放条目已共用或位置已变化，请重新同步")
 
     def covers(self, path):
@@ -137,7 +138,7 @@ class MediaClients:
               and Path(t["save_path"]) / files[0]["name"] == path and ".." not in Path(files[0]["name"]).parts
               and not Path(files[0]["name"]).is_absolute(), "多文件种子或文件归属不明确，保留下载")
         return {k:t.get(k) or "" for k in ("save_path","category","tags","content_path","hash")} | {
-            "stopped": t["state"] in {"stoppedUP","pausedUP"}}
+            "stopped": t["state"] in {"stoppedUP","pausedUP"}, "downloader": self.downloader_id()}
 
     def export(self, digest):
         raw = self.downloads.get("/api/v2/torrents/export", params={"hash":digest}).raise_for_status().content
@@ -162,12 +163,55 @@ class MediaClients:
                             data={"hashes":digest, "deleteFiles":"false"}).raise_for_status()
         self._wait(digest, lambda rows: rows == [])
 
-    def restore(self, seed, raw):
+    def downloader_id(self):
+        check(self.qb.get("url") and self.qb.get("api_key"), "请先连接原 qB 下载器")
+        return hashlib.sha256(self.qb["url"].rstrip("/").encode()).hexdigest()
+
+    def check_seed(self, seed, raw=None):
         digest = seed["hash"]
-        check(torrent_info_hash(raw).lower() == digest, "种子备份不匹配")
-        if digest not in self.torrents():
-            self.downloads.post("/api/v2/torrents/add", files={"torrents":("restore.torrent",raw)},
-                data={"savepath":seed["save_path"], "category":seed["category"], "tags":seed["tags"],
-                      "stopped":"true", "autoTMM":"false", "skip_checking":"false"}).raise_for_status()
-        self._wait(digest, lambda rows: len(rows) == 1 and rows[0]["hash"] == digest
-                   and rows[0].get("content_path") == seed["content_path"])
+        check(re.fullmatch("[a-f0-9]{40}", digest), "种子标识无效")
+        downloader = self.downloader_id()
+        check(seed.get("downloader", downloader) == downloader, "qB 下载器已变化，请核对原连接")
+        if raw is not None:
+            check(torrent_info_hash(raw).lower() == digest, "种子备份不匹配")
+
+    def restored_torrent(self, seed):
+        self.check_seed(seed)
+        digest = seed["hash"]
+        rows = self.downloads.get("/api/v2/torrents/info", params={"hashes": digest}).raise_for_status().json()
+        check(isinstance(rows, list) and len(rows) <= 1, "无法确认唯一的 qB 任务")
+        if not rows:
+            return None
+        item = rows[0]
+        check(item.get("hash") == digest and item.get("content_path") == seed["content_path"]
+              and Path(item["save_path"]) == Path(seed["save_path"]), "qB 任务或保存位置已变化")
+        return item
+
+    def restored_files(self, seed, size):
+        files = self.downloads.get("/api/v2/torrents/files", params={"hash": seed["hash"]}).raise_for_status().json()
+        check(len(files) == 1 and files[0]["size"] == size and files[0].get("priority", 1) > 0,
+              "种子文件数量、大小或下载选择已变化")
+        name = Path(files[0]["name"])
+        check(not name.is_absolute() and ".." not in name.parts
+              and Path(seed["save_path"]) / name == Path(seed["content_path"]), "种子文件位置不匹配")
+        return files[0]
+
+    def restored_pieces(self, seed):
+        response = self.downloads.get("/api/v2/torrents/properties", params={"hash": seed["hash"]})
+        if response.status_code in {405, 501}:
+            return {}
+        return response.raise_for_status().json()
+
+    def restore(self, seed, raw):
+        self.check_seed(seed, raw)
+        check(self.restored_torrent(seed) is None, "原种已被重新添加")
+        # qB renamed paused to stopped. Both forms explicitly disable transfer.
+        response = self.downloads.post("/api/v2/torrents/add", files={"torrents": ("restore.torrent", raw)},
+            data={"savepath": seed["save_path"], "category": seed["category"], "tags": seed["tags"],
+                  "stopped": "true", "paused": "true", "autoTMM": "false",
+                  "skip_checking": "false", "seedMode": "false"}).raise_for_status()
+        check(not response.text.strip().lower().startswith("fail"), "qB 未接受种子，请核对备份和下载目录")
+
+    def recheck(self, seed):
+        self.check_seed(seed)
+        self.downloads.post("/api/v2/torrents/recheck", data={"hashes": seed["hash"]}).raise_for_status()

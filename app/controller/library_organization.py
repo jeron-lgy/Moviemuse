@@ -11,6 +11,7 @@ from .library_roles import assign_roles
 from .duplicate_evidence import describe_groups, signature
 from .media_clients import check
 from .media_cleanup import queued_on_survivor, task_paths
+from .seed_recovery import progress
 from .media_links import key_for, read
 from .media_recycle import save_json
 from .postprocess_service import TERMINAL_TASK_STATUSES
@@ -102,6 +103,8 @@ def build_groups(cards, scan, tasks, seeds, data, *, torrents=None, roots=()):
 def protection(row):
     if "parts" in row["kinds"]:
         return "疑似分段或特典，保留整组"
+    if row.get("recovering"):
+        return "种子恢复待校验"
     if row["busy"]:
         return "任务占用"
     if row["seeding"]:
@@ -161,7 +164,9 @@ class Organization:
             for event in row.get("events") or [dict(state=row["state"], at=row["created"])]:
                 events.append(dict(action=event["state"], at=event["at"], label=row["av"] or row["path"],
                                    path=row["path"], count=len(row["files"]), automatic=row.get("automatic", False),
-                                   seed=bool(row["seed"]), mode=row["mode"]))
+                                   seed=bool(row["seed"]), mode=row["mode"],
+                                   previous_versions=row.get("previous_versions", []),
+                                   verification=progress(row) if event["state"] == "restored" else None))
         return dict(preference=self.state.get("preference", "subtitle"),
                     remembered=[dict(row, key=k, valid=k in groups and self.remembered(groups[k]))
                                 for k,row in self.keep.items()],
