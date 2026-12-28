@@ -199,7 +199,7 @@
         </main>
         <footer>
           <BaseButton v-if="data.resident && detail.cover.av" @click="openMaintenance(detail.cover.av)">核对播放关联</BaseButton>
-          <BaseButton v-if="detail.files.some(f=>f.subscribed) && detail.cover.av" @click="navigate({path:'/subscriptions', query:{q:detail.cover.av}})">查看订阅</BaseButton>
+          <BaseButton v-if="detailTask || (detail.files.some(f=>f.subscribed) && detail.cover.av)" @click="navigate({path:'/subscriptions', query:{q:detailTask?.id || detail.cover.av}})">查看订阅</BaseButton>
           <BaseButton v-if="detail.duplicate" @click="showVersions(detail)">版本对比</BaseButton>
           <BaseButton variant="primary" @click="toggle(detail);detailBox.close()">{{ chosen.has(detail.key)?'取消选择':'选择影片' }}</BaseButton>
         </footer>

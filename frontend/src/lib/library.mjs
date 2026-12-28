@@ -29,7 +29,7 @@ export function workList(data, scan) {
     g.files.sort((a,b)=>a.path.localeCompare(b.path))
     const first=g.files.find(f=>f.ids.length && !f.seeding) || g.files[0]
     g.cover=first
-    g.code=first.number || first.av || filename(first.path)
+    g.code=first.playback_av || first.number || first.av || filename(first.path)
     g.title=first.name || first.scan_title || g.code
     g.date=g.files.reduce((v,f)=>f.date>v?f.date:v,'')
     g.bytes=g.files.reduce((s,f)=>s+f.size,0)

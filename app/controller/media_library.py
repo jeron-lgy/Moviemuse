@@ -146,8 +146,11 @@ class MediaLibrary:
         playback = playback_dirs(roots, trash)
         jobs = resident.jobs()
         ready = finished(jobs)
-        linked = {j["record"]["path"] for j in jobs if j["phase"] not in resident.TERMINAL
-                  and (j.get("record") or {}).get("item") and j["record"].get("path")}
+        linked = defaultdict(list)
+        for job in jobs:
+            record = job.get("record") or {}
+            if job["phase"] not in resident.TERMINAL and record.get("item") and record.get("path"):
+                linked[record["path"]].append((job["av"], record["item"]))
         cards, notes = {}, []
         scan_cache.configure(data)
         scan = scan_cache.snapshot().result
@@ -219,6 +222,12 @@ class MediaLibrary:
             card["subscribed"] = path in subscribed
             identity = (info.st_dev, info.st_ino) if info.st_nlink > 1 and info.st_ino else path
             aliases[identity].append(path)
+            # Live playback numbers may exceed the scanner's format. Keep the display
+            # binding separate from grouping, cleanup permissions and completed versions.
+            if len(linked.get(path, ())) == 1:
+                number, item_id = linked[path][0]
+                if p.stem == number and card["ids"] == [item_id]:
+                    card["playback_av"] = number
             if path in linked or path in ready:
                 try:
                     card["metadata"] = observe(p, os.geteuid() if hasattr(os, "geteuid") else info.st_uid, summary=True)

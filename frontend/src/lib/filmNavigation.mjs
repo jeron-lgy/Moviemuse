@@ -43,8 +43,10 @@ export function matchesAudit(item, key) {
 export function findFilm(works, number, play = '', rows = works.flatMap(g => g.files)) {
   if (play) {
     const exact = rows.filter(f => f.ids.includes(play))
-    if (exact.length !== 1 || ![exact[0].av, exact[0].number].includes(number)) return null
-    return works.find(g => g.key === exact[0].work) || null
+    if (exact.length !== 1) return null
+    const file = exact[0]
+    if (file.playback_av ? file.playback_av !== number : ![file.av, file.number].includes(number)) return null
+    return works.find(g => g.key === file.work) || null
   }
   const matches = works.filter(g => g.files.some(f => f.av === number || f.number === number))
   return matches.length === 1 ? matches[0] : null

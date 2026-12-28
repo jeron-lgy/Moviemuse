@@ -294,6 +294,25 @@ class LibraryTests(unittest.TestCase):
         with patch("app.controller.media_links.time.time", return_value=time.time()+320):
             self.library.poll()
 
+    def test_inflight_long_number_is_display_only_and_requires_the_bound_playback(self):
+        number = "MMPLAY-32801001"
+        self.target = self.target.parent.parent / number / (number + ".mp4")
+        self.target.parent.mkdir()
+        self.target.write_bytes(b"sample")
+        record = dict(path=str(self.target), item=ITEM)
+        active = dict(av=number, phase="processing", record=record, run="mmstd-" + "d"*16)
+        with patch.object(resident, "jobs", return_value=[active]):
+            card, = self.library.listing(True)["items"]
+            self.assertEqual(card["playback_av"], number)
+            self.assertFalse(card["number"] or card["av"] or card.get("standard"))
+            for change in ({"item": "b"*32}, {"path": str(self.source)}):
+                with patch.dict(record, change):
+                    self.assertNotIn("playback_av", self.library.listing(True)["items"][0])
+            with patch.dict(active, av="OTHER-32801001"):
+                self.assertNotIn("playback_av", self.library.listing(True)["items"][0])
+        with patch.object(resident, "jobs", return_value=[active, dict(active)]):
+            self.assertNotIn("playback_av", self.library.listing(True)["items"][0])
+
     def test_late_number_conflict_disarms_auto_and_rechecks_manual_cleanup(self):
         self.enable()
         self.assertIn("NFO", self.library.listing()["items"][0]["metadata"]["missing"])

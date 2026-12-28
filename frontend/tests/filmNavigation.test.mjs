@@ -52,6 +52,19 @@ test('film details link to one live task for that exact version, even through a 
   assert.equal(filmTask(group, [{ ...file, ids: [] }, { ...file, path: '/alias.mp4' }], [held]), held)
 })
 
+test('a bound in-flight number opens its exact item without broadening number-only lookup', () => {
+  const number = 'MMPLAY-32801001'
+  const row = { ...file, av: '', number: '', playback_av: number }
+  const current = workList({ items: [row] }, {})[0]
+  const sub = { id: number, standard_phase: 'processing', standard_item_id: 'play' }
+  assert.equal(current.code, number)
+  assert.equal(findFilm([current], number, 'play'), current)
+  assert.equal(filmTask(current, [row], [sub]), sub)
+  assert.equal(findFilm([current], number, 'gone'), null)
+  assert.equal(findFilm([current], number), null)
+  assert.equal(findFilm([current], 'OTHER-32801001', 'play'), null)
+})
+
 test('only saved verified records enter the transcode and subtitle filters, missing records stay reviewable', () => {
   const ok = { ...item, presentation: { audit_code: 'ok', needs_transcode: true, needs_subtitle: true } }
   const missing = { ...item, jellyfin_item_id: 'gone', presentation: { audit_code: 'missing', needs_transcode: true } }
