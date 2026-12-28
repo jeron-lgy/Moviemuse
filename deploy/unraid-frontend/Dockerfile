@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && python -m pip check
 
 ARG MOVIEMUSE_REVISION=local
-ENV MOVIEMUSE_STANDARD=1 MOVIEMUSE_BUILD_VERSION=v3.2.7 MOVIEMUSE_REVISION=$MOVIEMUSE_REVISION \
+ENV MOVIEMUSE_STANDARD=1 MOVIEMUSE_BUILD_VERSION=v3.2.8 MOVIEMUSE_REVISION=$MOVIEMUSE_REVISION \
     POSTPROCESS_DOWNLOAD_DIR=/media/moviemuse/downloads POSTPROCESS_OUTPUT_DIR=/media/moviemuse/processing/transcode
 COPY app ./app
 COPY --from=frontend-builder /src/frontend/dist ./frontend/dist
