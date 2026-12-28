@@ -35,15 +35,17 @@ class SubtitleBatches:
         if remote.backend_url():
             threading.Thread(target=self.submission.submit_subtitle_jobs_bulk_background, args=(payloads,), daemon=True).start()
             return dict(submitted=len(payloads), failed=0, background=True)
+        job_ids = []
         try:
             result = self.submission.submit_subtitle_jobs_bulk(payloads)
             submitted = int(result.get("submitted") or 0)
             failed = max(0, len(payloads) - submitted)
+            job_ids = [j["id"] for j in result.get("jobs") or [] if isinstance(j, dict) and j.get("id")]
         except Exception as exc:
             print(f"[MovieMuse] failed to submit subtitle jobs: {exc}", flush=True)
             submitted = 0
             failed = len(payloads)
-        return dict(submitted=submitted, failed=failed, background=False)
+        return dict(submitted=submitted, failed=failed, background=False, job_ids=job_ids)
 
     def create_subtitle_job_from_form(
         self,

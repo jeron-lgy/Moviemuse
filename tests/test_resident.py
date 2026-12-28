@@ -123,7 +123,10 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(HTTPException):
             resident.resume(services,job["av"])
         task["torrent_hash"] = "abc"
-        resident.resume(services,job["av"])
+        with self.assertRaisesRegex(HTTPException, "任务关联已变化"):
+            resident.resume(services, job["av"], "stale")
+        self.assertEqual(resident.read(job["run"])["phase"], "held")
+        resident.resume(services, job["av"], "new")
         self.assertEqual(resident.read(job["run"])["phase"],"stage")
         services.postprocess().update_task.assert_not_called()
 

@@ -6,8 +6,8 @@
     <template v-if="report">
       <section v-if="report.standard_maintenance" class="storage">
         <h3>标准库工作副本</h3>
-        <p>入库后默认保留 24 小时。工作视频、待核对回执和历史订阅可一起试算，做种源和播放目录始终保留。</p>
-        <BaseButton type="button" :disabled="pending" @click="router.push('/subscriptions?review=1')">入库核对与副本</BaseButton>
+        <p>查看保留策略、待交接回执和可释放空间。做种源和播放目录始终保留。</p>
+        <BaseButton type="button" :disabled="pending" @click="copies = true">工作副本与回执</BaseButton>
       </section>
       <section class="storage">
         <h3>{{ report.remote ? '接收端' : '本机' }}转码任务库 · {{ databaseLabel }}</h3>
@@ -57,17 +57,18 @@
       <BaseButton variant="primary" :disabled="pending" @click="close">关闭</BaseButton>
     </template>
   </TaskDialog>
+  <MaintenanceReview v-if="copies" copies @close="copies = false" @refresh="load" />
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import { api, postJson } from '../lib/api'
 import { storageRequest, storageRows } from '../lib/storageActions.mjs'
 import TaskDialog from './TaskDialog.vue'
 
 const emit = defineEmits(['close'])
-const router = useRouter()
+const MaintenanceReview = defineAsyncComponent(() => import('./MaintenanceReview.vue'))
+const copies = ref(false)
 const report = ref(null)
 const pending = ref(false)
 const error = ref('')

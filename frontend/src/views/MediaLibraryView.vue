@@ -14,7 +14,9 @@
       </button>
     </nav>
     <NoticeBanner v-if="failure" tone="error">{{ failure }}</NoticeBanner>
-    <NoticeBanner v-if="notice">{{ notice }}</NoticeBanner>
+    <NoticeBanner v-if="notice">{{ notice }}
+      <BaseButton v-if="taskRoute" size="sm" @click="router.push(taskRoute)">查看任务</BaseButton>
+    </NoticeBanner>
     <NoticeBanner v-for="n in data.notes" :key="n" tone="error">{{ n }}</NoticeBanner>
     <template v-if="tab==='media'">
       <section class="scope-panel">
@@ -211,6 +213,8 @@ const data=shallowRef({items:[],blocks:[],trash:[],events:[],remembered:[],notes
 const scan=shallowRef({selected_scan_dirs:[],selectable_scan_dirs:[],playback_dirs:[]})
 const paths=ref(null),settingsOpen=ref(false), detailBox=ref(null),detail=shallowRef(null),maintenance=ref(null),action=shallowRef(null)
 const chosen=ref(new Set()), decisions=ref({}), advice=ref({})
+const taskRoute=ref(null)
+watch(notice, value=>{if(!value)taskRoute.value=null})
 const reviewCount=computed(()=>Object.values(advice.value).filter(a=>a.review).length)
 const preservedCount=computed(()=>Object.values(advice.value).filter(a=>a.preserved).length)
 const works=computed(()=>workList(data.value,scan.value))
@@ -402,9 +406,9 @@ async function load(refresh){
 }
 function refresh(force=false){return run('正在同步扫描结果、播放库和种子…',()=>load(force))}
 function reloadSettings(message){return run('正在更新设置…',async()=>{await load(false);notice.value=message||''})}
-function changed(message,reload){
+function changed(message,reload,tasks=null){
   clear()
-  return run('正在更新媒体库…',async()=>{await load(reload);notice.value=message})
+  return run('正在更新媒体库…',async()=>{await load(reload);notice.value=message;taskRoute.value=tasks})
 }
 function runScan(mode){
   if(!scan.value.selected_scan_dirs.length){paths.value?.open();return}

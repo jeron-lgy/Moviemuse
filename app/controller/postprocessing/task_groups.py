@@ -71,7 +71,27 @@ def selection_item(item):
                 actions=[a for a in ("pause", "archive", "restore") if post and allowed(raw, a)])
 
 
-def group_items(items, scope, category_filter, origin):
+def focused(items, focus):
+    """Read-only drill-down across groups. Never expand a stale ID to a whole number."""
+    kind, _, target = focus.partition(":")
+    if not target or len(target) > 4096:
+        raise HTTPException(400, "无效的任务定位条件")
+    if kind == "postprocess":
+        return [i for i in items if i["source_type"] == kind and i["raw"]["id"] == target]
+    if kind == "av":
+        return [i for i in items if i["source_type"] == "postprocess" and i["raw"].get("av_id") == target]
+    keys = set(target.split(","))
+    if kind == "subtitle":
+        return [i for i in items if i["source_type"] == kind and i["raw"]["id"] in keys]
+    if kind == "files":
+        from ..media_links import key_for
+        from ..path_mapping import rewrite_backend_path_to_console
+        return [i for i in items if i["source_type"] == "subtitle" and i["raw"].get("video_path")
+                and key_for(rewrite_backend_path_to_console(i["raw"]["video_path"])) in keys]
+    raise HTTPException(400, "无效的任务定位条件")
+
+
+def group_items(items, scope, category_filter, origin, *, across=False):
     if scope not in GROUPS or category_filter not in {"all", *CATEGORIES[scope]}:
         raise HTTPException(400, "无效的任务分组或状态")
     categories = {k: 0 for keys in CATEGORIES.values() for k in keys}
@@ -87,7 +107,7 @@ def group_items(items, scope, category_filter, origin):
         group = next(g for g, keys in CATEGORIES.items() if key in keys)
         categories[key] += 1
         groups[group] += 1
-        if group == scope and category_filter in ("all", key):
+        if (across or group == scope) and category_filter in ("all", key):
             visible.append(item)
     return visible, {**categories, **groups, "total": sum(groups.values())}, sorted(origins)
 

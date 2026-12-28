@@ -48,16 +48,18 @@
     <BaseCard class="task-panel" padding="none">
       <div class="panel-head">
         <div>
-          <h2>任务管理</h2>
-          <p>翻页保留选择，切换分组、状态或来源会清空选择。</p>
+          <h2>{{ focus ? focusLabel(focus) : '任务管理' }}</h2>
+          <p v-if="focus">包含进行中、待处理、暂停和历史记录。</p>
+          <p v-else>翻页保留选择，切换分组、状态或来源会清空选择。</p>
         </div>
         <div class="bulk-actions">
+          <BaseButton v-if="focus" type="button" :disabled="busy" @click="router.replace('/subtitles')">查看全部任务</BaseButton>
           <BaseButton type="button" :disabled="busy || !visibleJobs.length" @click="toggleSelectVisible">{{ allVisibleSelected ? '取消本页全选' : '全选本页' }}</BaseButton>
           <BaseButton type="button" :disabled="busy || !visibleJobs.length" @click="selectMatching">全选筛选结果（{{ taskPagination.total }}）</BaseButton>
           <BaseButton v-if="selectedIds.size" type="button" :disabled="busy" @click="selectedIds.clear()">清空选择</BaseButton>
         </div>
       </div>
-      <div class="toolbar">
+      <div v-if="!focus" class="toolbar">
         <div class="segmented">
           <button v-for="(label, key) in groupNames" :key="key" type="button" :disabled="busy" :class="{ active: taskTab === key }"
                   @click="taskTab = key">{{ label }} {{ taskCounts[key] || 0 }}</button>
@@ -87,12 +89,13 @@
         :pending-id="pendingId"
         @toggle="toggleJob"
         @retry="retryOne"
+        @resume="resumeStandard"
         @run="performAction('run', [$event])"
         @cancel="cancelTask"
         @confirm-stopped="confirmStopped"
       />
 
-      <div v-if="!visibleJobs.length" class="empty">这个状态暂时没有任务。</div>
+      <div v-if="!visibleJobs.length" class="empty">{{ loading ? '正在读取任务…' : focus ? '暂未找到对应任务。新提交的任务会在收到回执后显示。' : '这个状态暂时没有任务。' }}</div>
       <div v-if="taskPagination.total" class="pagination">
         <select v-model.number="pageSize" aria-label="每页条数" :disabled="busy">
           <option v-for="n in [20, 50, 100]" :key="n" :value="n">每页 {{ n }} 条</option>
@@ -321,6 +324,8 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { focusLabel, resumeUrl } from '../lib/taskLinks.mjs'
 import CompareView from '../components/CompareView.vue'
 import TaskDialog from '../components/TaskDialog.vue'
 import TaskTable from '../components/TaskTable.vue'
@@ -330,10 +335,13 @@ import { submitTasks, taskReport } from '../lib/taskActions.mjs'
 import { groupNames, filters, originNames, decisionNames, eligible, checkSelection } from '../lib/taskSelection.mjs'
 import { standardDisplay } from '../lib/standardProgress.mjs'
 
+const route = useRoute()
+const router = useRouter()
+const focus = computed(() => typeof route.query.focus === 'string' ? route.query.focus : '')
 const storageDialog = ref(false)
 const isCompareView = window.location.pathname === '/subtitles/compare'
 const pageSize = ref(20)
-const origin = ref('all')
+const origin = ref(route.query.origin === 'subtitle' ? 'subtitle' : 'all')
 const origins = ref([])
 const ACTIVE_POLL_MS = 4000
 const IDLE_POLL_MS = 15000
@@ -871,6 +879,7 @@ function taskCenterUrl() {
     page: String(page.value),
     page_size: String(pageSize.value)
   })
+  if (focus.value) params.set('focus', focus.value)
   return `/api/task-center?${params.toString()}`
 }
 
@@ -903,6 +912,13 @@ function toggleJob(id) {
 function toggleSelectVisible() {
   if (allVisibleSelected.value) visiblePagedJobs.value.forEach((job) => selectedIds.delete(job.id))
   else visiblePagedJobs.value.forEach(job => selectedIds.set(job.id, job.snapshot))
+}
+
+function resumeStandard(job) {
+  return withTaskAction('resume', job.id, async () => {
+    await postJson(resumeUrl(job.raw.av_id, job.rawId))
+    notice.value = job.title + ' 已提交复查，沿用原任务和下载记录。'
+  })
 }
 
 function retryOne(job) {
@@ -1347,7 +1363,7 @@ function handleVisibilityChange() {
 
 watch(taskTab, () => { taskStatusTab.value = 'all' }, { flush: 'sync' })
 watch(pageSize, async () => { page.value = 1; await refreshAll() })
-watch([taskTab, taskStatusTab, origin], async () => {
+watch([taskTab, taskStatusTab, origin, focus], async () => {
   page.value = 1
   taskItems.value = []
   selectedIds.clear()

@@ -4,19 +4,18 @@
       @cancel.prevent="cancel" @click.self="close">
       <div class="surface" :class="{ expanded: plan }">
         <header>
-          <h2 id="maintenance-title"><ListChecks :size="22" aria-hidden="true" />入库核对与副本</h2>
+          <h2 id="maintenance-title"><component :is="copies ? HardDrive : ListChecks" :size="22" aria-hidden="true" />{{ copies ? '工作副本与回执' : '播放关联核对' }}</h2>
           <div v-if="plan" class="row tools">
-            <BaseButton type="button" :variant="expired ? 'primary' : 'default'" :disabled="busy" @click="previewHistory">
-              <RefreshCw :size="15" aria-hidden="true" />历史入库核对
+            <BaseButton type="button" :variant="expired ? 'primary' : 'default'" :disabled="busy" @click="copies ? preview() : previewHistory()">
+              <RefreshCw :size="15" aria-hidden="true" />重新试算
             </BaseButton>
-            <BaseButton type="button" :disabled="busy" @click="preview">完整只读试算</BaseButton>
           </div>
-          <button class="close" type="button" aria-label="关闭入库核对与副本" autofocus @click="close"><X :size="21" /></button>
+          <button class="close" type="button" aria-label="关闭核对窗口" autofocus @click="close"><X :size="21" /></button>
         </header>
         <div class="maintenance" :class="{ grouped: plan && group === 'history' }">
           <NoticeBanner v-if="error" tone="error">{{ error }}</NoticeBanner>
           <p v-if="!state && !error" role="status">正在读取核对记录…</p>
-          <div v-if="plan && !plan.history_only && group !== 'history'" class="policy row">
+          <div v-if="plan && copies" class="policy row">
             <label>入库后保留
               <select v-model="hours" :disabled="busy" aria-label="工作副本保留时间">
                 <option v-for="[value, name] in choices" :key="value" :value="value">{{ name }}</option>
@@ -40,11 +39,11 @@
           </details>
           <p v-else-if="!plan && state?.message" role="status">{{ state.message }}</p>
           <template v-if="plan">
-            <div v-if="!plan.history_only && group !== 'history'" class="facts">
+            <div v-if="copies" class="facts">
               <div><small>工作副本 · {{ stats.copies }} 份</small><strong>{{ bytes(stats.bytes) }}</strong></div>
               <div><small>回执待核对 · {{ stats.recheck }} 份</small><strong>{{ bytes(stats.recheck_bytes) }}</strong></div>
               <div><small>本次可清理 · {{ stats.copy_actions.cleanup || 0 }} 份</small><strong>{{ bytes(stats.due_bytes) }}</strong></div>
-              <div><small>状态修复 / 待确认关联</small><strong>{{ (stats.history.repair || 0) + (stats.history.align || 0) }} / {{ (stats.history.rebind || 0) + (stats.history.relocate || 0) }}</strong></div>
+              <div><small>交接回执</small><strong>{{ stats.copy_actions.archive || 0 }} 份</strong></div>
             </div>
             <p v-if="group === 'copies'">不清理做种源、播放库、{{ stats.captions }} 份字幕和 {{ stats.parts }} 份 .part 残留（{{ bytes(stats.part_bytes) }}）。仅交接回执不会删除文件。</p>
             <div class="row tabs">
@@ -65,7 +64,6 @@
                 <option v-for="key in filterKeys" :key="key" :value="key">{{ labels[key] }}</option>
               </select>
             </div>
-            <p v-if="group === 'history' && changed && !plan.history_only" role="status">工作副本策略有未确认的更改。请返回「工作副本」处理，或单独进行历史入库核对。</p>
             <p v-if="group === 'history' && auditRows.length">已核实 {{ verifiedCount }} 部 · 需复核 {{ auditRows.length - verifiedCount }} 部。保存后保留原关联、做种和媒体文件，不启动任务。</p>
             <HistoryReview v-if="tabs.some(t => t.id === 'history' && t.count)" v-show="group === 'history'" ref="editor" :key="plan.token" :plan="plan" :locked="locked" :expired="expired"
               :initial-search="historySearch" :initial-tier="historyTier" @confirm="confirmHistory" />
@@ -102,12 +100,12 @@
             </footer>
           </template>
           <div v-else-if="!running && state" class="start">
-            <button type="button" :disabled="busy" @click="previewHistory">
+            <button v-if="!copies" type="button" :disabled="busy" @click="previewHistory">
               <ListChecks :size="24" /><strong>历史入库核对</strong>
               <span>核对 Jellyfin 与 qB 记录，批量选择每部影片的播放版本。</span>
             </button>
-            <button type="button" :disabled="busy" @click="preview">
-              <HardDrive :size="24" /><strong>完整只读试算</strong>
+            <button v-else type="button" :disabled="busy" @click="preview">
+              <HardDrive :size="24" /><strong>试算工作副本与回执</strong>
               <span>同时核对工作副本和算力端回执，查看可清理空间与保留策略。</span>
             </button>
             <small>试算不修改订阅和媒体。核对结果有效期为 30 分钟。</small>
@@ -125,7 +123,7 @@ import { api, postJson } from '../lib/api'
 import HistoryReview from './HistoryReview.vue'
 import { BaseButton, BaseSwitch, NoticeBanner, StatusPill } from './ui'
 
-const props = defineProps({ initialSearch: { type: String, default: '' }, initialTier: { type: String, default: '' } })
+const props = defineProps({ copies: Boolean, initialSearch: { type: String, default: '' }, initialTier: { type: String, default: '' } })
 const emit = defineEmits(['close', 'refresh'])
 const dialog = ref(null)
 const editor = ref(null)
@@ -148,7 +146,7 @@ const buttonNames = { archive: '交接回执', cleanup: '清理到期副本', re
 const actionable = Object.keys(buttonNames)
 const state = ref(null)
 const error = ref('')
-const group = ref(props.initialSearch || props.initialTier ? 'history' : 'copies')
+const group = ref(props.copies ? 'copies' : 'history')
 const historySearch = ref(props.initialSearch)
 const historyTier = ref(props.initialTier)
 const search = ref(props.initialSearch)
@@ -161,7 +159,8 @@ const sending = ref(false)
 const expired = ref(false)
 const running = computed(() => state.value?.state === 'running')
 const busy = computed(() => sending.value || running.value)
-const plan = computed(() => state.value?.preview)
+// The controller shares one preview. History-only results contain no copy plan.
+const plan = computed(() => props.copies && state.value?.preview?.history_only ? null : state.value?.preview)
 const stats = computed(() => plan.value?.summary)
 const auditRows = computed(() => (plan.value?.subscriptions || []).filter(r => r.audit_code))
 const verifiedCount = computed(() => auditRows.value.filter(r => r.audit_code === 'ok').length)
@@ -173,15 +172,15 @@ function saveAudit() {
 const candidates = computed(() => automatic.value && [24, 168].includes(hours.value) && state.value?.policy?.hours === hours.value
   ? (plan.value?.copies || []).filter(c => !c.automatic && ['archive', 'retain'].includes(c.action)
     && c.expires > Date.now() / 1000) : [])
-const changed = computed(() => state.value?.policy?.hours !== hours.value || state.value?.policy?.automatic !== automatic.value
-  || (includeExisting.value && candidates.value.length > 0))
+const changed = computed(() => props.copies && (state.value?.policy?.hours !== hours.value ||
+  state.value?.policy?.automatic !== automatic.value || (includeExisting.value && candidates.value.length > 0)))
 const locked = computed(() => busy.value || expired.value || changed.value)
 const policyText = computed(() => {
   const policy = state.value.policy
   if (!policy.automatic) return '自动清理未开启'
   return '已开启自动处理，起点为 ' + date(policy.since)
 })
-const tabs = computed(() => [...(plan.value.history_only ? [] : [{ id: 'copies', name: '工作副本', count: stats.value.copies }]),
+const tabs = computed(() => props.copies ? [] : [
   { id: 'history', name: '待核对', count: Object.values(stats.value.tiers || {}).reduce((a, b) => a + b, 0) },
   { id: 'subscriptions', name: '全部订阅', count: stats.value.subscriptions }])
 const availableActions = computed(() => group.value === 'copies' ? ['archive', 'cleanup'] : ['repair'])
@@ -229,8 +228,7 @@ async function refresh() {
     if (stopped) return
     const done = running.value && data.state !== 'running'
     state.value = data
-    if (data.preview?.history_only && group.value === 'copies') choose('history')
-    if (data.preview && group.value === 'history' && !tabs.value.find(t => t.id === 'history')?.count) choose('subscriptions')
+    if (plan.value && group.value === 'history' && !tabs.value.find(t => t.id === 'history')?.count) choose('subscriptions')
     error.value = ''
     if ((!data.preview && !running.value) || data.preview?.history_only || !initialized) {
       hours.value = data.policy.hours
@@ -239,7 +237,7 @@ async function refresh() {
     }
     expired.value = false
     clearTimeout(expiryTimer)
-    if (data.preview) expiryTimer = setTimeout(() => { expired.value = true }, Math.max(0, data.preview.expires * 1000 - Date.now()))
+    if (plan.value) expiryTimer = setTimeout(() => { expired.value = true }, Math.max(0, data.preview.expires * 1000 - Date.now()))
     if (running.value) timer = setTimeout(refresh, 1800)
     else if (done || data.preview) emit('refresh')
   } catch (err) {
@@ -344,7 +342,7 @@ header { flex: none; border-bottom: 1px solid var(--mm-border); padding: 16px 24
 h2, p { margin: 0; }
 h2 { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 650; margin-right: auto; }
 h2 svg, .start svg { color: var(--mm-primary); }
-.start { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.start { display: grid; gap: 14px; }
 .start button { text-align: left; padding: 20px; display: grid; gap: 10px; align-content: start;
   background: var(--mm-control-bg); border: 1px solid var(--mm-border); border-radius: var(--mm-radius-md);
   cursor: pointer; color: var(--mm-text); }

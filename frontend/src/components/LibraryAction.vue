@@ -81,6 +81,7 @@ import { ref,computed,onMounted,watch } from 'vue'
 import { X } from '@lucide/vue'
 import { BaseButton } from './ui'
 import { postJson } from '../lib/api'
+import { subtitleLink } from '../lib/taskLinks.mjs'
 import { modes,modeHelp,targets,tally,size,filename } from '../lib/library.mjs'
 const props=defineProps({groups:Array,decisions:Object,initial:String,hidden:Number,suggested:Array})
 const emit=defineEmits(['close','changed'])
@@ -138,7 +139,8 @@ async function proceed(){
       box.value.close()
     }else if(mode.value==='subtitle'){
       const r=await postJson('/api/library/subtitles',{keys:ready.value.map(f=>f.key),confirm:true})
-      emit('changed','字幕请求已提交 '+r.submitted+' 份，失败 '+r.failed+' 份。请到任务中心查看进度。',false)
+      const message=r.background?'已提交 '+r.submitted+' 份字幕请求，等待算力端回执。':'字幕已提交 '+r.submitted+' 份，失败 '+r.failed+' 份。'
+      emit('changed',message,false,subtitleLink(r,ready.value))
       box.value.close()
     }else if(review.value){
       busy.value='正在逐项核验并回收…'

@@ -189,6 +189,7 @@ class TaskCenter:
         page_size: int = 20,
         origin: str = "all",
         selection: bool = False,
+        focus: str = "",
     ) -> dict[str, object]:
         safe_page_size = max(1, min(100, int(page_size or 20)))
 
@@ -239,12 +240,15 @@ class TaskCenter:
         postprocess_items = [task_center_item("postprocess", task) for task in tasks]
         subtitle_items = [
             task_center_item("subtitle", job)
-            for job in coalesce_task_center_subtitle_jobs(subtitle_jobs)
+            for job in (subtitle_jobs if focus.startswith("subtitle:") else coalesce_task_center_subtitle_jobs(subtitle_jobs))
             if job.get("id") not in linked_subtitles
         ]
         all_items = sorted(postprocess_items + subtitle_items, key=lambda item: float(item["sort_time"]), reverse=True)
 
-        filtered, counts, origins = task_groups.group_items(all_items, scope, category, origin)
+        if focus:
+            # A task may finish or change group between following a link and loading the page.
+            all_items = task_groups.focused(all_items, focus)
+        filtered, counts, origins = task_groups.group_items(all_items, scope, category, origin, across=bool(focus))
         if selection:
             return {"selection": [task_groups.selection_item(item) for item in filtered]}
         total = len(filtered)

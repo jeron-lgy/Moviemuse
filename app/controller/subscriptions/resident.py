@@ -103,13 +103,15 @@ def set_auto(value):
     return {"automatic": automatic()}
 
 
-def resume(services, av):
+def resume(services, av, task_id=""):
     """Retry the journaled check. Never add a torrent, clear receipts or reset a task."""
     with trial.LOCK:
         matches = [j for j in active() if j["av"] == av]
         if len(matches) != 1 or matches[0]["phase"] != "held" or matches[0].get("resume") not in RESUMABLE:
             raise HTTPException(409, "没有可复查的标准库任务")
         job = matches[0]
+        if task_id and job.get("task") != task_id:
+            raise HTTPException(409, "任务关联已变化，请刷新后核对")
         task = services.postprocess().get_task(job["task"])
         kind = "standard_upgrade" if job.get("upgrade") else "subscription"
         if (not task or task["av_id"] != av or task["task_type"] != kind
@@ -180,7 +182,9 @@ def view(services, records, state):
             task = tasks.get(job.get("task")) or {}
             progress = task.get("standard_progress")
             if progress:
-                row.update(standard_progress=progress, download_message=progress["message"])
+                row.update(standard_progress=progress, standard_task_id=task["id"], download_message=progress["message"])
+                if progress["original"]:
+                    row["standard_item_id"] = job["record"]["item"]
                 if job["phase"] == "downloading":
                     row["download_status"] = "downloading"
             if job["phase"] == "held":

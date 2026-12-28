@@ -31,6 +31,32 @@ class CleanupTests(unittest.TestCase):
     def task(self, number, status="waiting_worker", **data):
         return self.post.create_task(av_id=number, task_type="subscription", status=status, data=data)
 
+    def test_focus_is_exact_across_groups_and_never_expands_selection(self):
+        target = self.task("TEST-101", "completed")
+        self.task("TEST-101", "waiting_worker")
+        for i in range(24):
+            self.task(f"TEST-{i:03d}")
+        focus = "postprocess:" + target["id"]
+        result = self.center.api_task_center(focus=focus)
+        self.assertEqual([i["raw"]["id"] for i in result["items"]], [target["id"]])
+        self.assertEqual(result["counts"]["history"], 1)
+        self.assertEqual(len(self.center.api_task_center(focus="av:TEST-101")["items"]), 2)
+        self.assertEqual(len(self.center.api_task_center(focus=focus, selection=True)["selection"]), 1)
+        self.assertEqual(self.center.api_task_center(focus=focus + "-missing")["items"], [])
+        with self.assertRaises(HTTPException):
+            self.center.api_task_center(focus="invalid")
+
+    def test_subtitle_focus_and_file_fallback(self):
+        from app.controller.media_links import key_for
+        path = "/media/TEST-101.mp4"
+        self.worker.subtitle_jobs.return_value = {"jobs": [
+            dict(id="first", status="completed", video_path=path, updated_at=1),
+            dict(id="second", status="running", video_path=path, updated_at=2),
+            dict(id="third", status="running", video_path="/media/TEST-102.mp4", updated_at=3)]}
+        self.assertEqual(self.center.api_task_center(focus="subtitle:first")["items"][0]["raw"]["id"], "first")
+        focused = self.center.api_task_center(focus="files:" + key_for(path))
+        self.assertEqual([row["raw"]["id"] for row in focused["items"]], ["second"])
+
     def test_snapshot_does_not_expand_and_pause_is_reversible(self):
         for i in range(31):
             self.task(f"TEST-{i:03d}")

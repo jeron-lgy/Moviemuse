@@ -100,6 +100,8 @@ def snapshot(job, task):
 
 
 def attach(tasks, jobs):
+    from .resident import RESUMABLE
+
     by_id = {j["task"]:j for j in jobs if j.get("task") and j.get("hash") and j["phase"] != "skipped"}
     subtitle_ids = set()
     for task in tasks:
@@ -107,6 +109,8 @@ def attach(tasks, jobs):
         if not job or task.get("av_id") != job["av"] or task.get("torrent_hash") != job["hash"]:
             continue
         task["standard_progress"] = snapshot(job, task)
+        task["standard_resume"] = (job["phase"] == "held" and job.get("resume") in RESUMABLE
+                                   and task["status"] not in {"failed", "cancelled", "conflict", "ignored", "expired"})
         subtitle_id = (task.get("data") or {}).get("subtitle_job_id")
         if subtitle_id:
             subtitle_ids.add(subtitle_id)

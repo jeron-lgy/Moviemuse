@@ -157,8 +157,8 @@ class SubscriptionAPI:
     def api_standard_automatic(self, enabled: bool) -> dict[str, object]:
         return resident.set_auto(enabled)
 
-    def api_standard_resume(self, av_id: str) -> dict[str, object]:
-        return resident.resume(self.services, canonical_av_id(av_id))
+    def api_standard_resume(self, av_id: str, task_id: str = "") -> dict[str, object]:
+        return resident.resume(self.services, canonical_av_id(av_id), task_id)
 
     def api_standard_simulate(self, payload: dict[str, Any]) -> dict[str, object]:
         return release_policy.simulate(self.services,self.search_mteam,payload)

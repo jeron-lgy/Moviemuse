@@ -34,6 +34,9 @@
         <button v-if="job.canRetry" type="button" :disabled="busy" @click="$emit('retry', job)">
           {{ pendingId === job.id ? '提交中' : job.retryLabel || '重试' }}
         </button>
+        <button v-else-if="job.raw?.standard_resume" type="button" :disabled="busy" @click="$emit('resume', job)">
+          {{ pendingId === job.id ? '核对中' : '重新核对' }}
+        </button>
         <button v-else-if="job.canRun" type="button" :disabled="busy" @click="$emit('run', job)">{{ pendingId === job.id ? '提交中' : '运行' }}</button>
         <button v-else-if="job.cancelReviewJobId" type="button" :disabled="busy" @click="$emit('confirm-stopped', job)">
           {{ pendingId === job.id ? '核对中' : '核对停止' }}
@@ -46,6 +49,9 @@
         </button>
         <span v-else>—</span>
       </div>
+      <small v-if="job.raw?.standard_progress?.metadata_missing?.length" class="metadata-note">
+        上次检查待补 · {{ job.raw.standard_progress.metadata_missing.join('、') }}，不影响视频处理
+      </small>
       <LibraryStages v-if="job.stages" class="stage-line" :stages="job.stages" :active="job.currentStage" />
     </article>
   </div>
@@ -66,7 +72,7 @@ const props = defineProps({
   pendingId: String
 })
 
-defineEmits(['toggle', 'retry', 'run', 'cancel', 'confirm-stopped'])
+defineEmits(['toggle', 'retry', 'run', 'resume', 'cancel', 'confirm-stopped'])
 
 function isSelected(id) {
   return typeof props.selectedIds?.has === 'function' && props.selectedIds.has(id)
@@ -83,6 +89,7 @@ function progressWidth(job) {
 </script>
 
 <style scoped>
+.metadata-note { grid-column: 1 / -1; color: var(--mm-muted); }
 .task-table {
   overflow: auto;
   border: 1px solid var(--mm-border);
