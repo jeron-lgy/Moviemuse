@@ -9,7 +9,7 @@ import time
 from uuid import uuid4
 
 from .catalog import canonical_av_id
-from .media_cleanup import finished, ownership
+from .playback_versions import finished, ownership
 from .media_clients import ITEM, Refused, check
 from .media_recycle import inside, save_json, stamp
 from .scanner import VIDEO_EXTS, in_recycle_dir
@@ -68,9 +68,8 @@ class MediaLinks:
                 self.rows[key] = dict(path=path, av=av, ids=[item], hash=digest, binding="历史订阅",
                                       original=previous[2] if len(previous) == 3 else "", reason="升级前记录，需手动核对")
 
-    def observe(self, cards, jobs, subs, tasks, torrents, roots, client):
+    def observe(self, cards, jobs, subs, tasks, torrents, roots, client, resolved):
         self.import_legacy(jobs, subs)
-        ready = finished(jobs)
         subscriptions, outputs, direct, links = (defaultdict(list) for _ in range(4))
         for sub in subs:
             subscriptions[sub.get("jellyfin_path")].append(sub)
@@ -98,8 +97,17 @@ class MediaLinks:
                 continue
             target = Path(name)
             av = card["av"]
+            playback = resolved.get(name)
+            if playback and (playback.problem or playback.stage == "switching"):
+                # Do not carry an old deletion timer across a switch or ambiguous ownership.
+                self.rows[card["key"]] = dict(path=name, ids=ids, av=av, hash="", original="",
+                    binding="标准库", reason=playback.problem or "正在确认新版", blocked=True)
+                continue
             candidates = {}
             problem = (card.get("metadata") or {}).get("conflict", "")
+            if playback and playback.previous:
+                retired = {entry.job["task"] for entry in playback.previous}
+                outputs[name] = [task for task in outputs[name] if task.get("id") not in retired]
             if card.get("nlink", 1) > 1:
                 s = target.stat()
                 for digest, raw in links[s.st_dev, s.st_ino]:
@@ -116,13 +124,14 @@ class MediaLinks:
                     elif digest:
                         av = task["av_id"]
                         candidates[digest, raw] = "已完成转码" if task.get("torrent_hash") else "历史输入路径"
-            for job, src, _ in ready.get(name, []):
+            if playback and playback.current:
+                job, src = playback.current.job, playback.current.source
                 record = job["record"]
                 if record["item"] not in ids:
                     problem = "入库条目已变化"
                 try:
-                    ownership(target, job["change"]["product"])
-                    ownership(src, record["identity"])
+                    ownership(target, job["change"]["product"], job["change"].get("digest"))
+                    ownership(src, record["identity"], record.get("sha256"))
                 except (Refused, OSError, KeyError):
                     problem = "标准库文件与入库回执不符"
                 candidates[job["hash"], str(src)] = "标准库回执"
@@ -139,6 +148,8 @@ class MediaLinks:
                     if raw and name != raw:
                         candidates[digest, raw] = "订阅记录"
             row = dict(path=name, ids=ids, av=av, hash="", original="", binding="仅播放记录")
+            if playback:
+                row["version_ref"] = playback.reference
             # Keep the old input visible for diagnosis. A historical path is not authority
             # to recycle whatever happens to occupy it today.
             history = {t["input_path"] for t in outputs[name] if t["input_path"] != name}
@@ -150,7 +161,7 @@ class MediaLinks:
                 row.update(binding="直接做种")
             try:
                 check(len(ids) == 1 and uses[ids[0]] == 1, "多路径或共用 Jellyfin 条目")
-                check(len(candidates) <= 1 and len(ready.get(name, ())) <= 1 and len(subscriptions[name]) <= 1,
+                check(len(candidates) <= 1 and len(subscriptions[name]) <= 1,
                       "多个历史关联，请手动核对")
                 check(not direct[name], "播放文件同时用于做种，没有独立原片")
                 check(not problem, problem)
@@ -170,7 +181,7 @@ class MediaLinks:
                 check(not any(t["input_path"] != raw for t in outputs[name]),
                       "存在其他历史输入记录")
                 check(client.catalog_scope, "无法核实当前媒体库")
-                if self.generation:
+                if self.generation and not (playback and (playback.previous or playback.stage)):
                     row.update(armed=self.generation, scope=client.catalog_scope)
             except (Refused, OSError) as exc:
                 row["reason"] = str(exc) if isinstance(exc, Refused) else "原片不可访问"

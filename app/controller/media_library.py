@@ -15,7 +15,8 @@ from fastapi.responses import FileResponse, Response
 
 from ..shared.runtime import settings
 from .catalog import canonical_av_id
-from .media_cleanup import Inventory, finished
+from .media_cleanup import Inventory
+from .playback_versions import PlaybackVersions
 from .postprocessing.playback_metadata import MetadataConflict, observe
 from .media_clients import MediaClients, Refused, check
 from .media_recycle import Recycle, RETENTION, inside
@@ -48,7 +49,7 @@ def card_for(path, av=""):
 
 def public(row):
     return dict(av=row["av"], path=row["path"], mode=row["mode"], hash=(row["seed"] or {}).get("hash"),
-                automatic=row.get("automatic", False),
+                automatic=row.get("automatic", False), previous_versions=row.get("previous_versions", []),
                 block=row["block"], unsubscribe=bool(row["subscription"]), missing=row["pending"],
                 subtitles=[{k:op[k] for k in ("action","source","target")} for op in row.get("subtitles", [])],
                 files=[{k:f[k] for k in ("path","role","size","links")} for f in row["files"]])
@@ -120,6 +121,7 @@ class MediaLibrary:
                 check(card.get("armed") and card["armed"] == policy(recycle.dir.parent), "自动回收已关闭")
                 inv = Inventory(self.services, *settings()[:2], client)
                 plan = inv.plan(card, "all", False)
+                check(not plan["previous_versions"], "洗版历史请手动预览清理范围")
                 check(plan["seed"] and plan["seed"]["content_path"] == card["original"],
                       "做种原片已变化")
                 check(not any(t.get("input_path") == card["original"] and t.get("output_path")
@@ -145,7 +147,11 @@ class MediaLibrary:
         roots, trash, data = settings()
         playback = playback_dirs(roots, trash)
         jobs = resident.jobs()
-        ready = finished(jobs)
+        post = self.services.postprocess()
+        tasks = post.list_tasks(limit=None)
+        versions = PlaybackVersions(post, jobs, tasks)
+        ready = versions.ready
+        resolved = {}
         linked = defaultdict(list)
         for job in jobs:
             record = job.get("record") or {}
@@ -194,17 +200,21 @@ class MediaLibrary:
                     card["ids"].append(item["Id"])
         except (httpx.HTTPError, Refused) as exc:
             notes.append(error(exc))
+        qb_available = True
         try:
             torrents = client.torrents()
             seeds = {t["content_path"]:h for h,t in torrents.items() if t.get("content_path")}
         except (httpx.HTTPError, Refused) as exc:
             notes.append(error(exc))
             seeds, torrents = {}, {}
+            qb_available = False
         # Jellyfin and the scan cache can both outlive a file. Derive identity and size
         # from the mounted file before it becomes selectable, including Jellyfin-only paths.
         aliases = defaultdict(list)
-        subscribed = {s.get("jellyfin_path") for s in recycle.subs.get_subscribed_av()}
-        tasks = self.services.postprocess().list_tasks(limit=None)
+        subscriptions = recycle.subs.get_subscribed_av()
+        subscribed = defaultdict(list)
+        for sub in subscriptions:
+            subscribed[sub.get("jellyfin_path")].append(sub)
         profiles = {t["id"]: (t.get("data") or {}).get("release_profile") for t in tasks if t.get("id")}
         for path, card in list(cards.items()):
             p = Path(path)
@@ -230,16 +240,29 @@ class MediaLibrary:
                     card["playback_av"] = number
             if path in linked or path in ready:
                 try:
-                    card["metadata"] = observe(p, os.geteuid() if hasattr(os, "geteuid") else info.st_uid, summary=True)
+                    card["metadata"] = observe(p, os.geteuid() if hasattr(os, "geteuid") else info.st_uid,
+                                               summary=True, include_title=True)
                 except MetadataConflict as exc:
                     card["metadata"] = {"conflict": str(exc)}
             if path in ready:
-                job = ready[path][-1][0]
-                card.update(standard=True, av=job["av"])
+                playback = resolved[path] = versions.resolve(path, card["ids"], subscribed.get(path, []))
+                card.update(standard=True, av=ready[path][0][0]["av"], version_ref=playback.reference)
+                if playback.stage:
+                    card.update(upgrade_state=playback.stage, upgrade_task=playback.task)
+                if playback.problem:
+                    card.update(blocked=True, reason=playback.problem)
+                if not playback.current:
+                    card["group"] = canonical_av_id(card["av"]) or path
+                    continue
+                job = playback.current.job
+                if job.get("task"):
+                    evidence = torrents if qb_available else None
+                    card["current_version"] = playback.current.summary(evidence)
+                    card["previous_versions"] = [entry.summary(evidence, old=True) for entry in playback.previous]
                 source = job.get("verified_profile") or profiles.get(job.get("task")) or {}
                 card["source_profile"] = {k: source[k] for k in ("edition","source_chinese","height","size_mb")
                                           if k in source}
-                if job["hash"] in seeds.values():
+                if job["hash"] in torrents:
                     card["hash"] = job["hash"]
             elif path in seeds:
                 card["hash"] = seeds[path]
@@ -250,10 +273,9 @@ class MediaLibrary:
         self.coverage = {}
         if not notes and client.catalog_scope:
             ledger = MediaLinks(data)
-            ledger.observe(cards, jobs, recycle.subs.get_subscribed_av(),
-                           tasks, torrents, roots, client)
+            ledger.observe(cards, jobs, subscriptions, tasks, torrents, roots, client, resolved)
             self.coverage = dict(observed=sum(bool(c["ids"]) for c in cards.values()),
-                                 history=sum(bool(c.get("history")) for c in cards.values()),
+                                 history=sum(bool(c.get("history") or c.get("previous_versions")) for c in cards.values()),
                                  linked=sum(bool(c.get("original")) for c in cards.values()),
                                  armed=sum(bool(ledger.rows.get(c["key"], {}).get("armed"))
                                            for c in cards.values() if c["ids"]))

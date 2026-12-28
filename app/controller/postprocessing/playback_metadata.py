@@ -80,7 +80,7 @@ def check_number(video: Path):
     _nfo(video, os.geteuid() if hasattr(os, "geteuid") else 0)
 
 
-def observe(video: Path, uid: int, *, summary=False) -> dict:
+def observe(video: Path, uid: int, *, summary=False, include_title=False) -> dict:
     """Read each field independently. A library sync only needs JPEG signatures."""
     files, missing = {}, []
     title, complete, receipt = _nfo(video, uid)
@@ -100,7 +100,7 @@ def observe(video: Path, uid: int, *, summary=False) -> dict:
         except (OSError, ValueError):
             missing.append(label)
     if summary:
-        return {"missing": missing}
+        return {"missing": missing, **({"title": title[:500]} if include_title and title else {})}
     result = dict(files=files, writer=uid, title=title, native=True)
     if missing:
         result["missing"] = missing

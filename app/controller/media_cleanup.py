@@ -8,7 +8,7 @@ from pathlib import Path
 from .catalog import canonical_av_id
 from .media_clients import Refused, check
 from .media_recycle import describe, fingerprint, inside, related, stamp, straight
-from .postprocessing import standard
+from .playback_versions import PlaybackVersions, ownership
 from .postprocessing.playback_metadata import MetadataConflict, check_number
 from .postprocess_service import TERMINAL_TASK_STATUSES
 from .scanner import VIDEO_EXTS, in_recycle_dir
@@ -28,22 +28,6 @@ def queued_on_survivor(task, retained):
     return task["status"] in {"ready_to_run", "waiting_worker"} and task.get("input_path") in retained
 
 
-def finished(jobs):
-    by_path = defaultdict(list)
-    for job in jobs:
-        if job["phase"] == "done":
-            slot, work = standard.paths(job)
-            by_path[str(slot.target)].append((job, slot.source, work))
-    return by_path
-
-
-def ownership(path, recorded):
-    current = stamp(path)
-    # shfs can reassign inode numbers. Check stable evidence from the publication receipt.
-    check(recorded.get("mtime_ns") == current["mtime"] and recorded.get("size") == current["size"],
-          "文件与入库记录不一致")
-
-
 class Inventory:
     def __init__(self, services, roots, trash, client):
         self.roots, self.trash, self.client = roots, trash, client
@@ -54,8 +38,9 @@ class Inventory:
                 self.managed[Path(t["content_path"])].add(h)
         self.playing = client.playing()
         self.jobs = resident.jobs()
-        self.standard = finished(self.jobs)
-        self.tasks = services.postprocess().list_tasks(limit=None)
+        post = services.postprocess()
+        self.tasks = post.list_tasks(limit=None)
+        self.versions = PlaybackVersions(post, self.jobs, self.tasks)
         self.subs = services.subscriptions().get_subscribed_av()
         self.blocks = services.subscriptions().download_exclusions()
 
@@ -106,12 +91,24 @@ class Inventory:
                   "订阅与播放条目不一致，先核对入库")
             check((sub.get("wash") or {}).get("status") in (None,"","completed","expired","failed","cancelled"),
                   "存在进行中的洗版")
-        jobs = self.standard.get(str(target), [])
+        playback = self.versions.resolve(str(target), ids, rows)
+        check(not playback.problem, playback.problem)
+        check(not playback.stage, "正在确认新版，请稍后重新预览")
+        check(playback.reference == card.get("version_ref", []) or
+              (pending and not playback.previous and not card.get("version_ref")),
+              "播放版本已变化，请重新同步并预览")
+        if playback.previous:
+            check(len(ids) == 1 and not card.get("blocked"), "播放关联待核对")
+            if not pending:
+                self.client.confirm_playback(next(iter(ids)), target)
+        previous = [dict(id=e.version["id"], hash=e.job["hash"], path=e.version["path"],
+                         subtitle=e.version["metadata"]["retained_subtitle"], source=str(e.source))
+                    for e in playback.previous]
         digest, source, work = "", None, None
-        if jobs:
-            matches = [j for j in jobs if not sub or j[0]["hash"] == sub.get("qb_hash")]
-            check(len(matches) == 1, "历史版本归属不明确")
-            job, source, work = matches[0]
+        if playback.current:
+            edition = playback.current
+            job, source, work = edition.job, edition.source, edition.work
+            check(not sub or job["hash"] == sub.get("qb_hash"), "订阅与当前版本的原种不一致")
             digest = job["hash"]
             record = job["record"]
             check(job["av"] == av and record["hash"] == digest and record["path"] == str(target)
@@ -121,9 +118,9 @@ class Inventory:
             except MetadataConflict as exc:
                 raise Refused(str(exc)) from exc
             if not pending:
-                ownership(target, job["change"]["product"])
+                ownership(target, job["change"]["product"], job["change"].get("digest"))
             if mode != "playback":
-                ownership(source, record["identity"])
+                ownership(source, record["identity"], record.get("sha256"))
                 if work.exists():
                     check(stamp(work)["size"] == job["product_size"] and
                           (pending or fingerprint(target) == fingerprint(work)), "工作副本已变化")
@@ -171,11 +168,11 @@ class Inventory:
             check(inside(video, self.roots) and not inside(video, [self.trash]), "路径超出媒体目录")
             for p, label in related(video, role):
                 files[p] = describe(p, label)
-        if pending and target.parent.is_dir() and jobs:
+        if pending and target.parent.is_dir() and playback.current:
             for p, label in related(target, "播放版"):
                 if p != target:
                     files[p] = describe(p, label)
-        if jobs and mode == "all":
+        if playback.current and mode == "all":
             owner = target.parent / ".moviemuse-owner"
             if owner.exists():
                 info = describe(owner, "标准库归属标记")
@@ -199,4 +196,5 @@ class Inventory:
                                and not queued_on_survivor(task, retained)), "存在排队或运行中的任务")
         return dict(av=(card.get("number") or av) if survivors else av, path=str(target), pending=pending, mode=mode, seed=seed,
                     subscription=deepcopy(sub or None) if mode == "all" else None,
+                    version_ref=playback.reference, previous_versions=previous,
                     files=list(files.values()), block=bool(block and canonical_av_id(av) not in self.blocks))

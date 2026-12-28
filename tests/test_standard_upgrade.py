@@ -12,6 +12,7 @@ from app.controller.postprocessing import activation, instant_play, standard, up
 from app.controller.postprocessing.qbittorrent import TorrentClient
 from app.controller.torrents import bencode, torrent_info_hash
 from app.controller.postprocess_service import PostprocessService
+from app.controller.playback_versions import PlaybackVersions
 from app.controller.subscriptions import trial, resident, upgrade_runner, release_policy, upgrades, standard_runner
 from app.controller.subscriptions.release import release_profile, archive_source
 from app.shared.transcode_output import file_identity, output_digest
@@ -239,6 +240,10 @@ class Upgrade(_Baseline):
             qb=self.post.get_qb_torrent(j["hash"])
             self.assertEqual((qb["tags"],qb["task_id"]),(j["run"],j["task"]))
 
+    def playback(self):
+        versions = PlaybackVersions(self.post, resident.jobs(), self.post.list_tasks(limit=None))
+        return versions.resolve(str(self.t), ["jfID"], [self.row])
+
     def test_run_wait_for_idle_and_confirm_same_path_and_two_unchanged_seeds(self):
         self.stage()
         self.gate.idle.return_value=False
@@ -262,6 +267,10 @@ class Upgrade(_Baseline):
         self.assertEqual(len(list(self.t.parent.glob("*.mp4"))),1)
         self.assertEqual(len(list(self.t.parent.glob("*.srt"))),1)
         self.assertEqual(self.post.active_version(self.av)["metadata"]["release_profile"]["edition"],"LTX")
+        result = self.playback()
+        self.assertFalse(result.problem, result.problem)
+        self.assertEqual(result.current.job["task"], self.id)
+        self.assertEqual([v.version["id"] for v in result.previous], [self.old["id"]])
 
     def test_upgrade_with_late_artwork_keeps_both_seeds_and_rejects_wrong_number(self):
         self.t.with_name("fanart.jpg").unlink()
@@ -307,6 +316,7 @@ class Upgrade(_Baseline):
         with patch.object(self.runner,"step",side_effect=interrupt), self.assertRaises(SystemExit):
             self.runner.tick()
         self.assertEqual(self.job["phase"],"settling")
+        self.assertEqual(self.playback().stage, "switching")
         self.runner.tick()
         self.assertEqual(self.job["phase"],"done")
         self.assert_seeds()

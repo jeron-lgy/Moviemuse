@@ -89,6 +89,15 @@ class MediaClients:
         if self.catalog_locations:
             self.catalog_scope = hashlib.sha256(repr(scope).encode()).hexdigest()
 
+    def confirm_playback(self, item_id, target):
+        check(ITEM.fullmatch(item_id), "播放条目编号已变化")
+        params = dict(Ids=item_id, Fields="Path,MediaSources", UserId=self.user())
+        rows = self.jelly.get("/Items", params=params).raise_for_status().json()["Items"]
+        check(len(rows) == 1 and rows[0]["Id"] == item_id, "播放条目已变化，请重新同步")
+        sources = rows[0].get("MediaSources") or rows
+        check(len(sources) == 1 and sources[0].get("Path") == str(target),
+              "播放条目已共用或位置已变化，请重新同步")
+
     def covers(self, path):
         return any(path.is_relative_to(root) and root.is_dir() for root in self.catalog_locations)
 

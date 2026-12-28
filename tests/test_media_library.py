@@ -27,7 +27,7 @@ RAW = b"d4:infod6:lengthi6e4:name12:TEST-101.mp4ee"
 HASH = torrent_info_hash(RAW)
 
 
-class LibraryTests(unittest.TestCase):
+class LibraryFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -122,6 +122,8 @@ class LibraryTests(unittest.TestCase):
     def manage(self, action, key, **extra):
         return self.library.manage(dict(action=action,key=key,confirm=True,**extra))
 
+
+class LibraryTests(LibraryFixture):
     def test_scan_coalesces_hardlinks_and_excludes_staging(self):
         alias = self.root/"study3"/"sub"/self.target.name
         alias.parent.mkdir(parents=True)
