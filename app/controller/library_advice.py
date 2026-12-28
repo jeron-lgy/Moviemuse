@@ -88,6 +88,8 @@ def recommendation(group, values, playback, *, remembered=False, unavailable=Fal
 
     if remembered:
         return hold("保留名单内的版本全部保留", review=False)
+    if any((r.get("metadata") or {}).get("conflict") for r in rows):
+        return hold("NFO 番号与托管影片不一致，请核对播放关联")
     if any(r.get("pending") for r in rows):
         return hold("播放版已移除，保留原片和种子，先核对移除记录")
     excluded = {canonical_av_id(n) for n in values["protect"]}

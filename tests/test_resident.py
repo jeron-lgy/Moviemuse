@@ -440,6 +440,26 @@ class MovementTests(unittest.TestCase):
         self.slot.switch(self.record,self.product,standard.output_digest(self.product),lambda:True,
                          subtitle_digest=standard.output_digest(self.srt),checkpoint=checkpoint)
 
+    def test_missing_sidecars_allow_switch_but_late_conflict_retains_rollback(self):
+        target = self.slot.target
+        for path in (*target.parent.glob("*.jpg"), target.with_suffix(".nfo")):
+            path.unlink()
+        self.record = standard.refresh(self.slot, dict(self.record, item="play"))
+        journal = []
+        self.switch(journal.append)
+        backup = target.with_name(journal[-1]["backup"])
+        nfo = target.with_suffix(".nfo")
+        nfo.write_text("<movie><num>BB-222</num></movie>")
+        with self.assertRaisesRegex(ValueError, "BB-222"):
+            standard.recover_switch(self.slot, self.record, journal[-1])
+        self.assertTrue(backup.samefile(self.slot.source))
+        self.assertEqual(target.read_bytes(), b"encoded")
+        nfo.write_text("<movie><num>AA-123</num><title>Translated</title></movie>")
+        record, change = standard.recover_switch(self.slot, self.record, journal[-1])
+        self.assertTrue(self.slot.settle(record, change))
+        self.assertFalse(backup.exists())
+        self.assertEqual(self.slot.source.read_bytes(), b"source")
+
     def test_resume_after_rename_and_settle(self):
         journal=[]
         self.switch(journal.append)

@@ -186,6 +186,8 @@ class MediaLibrary:
                             codec=next((s.get("Codec","") for s in source.get("MediaStreams") or []
                                         if s.get("Type") == "Video"), ""))
                 if item["Id"] not in card["ids"]:
+                    if not card["ids"]:
+                        card["poster_tag"] = (item.get("ImageTags") or {}).get("Primary", "")
                     card["ids"].append(item["Id"])
         except (httpx.HTTPError, Refused) as exc:
             notes.append(error(exc))
@@ -219,7 +221,7 @@ class MediaLibrary:
             aliases[identity].append(path)
             if path in linked or path in ready:
                 try:
-                    card["metadata"] = observe(p, info.st_uid, summary=True)
+                    card["metadata"] = observe(p, os.geteuid() if hasattr(os, "geteuid") else info.st_uid, summary=True)
                 except MetadataConflict as exc:
                     card["metadata"] = {"conflict": str(exc)}
             if path in ready:
@@ -279,7 +281,7 @@ class MediaLibrary:
             except (ValueError, OSError, KeyError, TypeError):
                 strategy = None
             return dict(items=list(self.cards.values()), trash=sorted(trash,key=lambda r:-r["created"]),
-                        strategy=strategy,
+                        strategy=strategy, resident=resident.enabled(),
                         **Organization(recycle.dir.parent).result(self.groups, records),
                         automatic=bool(policy(recycle.dir.parent)), coverage=self.coverage,
                         blocks=list(recycle.subs.download_exclusions().values()), notes=self.notes, at=self.loaded)

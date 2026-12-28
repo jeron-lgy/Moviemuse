@@ -263,6 +263,24 @@ class Upgrade(_Baseline):
         self.assertEqual(len(list(self.t.parent.glob("*.srt"))),1)
         self.assertEqual(self.post.active_version(self.av)["metadata"]["release_profile"]["edition"],"LTX")
 
+    def test_upgrade_with_late_artwork_keeps_both_seeds_and_rejects_wrong_number(self):
+        self.t.with_name("fanart.jpg").unlink()
+        self.t.with_name("poster.jpg").write_bytes(b"\xff\xd8\xffupdated")
+        self.stage()
+        self.gate.idle.return_value = True
+        nfo = self.t.with_suffix(".nfo")
+        nfo.write_text("<movie><num>OTHER-123</num></movie>")
+        with self.assertRaisesRegex(ValueError, "OTHER-123"):
+            self.runner.tick()
+        self.assert_original()
+        self.assert_seeds()
+        nfo.write_text("<movie><num>DEMO-123</num><title>New</title></movie>")
+        self.runner.tick()
+        self.runner.tick()
+        self.assertEqual(self.job["phase"], "done")
+        self.assertEqual(self.caption.read_bytes(), self.sub.read_bytes())
+        self.assert_seeds()
+
     def test_recover_between_two_renames(self):
         self.stage()
         real=os.replace

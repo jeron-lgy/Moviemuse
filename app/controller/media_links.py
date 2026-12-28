@@ -99,7 +99,7 @@ class MediaLinks:
             target = Path(name)
             av = card["av"]
             candidates = {}
-            problem = ""
+            problem = (card.get("metadata") or {}).get("conflict", "")
             if card.get("nlink", 1) > 1:
                 s = target.stat()
                 for digest, raw in links[s.st_dev, s.st_ino]:

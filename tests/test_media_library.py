@@ -294,6 +294,35 @@ class LibraryTests(unittest.TestCase):
         with patch("app.controller.media_links.time.time", return_value=time.time()+320):
             self.library.poll()
 
+    def test_late_number_conflict_disarms_auto_and_rechecks_manual_cleanup(self):
+        self.enable()
+        self.assertIn("NFO", self.library.listing()["items"][0]["metadata"]["missing"])
+        approved = self.preview()
+        nfo = self.target.with_suffix(".nfo")
+        nfo.write_text("<movie><num>OTHER-222</num></movie>")
+        self.assertFalse(self.apply(approved)["done"])
+        self.assertTrue(self.target.exists() and self.source.exists() and self.seeds)
+        updated = self.library.listing(True)
+        self.assertEqual(updated["coverage"]["armed"], 0)
+        self.assertIn("OTHER-222", updated["items"][0]["metadata"]["conflict"])
+        self.assertFalse(self.preview()["items"])
+        nfo.unlink()
+        self.target.unlink()
+        self.absent = True
+        self.library.poll()
+        self.later()
+        self.assertTrue(self.source.exists() and self.seeds)
+
+    def test_updated_artwork_does_not_remove_recycle_protection_or_block_playback(self):
+        self.enable()
+        self.target.with_name("poster.jpg").write_bytes(b"\xff\xd8\xffnew")
+        self.target.with_suffix(".nfo").write_text(f"<movie><num>{AV}</num><title>New</title></movie>")
+        updated = self.library.listing(True)
+        self.assertEqual(updated["coverage"]["armed"], 1)
+        self.assertEqual(updated["items"][0]["metadata"]["missing"], ["缩略图", "背景图"])
+        self.assertTrue(self.preview()["items"])
+        self.assertTrue(self.target.exists() and self.source.exists() and self.seeds)
+
     def test_automatic_requires_confirmation_and_two_scheduled_checks(self):
         self.assertFalse(self.library.listing()["automatic"])
         with self.assertRaises(HTTPException):

@@ -25,24 +25,32 @@ class JellyfinPlayback:
         query = {"Ids": expected_id} if expected_id else {"SearchTerm": self.number}
         data = self.client.get("/Items", params={**params, **query, "Limit": 40 if linked else 2}).raise_for_status().json()
         items = data["Items"]
+        if data["TotalRecordCount"] != len(items):
+            raise ValueError("Jellyfin 存在多个匹配条目")
+        if expected_id and not items:
+            # A vanished ID can mean reindexing or a different item at our path.
+            # Never silently bind the latter even if the file size still matches.
+            candidate = self.lookup(linked=True)
+            if candidate and candidate["id"] != expected_id:
+                raise ValueError("Jellyfin 条目身份或路径不一致")
+            return candidate
         if linked and not expected_id:
-            if data["TotalRecordCount"] != len(items):
-                raise ValueError("Jellyfin 存在多个匹配条目")
             if not items:
-                # An imported, translated title need not contain the number.
+                # A translated title may not contain the number. Limit the fallback
+                # to newly added media and require the exact managed file.
                 recent = self.client.get("/Items", params={**params, "SortBy": "DateCreated",
                     "SortOrder": "Descending", "Limit": 100}).raise_for_status().json()
-                items = [i for i in recent["Items"] if i.get("Path") == self.path]
+                items = [i for i in recent["Items"] if i.get("Path") == self.path or
+                         any(s.get("Path") == self.path for s in i.get("MediaSources") or [])]
             else:
-                exact = [i for i in items if i.get("Path") == self.path]
-                if not exact:
+                for other in items:
+                    if other.get("Path") == self.path:
+                        continue
+                    if not other.get("Path") or any(s.get("Path") == self.path for s in other.get("MediaSources") or []):
+                        raise ValueError("Jellyfin 存在多个匹配条目")
+                items = [i for i in items if i["Path"] == self.path]
+                if not items:
                     raise ValueError("Jellyfin 条目身份或路径不一致")
-                if any(not i.get("Path") or (i["Path"] != self.path and any(
-                        s.get("Path") == self.path for s in i.get("MediaSources") or [])) for i in items):
-                    raise ValueError("Jellyfin 存在多个匹配条目")
-                items = exact
-        elif data["TotalRecordCount"] != len(items):
-            raise ValueError("Jellyfin 存在多个匹配条目")
         if not items:
             return None
         if len(items) != 1:

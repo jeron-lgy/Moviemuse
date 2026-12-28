@@ -76,6 +76,14 @@ class PlaybackLookup(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.gate.lookup("one")
 
+    def test_deleted_id_is_not_rebound_to_a_new_item_at_the_same_path(self):
+        self.recent = [self.item]
+        with self.assertRaisesRegex(ValueError, "身份或路径"):
+            self.gate.lookup("previous")
+        self.recent.append(dict(self.item, Id="shadow", Path="/elsewhere"))
+        with self.assertRaisesRegex(ValueError, "多个匹配条目"):
+            self.gate.lookup(linked=True)
+
     def test_discovery_requires_unique_managed_path_and_source(self):
         self.items = [self.item, dict(self.item, Id="two", Path="/another.mp4", MediaSources=[])]
         with self.assertRaises(ValueError):
