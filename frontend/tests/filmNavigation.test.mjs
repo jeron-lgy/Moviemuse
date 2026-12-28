@@ -95,3 +95,13 @@ test('visible quality differences do not veto a reviewed, ranked choice', () => 
   const work = workList({ items: [keep, drop] }, {})[0]
   assert.ok(validPlan(work, { best: 'v', drop: ['d'], priority: { d: '版本优先级' }, labels: { v: '优先', d: '次选' } }))
 })
+
+test('film navigation follows the active edition even if the cached subscription still shows an older job', () => {
+  const current = {...file,current_version:{task:'active'},previous_versions:[{task:'older'}]}
+  const stale = {...item,standard_phase:'done',standard_item_id:'play',standard_task_id:'older'}
+  assert.equal(filmTask(group,[current],[stale]).standard_task_id,'active')
+  assert.ok(filmTask(group,[current],[]).editionOnly)
+  assert.equal(filmTask(group,[{...current,upgrade_task:'future',upgrade_state:'processing'}],[stale]).standard_task_id,'future')
+  assert.equal(filmTask(group,[{...current,blocked:true}],[stale]),null)
+  assert.equal(filmTask(group,[current,{...file,work:'g2'}],[stale]),null)
+})

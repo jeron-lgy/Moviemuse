@@ -106,9 +106,13 @@ class Inventory:
             check(len(ids) == 1 and not card.get("blocked"), "播放关联待核对")
             if not pending:
                 self.client.confirm_playback(next(iter(ids)), target)
-        previous = [dict(id=e.version["id"], hash=e.job["hash"], path=e.version["path"],
-                         subtitle=e.version["metadata"]["retained_subtitle"], source=str(e.source))
-                    for e in playback.previous]
+        previous = []
+        for edition in playback.previous:
+            # Include stable details, not transient qB state, in the confirmation snapshot.
+            info = edition.summary(None)
+            previous.append(dict(id=info["id"], hash=info["hash"], path=edition.version["path"],
+                                 subtitle=edition.version["metadata"]["retained_subtitle"], source=info["source"],
+                                 height=info["height"], codec=info["codec"], at=info["at"]))
         digest, source, work = "", None, None
         if playback.current:
             edition = playback.current

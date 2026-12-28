@@ -60,7 +60,16 @@ export function filmTask(group, rows, items) {
     const play = item.standard_item_id || item.jellyfin_item_id
     return item.standard_phase && play && ids.has(play) && findFilm([group], item.id, play, rows)
   })
-  return matches.length === 1 ? matches[0] : null
+  if (matches.length > 1) return null
+  const bound = rows.filter(f => f.work === group.key && f.ids.length === 1 &&
+    (f.upgrade_task || f.current_version?.task) && findFilm([group], f.av, f.ids[0], rows))
+  if (bound.length !== 1) return matches[0] || null
+  const file = bound[0]
+  if (file.blocked && file.upgrade_state !== 'held') return null
+  const id = file.upgrade_task || file.current_version.task
+  if (matches[0]?.standard_task_id === id) return matches[0]
+  return { id:file.av, standard_phase:file.upgrade_state || 'done', standard_task_id:id,
+    editionOnly:!matches.length, download_message:file.reason }
 }
 
 export function auditMatches(works, items, key) {

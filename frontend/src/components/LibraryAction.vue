@@ -8,12 +8,19 @@
         <p>{{ result.warning || '在回收站查看文件和种子备份。' }}</p>
       </template>
       <template v-else-if="review">
+        <h3>本次回收及关联操作</h3>
         <div class="totals">
           <span v-for="(title,k) in labels" :key="k">{{ title }} <strong>{{ totals[k] }}</strong></span>
         </div>
-        <p v-if="hidden" class="amber">已选范围内有 {{ hidden }} 部不在当前筛选结果中，请核对下方清单。</p>
         <p>涉及文件 {{ size(totals.bytes) }}，移入回收站不会立即释放空间。保护期至少 7 天。</p>
-        <p v-if="mode==='duplicates'">保留 {{ groups.reduce((s,g)=>s+g.files.length,0)-review.items.length }} 版 · 仅回收列出的版本及配套文件，保留种子和订阅。</p>
+        <div v-if="review.items.length" class="retained">
+          <strong>仍会保留</strong>
+          <span v-if="mode==='duplicates'">{{ groups.reduce((s,g)=>s+g.files.length,0)-review.items.length }} 版、种子和订阅。仅回收列出的版本及配套文件。</span>
+          <span v-else-if="mode==='playback'">独立原片、工作副本、种子和订阅。</span>
+          <span v-else-if="mode==='source'">播放版、播放字幕和订阅。</span>
+          <span v-else>清单外的文件和种子。整部清理包含已选影片的全部在库版本。</span>
+          <span v-if="historyCount">另保留 {{ historyCount }} 版洗版备份、旧字幕和历史种子。展开影片查看明细。</span>
+        </div>
         <template v-if="mode==='duplicates'">
           <p v-if="distinctCount" class="amber">{{ distinctCount }} 份未确认内容相同。不同版本的画面、时长和字幕可能不同。</p>
           <template v-if="subtitleCount">
@@ -25,7 +32,7 @@
             <p v-if="subtitleStats.archive" class="amber">不适合直接挂载的字幕会放到保留版旁的 .moviemuse-subtitles 目录。展开影片查看路径。</p>
           </template>
         </template>
-        <p v-if="hidden" class="warn">当前选择包含 {{ hidden }} 部筛选外的影片。请核对下方清单。</p>
+        <p v-if="hidden" class="warn">已选范围内有 {{ hidden }} 部不在当前筛选结果中，请核对下方清单。</p>
       </template>
       <template v-else>
         <p>已选 {{ groups.length }} 部<span v-if="hidden">，含 {{ hidden }} 部不在当前筛选内</span>。{{ mode==='subtitle'?'选择要生成字幕的具体文件。':mode==='block'?'按番号阻止后续下载，保留现有文件与种子。':'' }}</p>
@@ -57,6 +64,7 @@
       <template v-if="review && !result">
         <details v-for="i in review.items" :key="i.path" class="record">
           <summary>{{ i.av || filename(i.path) }} · {{ i.files.length }} 个文件 {{ i.hash?'· 移除种子':'' }} {{ i.unsubscribe?'· 取消订阅':'' }} {{ i.block?'· 不再下载':'' }}
+            <span v-if="i.previous_versions?.length" class="green">保留 {{ i.previous_versions.length }} 个历史版本</span>
             <template v-if="mode==='duplicates'">
               <span class="muted">{{ i.selection_reason || '手动标记' }} · 保留字幕 {{ i.subtitles?.length || 0 }} 份</span>
               <span v-if="!i.identical && kept[i.path]?.difference" class="amber">{{ kept[i.path].difference }}</span>
@@ -65,6 +73,7 @@
             </template>
           </summary>
           <p v-if="i.hash">先备份再移除 qB 种子 · {{ i.hash }}</p>
+          <LibraryHistory :versions="i.previous_versions"/>
           <p v-for="op in i.subtitles" :key="op.source" class="green">{{ actions[op.action] }} · {{ filename(op.source) }} → {{ op.target }}</p>
           <p v-for="f in i.files" :key="f.path">{{ f.role }} · {{ size(f.size) }} {{ f.links>1?'· 硬链接':'' }} · {{ f.path }}</p>
         </details>
@@ -82,6 +91,7 @@
 import { ref,computed,onMounted,watch } from 'vue'
 import { X } from '@lucide/vue'
 import { BaseButton } from './ui'
+import LibraryHistory from './LibraryHistory.vue'
 import { postJson } from '../lib/api'
 import { subtitleLink } from '../lib/taskLinks.mjs'
 import { modes,modeHelp,targets,tally,size,filename,versionDifference } from '../lib/library.mjs'
@@ -100,6 +110,7 @@ const ready=computed(()=>{
   return editable.value?rows.value.filter(f=>keys.has(f.key)):rows.value
 })
 const totals=computed(()=>tally(review.value.items))
+const historyCount=computed(()=>review.value.items.reduce((n,i)=>n+(i.previous_versions?.length||0),0))
 const distinctCount=computed(()=>review.value.items.filter(i=>!i.identical).length)
 const actions={attach:'另存到播放版',reuse:'复用已有字幕',archive:'单独归档'}
 const subtitleStats=computed(()=>{
@@ -158,6 +169,8 @@ async function proceed(){
 }
 </script>
 <style scoped>
+.retained{display:flex;flex-wrap:wrap;gap:4px 12px;padding:12px 14px;margin:12px 0;background:var(--mm-success-soft);border:1px solid var(--mm-success-border);border-radius:var(--mm-radius-md);font-size:14px}
+.retained strong{color:var(--mm-success)}
 .subtitle-summary{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;padding:12px 14px;border:1px solid var(--mm-border);border-radius:var(--mm-radius-md);background:var(--mm-card-bg)}
 .choices,.totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:8px;margin:14px 0}
 .choices label,.totals span{padding:10px;border-radius:10px;border:1px solid var(--mm-border);display:flex;align-items:center;gap:6px}

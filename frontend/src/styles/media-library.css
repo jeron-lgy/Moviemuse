@@ -79,6 +79,10 @@
 .media-hub .record {padding:14px 4px;border-bottom:1px solid var(--mm-border);overflow-wrap:anywhere}
 .media-hub .record summary {cursor:pointer;font-weight:600}
 .media-hub .record p {margin:6px 0}
+.media-hub .record p.current-edition {color:var(--mm-text);font-size:14px;margin:12px 0}
+.media-hub .record details {margin-top:8px;font-size:14px}
+.media-hub .hub-records .record>.grow {flex-basis:260px}
+.media-hub .record p.warn {color:var(--mm-danger)}
 .media-hub .library-dialog {border:1px solid var(--mm-border);border-radius:var(--mm-radius-lg);background:var(--mm-card-bg);color:var(--mm-text);padding:0;max-width:none;margin:auto;width:min(760px,95vw);max-height:90dvh;box-shadow:var(--mm-menu-shadow)}
 .media-hub .library-dialog[open] {display:flex;flex-direction:column}
 .media-hub .library-dialog::backdrop {background:var(--mm-overlay-bg)}

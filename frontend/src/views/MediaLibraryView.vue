@@ -118,7 +118,7 @@
               </div>
               <div class="tools tile-status">
                 <strong :class="g.attention?'warn':g.duplicate?'amber':'green'">{{ decisions[g.key]?.length?'待回收 '+decisions[g.key].length+' 版':advice[g.key]?.review?'建议核对':g.status }}</strong>
-                <span v-if="!g.pending">{{ size(g.bytes) }}</span>
+                <span v-if="!g.pending">{{ g.cover.previous_versions?.length?'历史 '+g.cover.previous_versions.length+' 版 · ':'' }}{{ size(g.bytes) }}</span>
               </div>
             </template>
           </SubscriptionMovieCard>
@@ -128,22 +128,41 @@
       </div>
     </template>
     <div v-else class="hub-records">
-      <p class="muted" v-if="tab==='trash'">回收不会立即释放空间。满 7 天后可手动彻底删除。恢复种子后保持停止。</p>
+      <p class="muted" v-if="tab==='trash'">回收不会立即释放空间。满 7 天后可手动彻底删除。含种子的恢复会自动校验，完成后保持停止。</p>
       <p class="muted" v-if="tab==='blocks'">已按番号限制新订阅、自动下载与洗版。解除限制不会立即发起下载。</p>
       <article v-for="(r,i) in visible" :key="r.key||i" class="record tools">
         <div class="grow">
           <strong>{{ tab==='events'?(events[r.action]||r.action)+' · '+(prefs[r.label]||r.label):r.av||r.path }}</strong>
           <p>{{ date(r.at||r.created) }} {{ r.automatic?'· Jellyfin 自动回收':'' }} {{ r.seed||r.hash?'· 涉及种子':'' }}</p>
-          <p v-if="r.path">{{ r.path }}</p>
+          <p v-if="r.verification" role="status">
+            <strong :class="r.verification.phase==='verified'?'green':r.verification.running?'':'amber'">{{ r.verification.message }}</strong>
+            <span v-if="r.verification.running"> · 可以离开页面</span>
+            <span v-else-if="r.state==='verifying'"> · 已保留文件和种子备份</span>
+          </p>
+          <p v-else-if="tab==='events' && r.action==='restored' && r.seed">旧记录未保存校验结果。如仍显示 0%，请在 qB 核对原路径和种子。</p>
+          <details v-if="r.verification && r.path">
+            <summary>原位置与种子</summary>
+            <p>{{ r.path }}</p><p v-if="r.hash">qB · {{ r.hash }}</p>
+          </details>
+          <p v-else-if="r.path">{{ r.path }}</p>
+          <LibraryHistory :versions="r.previous_versions"/>
           <template v-if="tab==='trash'">
-            <p>{{ r.state==='recycled'?date(r.purge_at)+' 后可彻底删除':'操作未完成，请复核' }} {{ r.missing?'· 外部已移除播放版':'' }}</p>
+            <p v-if="!r.verification">{{ r.state==='recycled'?date(r.purge_at)+' 后可彻底删除':'操作未完成，请复核' }} {{ r.missing?'· 外部已移除播放版':'' }}</p>
             <details><summary>{{ r.files.length }} 个文件</summary><p v-for="f in r.files" :key="f.path">{{ f.role }} · {{ size(f.size) }} · {{ f.path }}</p></details>
             <details v-if="r.subtitles?.length"><summary>字幕保留清单 · {{ r.subtitles.length }} 份</summary><p v-for="op in r.subtitles" :key="op.source">{{ op.source }} → {{ op.target }}</p></details>
           </template>
         </div>
         <template v-if="tab==='trash'">
-          <BaseButton v-if="r.state!=='purging'" :disabled="!!busy" @click="manage('restore',r,r.subtitles?.length?'按原路径恢复文件并撤回本次新增且未修改的字幕副本？已有和编辑过的字幕会保留。':'按原路径恢复文件、订阅和种子？')">恢复</BaseButton>
-          <BaseButton variant="danger" :disabled="!!busy || !['recycled','purging'].includes(r.state) || now<r.purge_at" @click="manage('purge',r,'彻底删除回收文件和种子备份？此操作无法撤销。')">彻底删除</BaseButton>
+          <template v-if="r.state==='verifying'">
+            <BaseButton v-if="r.verification?.retry" :disabled="!!busy" @click="manage('recheck',r)">
+              {{ r.verification.phase==='failed'?'重新校验':'重新核对' }}
+            </BaseButton>
+            <span v-else-if="r.verification?.running" class="chip">{{ r.verification.phase==='waiting'?'等待 qB':r.verification.phase==='checking'?'校验中':'待校验' }}</span>
+          </template>
+          <template v-else>
+            <BaseButton v-if="r.state!=='purging'" :disabled="!!busy" @click="manage('restore',r,restorePrompt(r))">恢复</BaseButton>
+            <BaseButton variant="danger" :disabled="!!busy || !['recycled','purging'].includes(r.state) || now<r.purge_at" @click="manage('purge',r,'彻底删除回收文件和种子备份？此操作无法撤销。')">彻底删除</BaseButton>
+          </template>
         </template>
         <BaseButton v-if="tab==='blocks'" @click="manage('unblock',r,'解除下载限制？')">解除限制</BaseButton>
       </article>
@@ -184,22 +203,48 @@
             {{ detailTask.standard_phase==='held' ? detailTask.download_message : detailTask.presentation?.note }}
           </p>
           <section v-for="f in detail.files" :key="f.key" class="record">
-            <strong>{{ filename(f.path) }} · {{ size(f.size) }}</strong><p>{{ f.path }}</p>
+            <strong>{{ filename(f.path) }} · {{ size(f.size) }}</strong>
+            <p v-if="f.upgrade_state==='switching'">正在核对新版与订阅记录，确认前暂停清理。</p>
+            <p v-else-if="f.upgrade_state==='processing'">新版处理中，当前版仍可播放。</p>
+            <p v-if="f.recovering"><button class="review-link" @click="showRecovery(f)">查看种子恢复进度</button></p>
             <p>{{ features(f).join(' · ') }}</p>
             <p v-if="f.metadata?.conflict" class="warn">{{ f.metadata.conflict }}，请核对影片归属。</p>
             <p v-else-if="f.metadata?.missing?.length" class="muted">资料待补 · {{ f.metadata.missing.join('、') }}，不影响视频处理</p>
-            <p v-if="f.binding">{{ f.binding }} · {{ f.reason || '已关联' }}</p>
-            <p v-if="f.original">独立原片 · {{ f.original }}</p>
-            <p v-if="f.history && f.history!==f.original">历史输入（仅供核对） · {{ f.history }}</p>
-            <p v-if="f.hash">qB · {{ f.hash }}</p>
-            <p v-if="f.sha256">SHA-256 · {{ f.sha256 }}</p>
+            <details v-if="f.ids.length && f.metadata?.title && f.metadata.title!==f.name">
+              <summary>本地资料与 Jellyfin 标题不同</summary>
+              <p>本地 NFO · {{ f.metadata.title }}</p>
+              <p>Jellyfin · {{ f.name }}</p>
+              <p>译名或手工修改可能不同。若已更正资料但标题仍旧，可在 Jellyfin 单独刷新本片元数据。</p>
+            </details>
+            <p v-if="f.blocked && f.reason" class="warn">{{ f.reason }}</p>
+            <p v-else-if="f.current_version" class="current-edition"><strong>当前来源</strong> · {{ [editionName(f.current_version),seedLabel(f.current_version.seed_state)].filter(Boolean).join(' · ') }}
+              <span v-if="f.reason"> · {{ f.reason }}</span>
+            </p>
+            <p v-else-if="f.binding">{{ f.binding }} · {{ f.reason || '已关联' }}</p>
+            <LibraryHistory :versions="f.previous_versions" @task="navigate(taskLink({standard_task_id:$event}))"/>
+            <details v-if="f.current_version" class="source-info">
+              <summary>当前版路径与任务</summary>
+              <p>播放版 · {{ f.path }}</p>
+              <p>{{ f.original?'独立原片':'记录的原片' }} · {{ f.original || f.current_version.source }}</p>
+              <p>qB · {{ f.current_version.hash }}</p>
+              <p v-if="f.current_version.task">任务 · {{ f.current_version.task }}</p>
+              <p v-if="f.history && f.history!==f.original">历史输入（仅供核对） · {{ f.history }}</p>
+              <p v-if="f.sha256">SHA-256 · {{ f.sha256 }}</p>
+            </details>
+            <template v-else>
+              <p>{{ f.path }}</p>
+              <p v-if="f.original">独立原片 · {{ f.original }}</p>
+              <p v-if="f.history && f.history!==f.original">历史输入（仅供核对） · {{ f.history }}</p>
+              <p v-if="f.hash">qB · {{ f.hash }}</p>
+              <p v-if="f.sha256">SHA-256 · {{ f.sha256 }}</p>
+            </template>
             <p v-for="p in f.links" :key="p">同一文件 · {{ p }}</p>
             <BaseButton v-if="f.pending" @click="manage('dismiss',f,'忽略此次记录，保留原片和种子？')">忽略并保留</BaseButton>
           </section>
         </main>
         <footer>
           <BaseButton v-if="data.resident && detail.cover.av" @click="openMaintenance(detail.cover.av)">核对播放关联</BaseButton>
-          <BaseButton v-if="detailTask || (detail.files.some(f=>f.subscribed) && detail.cover.av)" @click="navigate({path:'/subscriptions', query:{q:detailTask?.id || detail.cover.av}})">查看订阅</BaseButton>
+          <BaseButton v-if="(detailTask && !detailTask.editionOnly) || (detail.files.some(f=>f.subscribed) && detail.cover.av)" @click="navigate({path:'/subscriptions', query:{q:detailTask?.id || detail.cover.av}})">查看订阅</BaseButton>
           <BaseButton v-if="detail.duplicate" @click="showVersions(detail)">版本对比</BaseButton>
           <BaseButton variant="primary" @click="toggle(detail);detailBox.close()">{{ chosen.has(detail.key)?'取消选择':'选择影片' }}</BaseButton>
         </footer>
@@ -221,10 +266,11 @@ import { Settings2, RefreshCw, ScanSearch, Archive, ChevronDown, ChevronLeft, Ch
 import { BaseButton, PageHeader, NoticeBanner } from '../components/ui'
 import SubscriptionMovieCard from '../components/SubscriptionMovieCard.vue'
 import LibraryAction from '../components/LibraryAction.vue'
+import LibraryHistory from '../components/LibraryHistory.vue'
 import LibraryFolders from '../components/LibraryFolders.vue'
 import LibrarySettings from '../components/LibrarySettings.vue'
 import LibraryVersions from '../components/LibraryVersions.vue'
-import { prefs,kinds,events,size,date,filename,features,workList,byStatus,validPlan,targets } from '../lib/library.mjs'
+import { prefs,kinds,events,size,date,filename,features,editionName,seedLabel,restorePrompt,workList,byStatus,validPlan,targets } from '../lib/library.mjs'
 import { api,postJson } from '../lib/api'
 const MaintenanceReview=defineAsyncComponent(()=>import('../components/MaintenanceReview.vue'))
 const route=useRoute(), router=useRouter()
@@ -381,6 +427,11 @@ function coverUrl(g){
   return '/api/library/cover/'+g.cover.key+(tag?'?v='+encodeURIComponent(tag):'')
 }
 function openDetails(g){detail.value=g;detailBox.value.showModal()}
+function showRecovery(file){
+  detailBox.value.close()
+  tab.value='trash'
+  nextTick(()=>{recordQuery.value=file.av})
+}
 function openMaintenance(av,tier=''){
   detailBox.value?.close()
   initialTier.value=tier
@@ -439,15 +490,39 @@ function remember(g){
   })
 }
 function manage(op,row,message){
-  if(!confirm(message+'\n'+(row.path||row.av)))return
+  if(op!=='recheck' && !confirm(message+'\n'+(row.path||row.av)))return
   return run('正在核实记录…',async()=>{
     const r=await postJson('/api/library/manage',{action:op,key:row.key||row.av,origin:row.origin,confirm:true})
     detailBox.value?.close()
     await load(false)
-    notice.value=r.warning||'操作完成'
+    notice.value=[r.verification?.running?'已还原文件，校验将自动继续':r.verification?.message,r.warning].filter(Boolean).join(' · ') || '操作完成'
   })
 }
-let timer,clock,disposed=false
+let timer,clock,recoveryTimer,disposed=false
+function pollRecovery(){
+  clearTimeout(recoveryTimer)
+  if(disposed || !data.value.trash.some(r=>r.verification?.running))return
+  recoveryTimer=setTimeout(async()=>{
+    if(busy.value || action.value)return pollRecovery()
+    const prior=data.value.trash
+    try{
+      const updates=await api('/api/library/recoveries')
+      if(disposed || prior!==data.value.trash || busy.value)return
+      const settled=prior.filter(r=>r.verification?.running && !updates[r.key])
+      if(settled.length){
+        await load(false,true)
+        if(tab.value==='trash'){
+          const verified=settled.filter(r=>!data.value.trash.some(t=>t.key===r.key))
+          if(verified.length)notice.value=verified.length+' 颗种子已校验并保持停止，可在操作记录查看'
+        }
+      }else{
+        data.value={...data.value,trash:prior.map(r=>updates[r.key]?{...r,verification:updates[r.key]}:r)}
+        if(tab.value==='trash' && prior.some(r=>r.verification?.running && !updates[r.key]?.running))notice.value=''
+      }
+    }catch(e){if(!disposed)failure.value='暂时无法读取校验进度，稍后自动重试。'}
+    finally{pollRecovery()}
+  },4000)
+}
 function poll(){
   clearTimeout(timer)
   if(!running.value||disposed)return
@@ -460,14 +535,17 @@ function poll(){
     poll()
   },2800)
 }
-async function load(refresh){
+async function load(refresh,background=false){
   const prior=new Map(works.value.map(g=>[g.key,g]))
   const [s,d]=await Promise.all([api('/api/scan?compact=true'),api('/api/library'+(refresh?'?refresh=true':''))])
   scan.value=s
   data.value=d
   const current=new Map(works.value.map(g=>[g.key,g]))
-  for(const key of Object.keys(advice.value))delete decisions.value[key]
-  advice.value={}
+  for(const key of Object.keys(advice.value)){
+    if(background && current.has(key) && prior.get(key)?.version===current.get(key).version)continue
+    delete decisions.value[key]
+    delete advice.value[key]
+  }
   let removed=0
   for(const key of chosen.value){
     if(!current.has(key)||prior.get(key)?.version!==current.get(key).version||prior.get(key)?.remembered!==current.get(key).remembered){
@@ -477,6 +555,7 @@ async function load(refresh){
   if(removed)notice.value=removed+' 部影片发生变化，已取消对应选择。'
   ready.value=true
   poll()
+  pollRecovery()
 }
 function refresh(force=false){
   if(force && auditActive.value)audits.refetch()
@@ -527,7 +606,7 @@ onMounted(async()=>{
     }finally{sessionStorage.removeItem('reviewPaths')}
   }
 })
-onBeforeUnmount(()=>{disposed=true;clearTimeout(timer);clearInterval(clock)})
+onBeforeUnmount(()=>{disposed=true;clearTimeout(timer);clearTimeout(recoveryTimer);clearInterval(clock)})
 </script>
 
 <style src="../styles/media-library.css"></style>

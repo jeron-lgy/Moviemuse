@@ -12,6 +12,29 @@ export const size = n => n >= 2**30 ? (n/2**30).toFixed(2)+' GiB' : n >= 2**20 ?
 export const date = n => n ? new Date(n*1000).toLocaleString('zh-CN',{hour12:false}) : '暂无记录'
 export const filename = p => p.split(/[\\/]/).pop()
 export const dir = p => p.slice(0,p.length-filename(p).length-1)
+export function editionName(v) {
+  const resolution = v.height >= 2100 ? '4K' : v.height ? v.height+'p' : ''
+  return [resolution, v.codec?.toUpperCase()].filter(Boolean).join(' · ')
+}
+
+export function seedLabel(state) {
+  if (['uploading','forcedUP'].includes(state)) return '做种中'
+  if (state==='stalledUP') return '做种待连接'
+  if (state==='queuedUP') return '做种排队中'
+  if (/^(paused|stopped)/.test(state)) return '已停止'
+  if (/^checking/.test(state)) return '校验中'
+  return ({missing:'未找到种子',changed:'保存位置有变化',unknown:'暂无法读取',error:'任务异常',
+    missingFiles:'文件缺失',downloading:'下载中'})[state] || '状态待核对'
+}
+
+export function restorePrompt(row) {
+  const parts = ['按原路径恢复文件'+(row.unsubscribe?'和订阅':'')+'？']
+  if(row.hash) parts.push('恢复种子并校验已有数据，保持停止，不自动下载或做种。')
+  if(row.block) parts.push('撤销本次设置的下载限制。')
+  if(row.subtitles?.length) parts.push('撤回本次新增且未修改的字幕副本，已有和编辑过的字幕会保留。')
+  return parts.join('\n')
+}
+
 export function features(f) {
   return [...new Set([f.codec?.toUpperCase(), f.resolution, f.subtitle, f.standard && '标准库', f.seeding && 'qB 做种',
     f.busy && '任务占用', f.nlink>1 && '硬链接', f.favorite && '收藏', f.watched && '已看', f.playProgress && '有续播进度', ...(f.roles || [])].filter(Boolean))]
@@ -39,8 +62,13 @@ export function workList(data, scan) {
     g.empty=!g.pending && g.files.some(f=>!f.size)
     g.attention=g.pending || g.conflict || g.empty
     g.status=g.pending?'播放版已移除':g.empty?'空文件':g.conflict?'关联待核对':g.remembered?'已保留多版':g.duplicate?'重复版本':first.ids.length?'已入库':'本地文件'
+    if(!g.attention && !g.remembered && !g.duplicate){
+      if(first.upgrade_state==='processing')g.status='旧版可播 · 正在洗版'
+      if(first.upgrade_state==='switching')g.status='正在确认新版'
+    }
     g.changed=g.files.some(f=>changed.has(f.path))
-    g.text=[g.code,g.title,...g.files.flatMap(f=>[f.name,f.path,f.av,f.original,f.history,...f.links])].join(' ').toLowerCase()
+    g.text=[g.code,g.title,...g.files.flatMap(f=>[f.name,f.path,f.av,f.original,f.history,f.hash,
+      ...(f.previous_versions||[]).flatMap(v=>[v.path,v.source,v.hash]),...f.links])].join(' ').toLowerCase()
     return g
   })
 }
@@ -50,6 +78,7 @@ export function byStatus(g, filter) {
   if(filter==='local') return !g.pending && !g.files.some(f=>f.ids.length)
   if(filter==='unseen') return g.files.some(f=>f.ids.length && !f.watched)
   if(filter==='hardlink') return g.files.some(f=>f.nlink>1)
+  if(filter==='history')return g.files.some(f=>f.history || f.previous_versions?.length)
   if(filter==='nosub') return g.files.some(f=>!f.subtitle)
   return !!g[filter] || g.files.some(f=>!!f[filter])
 }

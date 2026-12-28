@@ -164,7 +164,7 @@ class Organization:
             for event in row.get("events") or [dict(state=row["state"], at=row["created"])]:
                 events.append(dict(action=event["state"], at=event["at"], label=row["av"] or row["path"],
                                    path=row["path"], count=len(row["files"]), automatic=row.get("automatic", False),
-                                   seed=bool(row["seed"]), mode=row["mode"],
+                                   seed=bool(row["seed"]), hash=(row["seed"] or {}).get("hash"), mode=row["mode"],
                                    previous_versions=row.get("previous_versions", []),
                                    verification=progress(row) if event["state"] == "restored" else None))
         return dict(preference=self.state.get("preference", "subtitle"),
