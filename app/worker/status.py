@@ -105,7 +105,11 @@ def build_activity_items(subtitle_jobs: list[SubtitleJob], transcode_items_raw: 
             "stage": raw.get("message") or raw.get("status") or "",
         })
         item = transcode_items[-1]
-        if recheck:
+        if recheck and raw.get("publication_archived") is True:
+            message = "已忽略这条历史提醒，原始回执仍保留"
+            item.update(status="archived", status_label="核对已归档", stage=message, message=message,
+                        error="", retry_hint="可在控制端的历史成品核对中撤销归档。")
+        elif recheck:
             # Only a durable success whose current identity needs verification.
             # Keep the protocol status unchanged for the controller.
             message = "转码曾完成，当前成品与原发布记录尚未核对"
@@ -193,6 +197,7 @@ def worker_console_payload(service: SubtitleService) -> dict[str, Any]:
             "running": sum(1 for item in activities if item["status"] in {"running", "translating", "cancelling"}),
             "waiting": sum(1 for item in activities if item["status"] in waiting_states),
             "unconfirmed": sum(1 for item in activities if item["status"] == "unconfirmed"),
+            "archived": sum(1 for item in activities if item["status"] == "archived"),
             "completed_today": sum(1 for item in activities if item["status"] in completed_states and float(item.get("finished_at") or 0) >= now - 86400),
             "failed_today": sum(1 for item in activities if item["status"] in failed_states and float(item.get("finished_at") or item.get("updated_at") or 0) >= now - 86400),
             "active": sum(1 for item in activities if item["status"] in active_states),
@@ -257,8 +262,12 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
     config = load_compute_config(data_dir)
     compute_settings = compute_settings_payload(service.settings, config)
     jobs = [job_payload(job) for job in service.list_jobs()]
-    active_jobs = [job for job in jobs if job.get("status") in {"queued", "running", "translating"}]
+    active_jobs = [job for job in jobs if job.get("status") in {
+        "queued", "running", "waiting", "translation_queued", "translating", "cancelling"}]
     inventory = transcode_inventory()
+    # Compute this over the entire inventory before trimming the display sample.
+    pending = sum(j.get("publication_recheck") is True and not j.get("publication_archived")
+                  for j in inventory["jobs"])
     inventory["items"] = inventory.pop("jobs")[:10]
     gpus = gpu_summary()
     safe_limits = worker_safe_concurrency_limits(gpus)
@@ -309,6 +318,8 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
             "items": jobs[:10],
         },
         "transcode_jobs": inventory,
+        "publication_pending": pending,
+        "history_review": history_review.activity(),
         "path_map": service.settings.path_map,
         "updated_at": time.time(),
     }

@@ -21,6 +21,14 @@ class WorkerActivities(unittest.TestCase):
         self.assertEqual(self.moved["status"], "failed")
         self.assertEqual(self.moved["error"], "unconfirmed")
 
+    def test_archived_warning_neither_running_failed_nor_confirmed(self):
+        archived = dict(self.moved, publication_archived=True)
+        row, = status.build_activity_items([], [archived])
+        self.assertEqual(row["status"], "archived")
+        self.assertEqual(row["error"], "")
+        self.assertEqual(archived["status"], "failed")
+        self.assertTrue(archived["publication_recheck"])
+
     def test_inspection_only_when_job_matches(self):
         inspect = dict(job_id="3", mode="sample", started_at=101, progress=.67, decoder="nvdec")
         self.assertEqual(len(status.build_activity_items([], [self.done], inspect)), 1)

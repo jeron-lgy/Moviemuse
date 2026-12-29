@@ -38,7 +38,7 @@ def register_worker_routes(app: FastAPI, get_subtitle_service: Callable[[], Subt
     def api_history_review(payload: dict[str, Any]) -> dict[str, Any]:
         if not compute_node_only():
             raise HTTPException(404, "请通过原算力端核对")
-        return history_review.request(payload)
+        return history_review.request(payload, get_subtitle_service=get_subtitle_service)
 
     @app.get("/api/worker/discovery")
     def api_worker_discovery() -> dict[str, Any]:

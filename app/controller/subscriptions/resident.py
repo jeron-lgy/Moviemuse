@@ -38,6 +38,13 @@ def automatic():
     return enabled() and (root() / "automatic").is_file()
 
 
+def automatic_history_review():
+    """Independent of download scheduling and of the work-copy retention policy."""
+    return (production() and os.getenv("MOVIEMUSE_SAFE_MODE") != "1"
+            and os.getenv("MOVIEMUSE_ACCEPTANCE") != "1"
+            and os.getenv("MOVIEMUSE_AUTO_HISTORY_REVIEW", "1") == "1")
+
+
 def write(path, value):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_name("." + uuid4().hex)

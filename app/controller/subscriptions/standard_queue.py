@@ -37,6 +37,7 @@ class StandardQueue:
         self.watch_minute = ""
         self.check_deletions = None
         self.started = time.time()
+        self.next_history_review = self.started + 60
         self.last_error = ""
         self.lock = threading.Lock()
         self.draining = False
@@ -237,6 +238,13 @@ class StandardQueue:
         active = resident.active()
         if not accepting:
             self.maintenance.tick(now, active)
+            if (now >= self.next_history_review and not self.draining and not self.reload_pending
+                    and resident.automatic_history_review()
+                    and all(j["phase"] in ("held", "downloading", "metadata") for j in active)):
+                from ..postprocessing.history_review import idle_review
+                self.next_history_review = now + 300
+                self.run("history_review", idle_review, self.services.postprocess(), self.compute,
+                         os.getenv("MOVIEMUSE_WORKER_ID", "").strip())
         pause_links = indexing_pause(active, now)
         processing = [j["task"] for j in active if j["phase"] == "processing" and j.get("task")]
         states = self.services.postprocess().task_statuses(processing) if processing else {}

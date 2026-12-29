@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path, PureWindowsPath
@@ -13,6 +14,7 @@ from ...shared.compute_protocol import VERSION, negotiate
 from ...shared.sqlite_snapshots import generations
 from ..path_mapping import rewrite_backend_path_to_console
 from ..subscriptions.subscription_review import fingerprint
+from .publication_policy import retirement_reason
 
 ENDPOINT = "/api/transcode/history-review"
 
@@ -49,9 +51,9 @@ def _clues(path, row, versions, device, task):
     if not task and _backup_match(path, row, device):
         hints.append("控制端快照有同一转码回执，未重建任务")
     for version in versions:
-        label = {"active": "仍登记为有效版本", "superseded": "已有历史版本"}.get(version["status"], "版本记录")
+        label = {"active": "仍登记为有效版本", "superseded": "已有历史版本", "trashed": "原版本已回收"}.get(version["status"], "版本记录")
         hints.append(f"{label} · {version['path']}")
-    if row["result"] in {"missing", "offline", "mapping", "changed"}:
+    if row.get("source_result", row["result"]) in {"missing", "offline", "mapping", "changed"}:
         mapped = rewrite_backend_path_to_console(row["output_path"])
         for source in {mapped, *(v["path"] for v in versions)}:
             targets = _read(folder / "movie_dedupe.sqlite3",
@@ -93,53 +95,130 @@ def _binding(row, device, task, versions):
     return "task" if task else "version" if versions else "independent"
 
 
-def describe(post, plan):
+def describe(post, plan, *, hints=True):
     rows, device = plan["rows"], plan["worker_id"]
-    tasks = post.tasks_by_id([r["task_id"] for r in rows])
-    editions, _ = post.library_lineage(r["av_id"] for r in rows if r["av_id"])
+    editions, _ = post.library_lineage([r["av_id"] for r in rows if r["av_id"]], include_trashed=True)
+    task_ids = {r["task_id"] for r in rows}
+    task_ids.update(v["metadata"]["task_id"] for v in editions
+                    if v["metadata"].get("activated_by") == "standard_upgrade" and v["metadata"].get("task_id"))
+    tasks = post.tasks_by_id(list(task_ids))
     evidence = []
     for row in rows:
         task = tasks.get(row["task_id"])
         version_id = ((task or {}).get("data") or {}).get("version_id")
-        versions = [v for v in editions if row["av_id"] == v["av_id"] and
-                    (v["metadata"].get("task_id") == row["task_id"] or v["id"] == version_id)]
+        related = [v for v in editions if row["av_id"] == v["av_id"]]
+        versions = [v for v in related if v["metadata"].get("task_id") == row["task_id"] or v["id"] == version_id]
         link = _binding(row, device, task, versions)
-        row.update(link=link, hints=_clues(post.db_file, row, versions, device, task),
-                   eligible=row["result"] == "ready" and link not in ("conflict", "active_task"))
-        evidence.append((row["job_id"], link, row["eligible"], (task or {}).get("updated_at"),
-                         [(v["id"], v["path"], v["status"]) for v in versions]))
+        safe = link not in ("conflict", "active_task")
+        missing = row.get("source_result", row["result"]) == "missing"
+        path = rewrite_backend_path_to_console(row["output_path"]) if missing else None
+        active_missing = missing and any(v["status"] == "active" and v["path"] == path for v in related)
+        row.update(link=link, active_missing=active_missing,
+                   hints=_clues(post.db_file, row, versions, device, task) if hints else [],
+                   eligible=(row["result"] == "ready" and safe and not row.get("archived")
+                             and not (row.get("work_copy") and (plan["paused"] or plan.get("automatic")))),
+                   archivable=bool(row.get("archivable") and safe and not row.get("archived")))
+        if row.get("previous_mismatch"):
+            row["hints"].append("上次内容与原回执不符，请人工核对。后台不会重复读取同一文件。")
+        if row.get("deferred"):
+            row["hints"].append("上次核对未完成，后台暂缓重试。仍可手动核对。")
+        if row.get("work_copy"):
+            row["hints"].append("工作副本需沿用独立交接流程，不能忽略提醒。")
+        row["retirement"] = retirement_reason(row, device, task, versions, related, tasks)
+        evidence.append((row["job_id"], row["result"], link, row["eligible"], row["archivable"],
+                         row["active_missing"], row["retirement"], (task or {}).get("updated_at"),
+                         [(v["id"], v["path"], v["status"]) for v in sorted(related, key=lambda v: v["id"])]))
     plan["approval"] = fingerprint([device, plan["token"], evidence])
     return plan
+
+
+def _call(compute, device, operation, token=None, **values):
+    result = compute.post(ENDPOINT, dict(protocol_version=VERSION, worker_id=device, action=operation,
+                                       token=token, **values), timeout=75)
+    if (result.get("protocol_version") != VERSION or result.get("worker_id") != device
+            or not result.get("token") or operation != "preview" and result["token"] != token):
+        raise HTTPException(409, "算力端或核对范围已变化")
+    return result
 
 
 def request(post, compute, payload):
     action = payload.get("action")
     device = payload.get("worker_id")
-    if (action not in ("preview", "status", "start", "cancel") or not compute.backend_url()
+    token = payload.get("token")
+    if (action not in ("preview", "status", "start", "cancel", "archive", "restore") or not compute.backend_url()
             or not isinstance(device, str) or not device):
         raise HTTPException(400, "请在原 Windows 算力端在线时核对")
-    if action in ("preview", "start"):
-        node = compute.status()
-        negotiate(node, "history_review")
-        if not node.get("online") or node.get("worker_id") != device or "history_review" not in node.get("capabilities", []):
-            raise HTTPException(409, "算力端离线、设备已变化或版本不支持")
-        if action == "start" and (payload.get("confirmed") is not True or node.get("compute_enabled") is not True):
-            raise HTTPException(409, "请恢复算力并确认核对范围")
-
-    def call(operation, **values):
-        result = compute.post(ENDPOINT, dict(protocol_version=VERSION, worker_id=device, action=operation,
-                                           token=payload.get("token"), **values), timeout=75)
-        if (result.get("protocol_version") != VERSION or result.get("worker_id") != device
-                or not result.get("token") or operation != "preview" and result["token"] != payload.get("token")):
-            raise HTTPException(409, "算力端或核对范围已变化")
-        return result
-
+    if action in ("status", "cancel"):
+        return _call(compute, device, action, token)
+    node = compute.status()
+    negotiate(node, "history_review")
+    if not node.get("online") or node.get("worker_id") != device or "history_review" not in node.get("capabilities", []):
+        raise HTTPException(409, "算力端离线、设备已变化或版本不支持")
+    extended = "history_review_v2" in node["capabilities"]
     if action == "preview":
-        return describe(post, call("preview"))
+        return describe(post, _call(compute, device, "preview", extended=extended))
+    if payload.get("confirmed") is not True or not token:
+        raise HTTPException(409, "请明确确认核对范围")
+    paused = node.get("compute_enabled") is False
+    if action == "start" and node.get("compute_enabled") is not True:
+        if not (extended and paused and payload.get("allow_paused") is True):
+            raise HTTPException(409, "暂停期间请单独确认本次核对，旧版算力端需升级")
+    if action != "start" and not extended:
+        raise HTTPException(409, "归档需要两端均升级至 v3.2.11")
+    plan = describe(post, _call(compute, device, "status", token), hints=False)
+    if (plan["state"] != "preview" or plan.get("automatic") or paused != plan["paused"]
+            or bool(plan.get("extended")) != extended or payload.get("approval") != plan["approval"]):
+        raise HTTPException(409, "任务、版本或核对范围已变化，请重新预览")
+    flag = {"start":"eligible", "archive":"archivable", "restore":"archived"}[action]
+    allowed = [row["job_id"] for row in plan["rows"] if row.get(flag)]
+    ids = payload.get("ids", allowed if action == "start" else None)
+    if (not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids)
+            or len(ids) != len(set(ids)) or not set(ids) <= set(allowed)):
+        raise HTTPException(409, "请选择当前可操作的记录")
     if action == "start":
-        plan = describe(post, call("status"))
-        ids = [row["job_id"] for row in plan["rows"] if row["eligible"]]
-        if not ids or plan["state"] != "preview" or payload.get("approval") != plan["approval"]:
-            raise HTTPException(409, "任务、版本或核对范围已变化，请重新预览")
-        return call("start", ids=ids, confirmed=True)
-    return call(action)
+        return _call(compute, device, "start", token, ids=ids, confirmed=True, allow_paused=paused)
+    _call(compute, device, action, token, ids=ids, confirmed=True)
+    return describe(post, _call(compute, device, "preview", extended=True))
+
+
+def idle_review(post, compute, pinned_device=""):
+    """Private scheduler entry point, never selected by an incoming browser payload."""
+    if not compute.backend_url() or post.active_worker_count():
+        return
+    try:
+        node = compute.status()
+        device = node.get("worker_id")
+        if (not device or (pinned_device and device != pinned_device) or not node.get("online")
+                or node.get("compute_enabled") is not True or node.get("history_review")
+                or "history_review_v2" not in (node.get("capabilities") or [])
+                or any((node.get(k) or {}).get("active") != 0 for k in ("transcode_jobs", "jobs"))
+                or not node.get("publication_pending")):
+            return
+        negotiate(node, "history_review_v2")
+        # Each decision consumes its preview. The Worker refuses to replace a live manual one.
+        plan = None
+        for reason in ("trashed", "superseded", None):
+            if plan is None:
+                plan = describe(post, _call(compute, device, "preview", extended=True, automatic=True), hints=False)
+                if not plan.get("automatic") or plan["state"] != "preview" or plan["paused"]:
+                    return
+            if reason:
+                ids = [r["job_id"] for r in plan["rows"] if r["retirement"] == reason]
+            else:
+                ids = [r["job_id"] for r in plan["rows"] if r["eligible"]
+                       and not r.get("previous_mismatch") and not r.get("work_copy") and not r.get("deferred")]
+            if not ids:
+                continue
+            if post.active_worker_count():
+                return
+            fresh = describe(post, _call(compute, device, "status", plan["token"]), hints=False)
+            if fresh["approval"] != plan["approval"] or fresh["state"] != "preview" or fresh["paused"]:
+                return
+            result = _call(compute, device, "archive" if reason else "start", plan["token"],
+                           confirmed=True, automatic=True, reason=reason, ids=ids)
+            plan = None
+            if not reason:
+                return result
+    except HTTPException as exc:
+        # Pairing changes, pauses, user decisions and offline nodes defer to a later idle pass.
+        logging.getLogger(__name__).debug("历史成品自动核对暂缓，状态码 %s", exc.status_code)

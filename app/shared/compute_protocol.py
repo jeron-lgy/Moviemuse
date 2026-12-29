@@ -10,7 +10,7 @@ VERSION = 1
 CAPABILITIES = (
     "worker_id", "output_sha256", "transcode_cancel", "isolated_subtitle_repair",
     "storage_review", "space_reservations", "snapshot_rotation", "av1_full_decode", "av1_smart_decode",
-    "library_handoff", "history_review",
+    "library_handoff", "history_review", "history_review_v2",
 )
 
 

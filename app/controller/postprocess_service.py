@@ -506,7 +506,7 @@ class PostprocessService:
                     states.setdefault(key, set()).add(state)
         return paths, states
 
-    def library_lineage(self, numbers):
+    def library_lineage(self, numbers, *, include_trashed=False):
         """Read all relevant editions and qB bindings in one snapshot, without a UI page limit."""
         versions, bindings = [], {}
         numbers = sorted(set(numbers))
@@ -515,8 +515,9 @@ class PostprocessService:
             for offset in range(0, len(numbers), 400):
                 batch = numbers[offset:offset + 400]
                 params = ",".join("?" for _ in batch)
+                states = "'active','superseded','trashed'" if include_trashed else "'active','superseded'"
                 versions.extend(row_to_version(row) for row in conn.execute(
-                    f"SELECT * FROM media_versions WHERE av_id IN ({params}) AND status IN ('active','superseded')",
+                    f"SELECT * FROM media_versions WHERE av_id IN ({params}) AND status IN ({states})",
                     batch))
                 for row in conn.execute(
                         f"SELECT torrent_hash, task_id, av_id FROM qb_torrents WHERE av_id IN ({params})", batch):

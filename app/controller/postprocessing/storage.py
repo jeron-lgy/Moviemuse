@@ -14,6 +14,7 @@ from ...shared.transcode_storage import check_recorded_output, inspect_file
 from ..dependencies import ComputeGateway
 from ..database_backups import backup_status
 from ..postprocess_service import PostprocessService
+from ..subscriptions import resident
 
 
 def _roots(post: PostprocessService) -> list[Path]:
@@ -46,6 +47,8 @@ def storage_report(post: PostprocessService, compute: ComputeGateway) -> dict[st
             if protocol and (report.get("worker_id") != node.get("worker_id") or not report.get("protocol_version")):
                 raise HTTPException(status_code=409, detail="接收端或协议已切换，请刷新后核对")
             report["history_review"] = "history_review" in node.get("capabilities", [])
+            report["history_review_v2"] = "history_review_v2" in node.get("capabilities", [])
+            report["automatic_history_review"] = report["history_review_v2"] and resident.automatic_history_review()
         else:
             report = {**transcode_storage_report(), "worker_id": worker_id()}
     except HTTPException as exc:
