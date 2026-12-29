@@ -10,6 +10,7 @@ const states = {
   done: ['已完成', 'completed'],
   success: ['已完成', 'completed'],
   unconfirmed: ['成品待核对', 'unconfirmed'],
+  archived: ['核对已归档', 'archived'],
   failed: ['失败', 'failed'],
   error: ['失败', 'failed'],
   cancelled: ['已取消', 'cancelled']
@@ -17,7 +18,7 @@ const states = {
 
 export function activity(item) {
   const [label, group] = states[item.status] || [item.status || '未知', 'unknown']
-  const progress = ['waiting', 'unconfirmed'].includes(group) ? null : percent(item.progress)
+  const progress = ['waiting', 'unconfirmed', 'archived'].includes(group) ? null : percent(item.progress)
   return { ...item, group, label: item.status_label || label, progressText: progress }
 }
 

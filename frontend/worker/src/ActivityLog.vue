@@ -9,7 +9,7 @@ const props = defineProps({ worker: Object, initialFilter: String })
 defineEmits(['select'])
 const filters = {
   all: '全部', running: '运行中', waiting: '排队中', completed: '已完成',
-  unconfirmed: '待核对', failed: '失败', cancelled: '已取消'
+  unconfirmed: '待核对', archived: '已归档', failed: '失败', cancelled: '已取消'
 }
 const icons = { transcode: Film, whisper: AudioLines, translation: Languages }
 const type = ref('all')
@@ -33,8 +33,9 @@ const counts = computed(() => {
       </div>
       <BaseButton :disabled="worker.busy.diagnostics" @click="worker.diagnostics"><Copy/>复制诊断</BaseButton>
     </div>
-    <p v-if="review" aria-live="polite">历史成品核对中 · 已核对 {{ review.done }} / {{ review.total }} · 当前文件 {{ Math.floor(review.progress * 100) }}%</p>
-    <p v-else-if="counts.unconfirmed && ['all', 'unconfirmed'].includes(filter)">历史成品可在控制端的「任务中心 → 文件与存储」中批量核对。核对前会保留原回执和文件。</p>
+    <p v-if="review" aria-live="polite">{{ review.automatic ? '空闲时自动核对' : '历史成品核对中' }} · 已核对 {{ review.done }} / {{ review.total }} · 当前文件 {{ Math.floor(review.progress * 100) }}%</p>
+    <p v-else-if="filter === 'archived'">仅关闭了历史提醒。可在控制端的「任务中心 → 文件与存储」中撤销归档。</p>
+    <p v-else-if="counts.unconfirmed && ['all', 'unconfirmed'].includes(filter)">历史回执不会触发重新转码。可在控制端的「任务中心 → 文件与存储」中单独核对或归档。</p>
     <div class="toolbar">
       <div class="filters">
         <a v-for="(label, key) in filters" :key="key" :href="'#/activity/' + key" :aria-current="filter === key ? 'true' : undefined">
