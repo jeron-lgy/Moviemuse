@@ -13,8 +13,10 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from . import publication_archive as archive
 from . import sqlite_snapshots as snapshots
 from .library_receipt import transferred
+from .subtitle_service import load_subtitle_settings
 from .transcode_output import published_output_matches
 from .transcode_storage import artifact_record
 
@@ -50,6 +52,29 @@ def _receipt(job: dict[str, Any]) -> dict[str, Any]:
 _SCHEMA = ("SELECT id, receipt FROM jobs LIMIT 0",)
 
 
+def _pending_original(db, pending):
+    """Check the unmodified success and the exact disposition seen in the preview."""
+    row = db.execute("""SELECT j.receipt, a.original, a.reason, a.archived_at, a.closed_reason
+                        FROM jobs j LEFT JOIN publication_archives a
+                        ON a.seq=(SELECT MAX(seq) FROM publication_archives WHERE job_id=j.id)
+                        WHERE j.id=?""", (pending["id"],)).fetchone()
+    if row is None:
+        raise ValueError("原始转码回执不存在")
+    raw, previous, reason, archived_at, closed_reason = row
+    original = json.loads(raw)
+    archived = previous is not None and closed_reason is None
+    restored = previous == raw and closed_reason == "restored"
+    if (not isinstance(original, dict) or original.get("status") != "worker_done"
+            or original.get("library_receipt") or pending.get("publication_recheck") is not True
+            or _receipt(dict(original, status="failed", error_code="worker_output_unconfirmed")) != _receipt(pending)
+            or archived != bool(pending.get("publication_archived"))
+            or restored != bool(pending.get("publication_restored"))
+            or archived and (previous != raw or reason != pending.get("publication_archive_reason")
+                             or archived_at != pending.get("publication_archived_at"))):
+        raise ValueError("原始转码回执或归档状态已变化")
+    return original, raw
+
+
 class TranscodeStore:
     def __init__(self, data_dir: Path):
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -63,6 +88,7 @@ class TranscodeStore:
             self._recover()
         with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, receipt TEXT NOT NULL)")
+            archive.initialize(db)
             self._legacy = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone() is None
             db.execute("CREATE TABLE IF NOT EXISTS artifacts (path TEXT PRIMARY KEY, record TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS recovery (created REAL, source TEXT, quarantine TEXT)")
@@ -140,10 +166,14 @@ class TranscodeStore:
             db.execute("PRAGMA synchronous=FULL")
             with db:
                 db.execute("INSERT OR REPLACE INTO jobs VALUES (?, ?)", (job["id"], receipt))
+                db.execute("""UPDATE publication_archives SET closed_at=?, closed_reason='receipt_changed'
+                              WHERE job_id=? AND closed_at IS NULL AND original<>?""",
+                           (time.time(), job["id"], receipt))
                 if artifact:
                     db.execute("INSERT OR IGNORE INTO artifacts VALUES (?,?)",
                                (artifact["temporary_path"], json.dumps(artifact, ensure_ascii=False)))
                 if removed:
+                    archive.close(db, removed, "evicted")
                     db.executemany("DELETE FROM jobs WHERE id=?", [(key,) for key in removed])
 
             # Skip the frequent progress checkpoints.
@@ -154,6 +184,30 @@ class TranscodeStore:
                 else:
                     self._started.discard(job["id"])
 
+    def set_historical_archive(self, jobs, archived, reason, observations):
+        """All or none. This transaction never changes jobs, files or decode approval."""
+        if (not jobs or type(archived) is not bool or not isinstance(reason, str)
+                or reason not in (archive.REASONS if archived else {"restored"})):
+            raise ValueError("请选择历史回执和有效的归档操作")
+        now = time.time()
+        with closing(self.connect()) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                for pending in jobs:
+                    key = pending["id"]
+                    if bool(pending.get("publication_archived")) == archived:
+                        raise ValueError("历史回执归档状态已变化")
+                    _, raw = _pending_original(db, pending)
+                    if archived:
+                        db.execute("""INSERT INTO publication_archives
+                                      (job_id,original,observed,reason,archived_at) VALUES (?,?,?,?,?)""",
+                                   (key, raw, json.dumps(observations[key]), reason, now))
+                    else:
+                        archive.close(db, [key], reason)
+            self._snapshot(db)
+        return now
+
     def rebind_historical_publication(self, pending, identity):
         """Only replace the file identity of the same durable success, with its audit in one transaction."""
         key = pending["id"]
@@ -161,18 +215,14 @@ class TranscodeStore:
             db.execute("PRAGMA synchronous=FULL")
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                row = db.execute("SELECT receipt FROM jobs WHERE id=?", (key,)).fetchone()
-                original = json.loads(row[0]) if row else {}
-                if (original.get("status") != "worker_done" or original.get("library_receipt")
-                        or pending.get("publication_recheck") is not True
-                        or _receipt(dict(original, status="failed", error_code="worker_output_unconfirmed"))
-                        != _receipt(pending)):
-                    raise ValueError("原始转码回执已变化")
+                if pending.get("publication_archived"):
+                    raise ValueError("请先撤销历史回执归档")
+                original, raw = _pending_original(db, pending)
                 updated = dict(original, publication=identity)
                 db.execute("CREATE TABLE IF NOT EXISTS publication_reviews "
                            "(job_id TEXT NOT NULL, checked_at REAL NOT NULL, original TEXT NOT NULL, current TEXT NOT NULL)")
                 db.execute("INSERT INTO publication_reviews VALUES (?,?,?,?)",
-                           (key, time.time(), row[0], json.dumps(identity)))
+                           (key, time.time(), raw, json.dumps(identity)))
                 db.execute("UPDATE jobs SET receipt=? WHERE id=?",
                            (json.dumps(updated, ensure_ascii=False, allow_nan=False), key))
             self._snapshot(db)
@@ -180,10 +230,15 @@ class TranscodeStore:
 
     def restore(self) -> dict[str, dict[str, Any]]:
         with closing(self.connect()) as db:
-            rows = db.execute("SELECT id, receipt FROM jobs").fetchall()
+            rows = db.execute("""SELECT j.id, j.receipt, a.original, a.observed, a.reason, a.archived_at,
+                                        a.closed_reason
+                                 FROM jobs j LEFT JOIN publication_archives a
+                                 ON a.seq=(SELECT MAX(seq) FROM publication_archives WHERE job_id=j.id)""").fetchall()
         jobs = {}
         legacy_artifacts = []
-        for key, raw in rows:
+        stale_archives = []
+        roots = None
+        for key, raw, archived_receipt, observed, reason, archived_at, closed_reason in rows:
             try:
                 job = json.loads(raw)
                 if (not isinstance(job, dict) or job.get("id") != key
@@ -227,10 +282,22 @@ class TranscodeStore:
                     # Historical terminal jobs did not capture identity at exit.
                     artifact.pop("original_stamp", None)
                     legacy_artifacts.append((artifact["temporary_path"], json.dumps(artifact, ensure_ascii=False)))
+            if closed_reason == "restored" and archived_receipt == raw and job.get("publication_recheck"):
+                job["publication_restored"] = True
+            elif archived_receipt is not None and closed_reason is None:
+                if roots is None:
+                    roots = load_subtitle_settings(self.path.parent).allowed_media_dirs
+                if (archived_receipt == raw and job.get("publication_recheck") is True
+                        and not job.get("library_receipt") and reason in archive.REASONS
+                        and archive.still_matches(job, observed, roots)):
+                    job.update(archive.flags(reason, archived_at))
+                else:
+                    stale_archives.append(key)
             jobs[key] = job
-        if self._legacy and rows:
+        if (self._legacy and rows) or stale_archives:
             with closing(self.connect()) as db:
                 with db:
+                    archive.close(db, stale_archives, "changed")
                     db.executemany("INSERT OR IGNORE INTO artifacts VALUES (?,?)", legacy_artifacts)
                 self._snapshot(db)
         self._legacy = False
