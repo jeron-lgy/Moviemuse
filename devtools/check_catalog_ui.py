@@ -74,7 +74,7 @@ def check_wash(page, watches):
     dialog.get_by_text("关闭", exact=True).click()
 
 
-def check_cache(page, service, listings, charts):
+def check_cache(page, client, service, listings, charts):
     page.goto(ORIGIN + "/makers", wait_until="networkidle")
     assert page.locator(".cover-frame").count() == 14
     for count in (28, 42, 56, 60):
@@ -96,12 +96,21 @@ def check_cache(page, service, listings, charts):
     assert charts.call_count == 2 and "更新失败" in body.inner_text() and "TEST-001" in body.inner_text()
     page.goto(ORIGIN + "/automation", wait_until="networkidle")
     assert all(label in body.inner_text() for label in ("厂牌发售更新", "DMM/FANZA 榜单更新", "已暂停"))
+    tasks = client.get("/api/subscriptions/tasks").json()["tasks"]
+    maker = next(task for task in tasks if task["id"] == "maker_refresh")
+    if maker["timezone"] != "UTC":
+        assert maker["timezone"] in body.inner_text()
+    expected = page.evaluate("""timestamp => new Date(timestamp * 1000).toLocaleTimeString([],
+        {hour: '2-digit', minute: '2-digit'})""", maker["next_run_at"])
+    actual = page.locator(".task-row").filter(has_text="maker_refresh").locator(".next-run").inner_text()
+    assert " ".join(expected.split()) in " ".join(actual.split()), (actual, expected)
 
 
 def check(root):
     # Configure before importing the application. Only the packaged controller supplies the UI assets.
     os.environ.update(APP_DATA_DIR=str(root / "data"), MEDIA_DIRS=str(root / "media"), TRASH_DIR=str(root / "trash"),
-                      MOVIEMUSE_INSTANCE_ID="offline-check", MOVIEMUSE_ADMIN_PASSWORD=secrets.token_urlsafe(26))
+                      MOVIEMUSE_INSTANCE_ID="offline-check", MOVIEMUSE_TIMEZONE="Asia/Shanghai",
+                      MOVIEMUSE_ADMIN_PASSWORD=secrets.token_urlsafe(26))
     from app import main
     from app.controller.metadata import rankings
     from app.controller.subscriptions import manual_wash, resident
@@ -132,12 +141,12 @@ def check(root):
         browser = pw.chromium.launch(headless=True, args=["--disable-background-networking", "--disable-dev-shm-usage"])
         try:
             for width in (1440, 390):
-                context = browser.new_context(viewport=dict(width=width, height=900), service_workers="block",
+                context = browser.new_context(viewport=dict(width=width, height=900), service_workers="block", timezone_id="UTC",
                                               is_mobile=width == 390, has_touch=width == 390)
                 page = connect(context, client, errors)
                 check_wash(page, manual_wash.watches)
                 if width == 1440:
-                    check_cache(page, service, listings, charts)
+                    check_cache(page, client, service, listings, charts)
                 context.close()
                 assert not errors, errors
                 assert service.get_subscribed_av() == before and not resident.active()

@@ -150,12 +150,15 @@ class SubscriptionSchedule:
         ]
         if resident.production():
             rows = [r for r in rows if r["id"] in CATALOG_TASKS]
+        now = local_now()
         for row in rows:
             key = row["id"]
             last = row["last_result"]
             row.update(enabled=scheduled(key, sub_settings), running=key in self._running,
                        success_at=last.get("success_at", last.get("ran_at", 0)
                            if last.get("status") == "ok" and not (last.get("result") or {}).get("errors") else 0))
+            upcoming = self.next_run(row["cron"], now) if row["enabled"] else None
+            row.update(next_run_at=upcoming.timestamp() if upcoming else None, timezone=str(now.tzinfo or ""))
             if resident.production() and not (os.getenv("MOVIEMUSE_ACCEPTANCE") == "1"
                                               or os.getenv("MOVIEMUSE_SAFE_MODE") == "1"):
                 row["switch"] = key + "_enabled"
@@ -346,6 +349,35 @@ class SubscriptionSchedule:
             if self.cron_matches(cron, minute):
                 return minute
             minute -= timedelta(minutes=1)
+        return None
+
+    def next_run(self, expression: str, now: datetime) -> datetime | None:
+        """Return the next scheduled minute in the controller's clock, without replaying missed runs."""
+        parts = expression.split()
+        if len(parts) != 5:
+            return None
+        minute, hour, day, month, weekday = parts
+        minutes = [m for m in range(60) if self.cron_part_matches(minute, m)]
+        hours = [h for h in range(24) if self.cron_part_matches(hour, h)]
+        if not minutes or not hours:
+            return None
+        start = now.replace(second=0, microsecond=0)
+        deadline = start + timedelta(days=366)
+        for offset in range(367):
+            date = start + timedelta(days=offset)
+            if not (self.cron_part_matches(day, date.day) and self.cron_part_matches(month, date.month)
+                    and self.cron_part_matches(weekday, date.weekday())):
+                continue
+            for h in hours:
+                if not offset and h < start.hour:
+                    continue
+                for m in minutes:
+                    candidate = date.replace(hour=h, minute=m)
+                    if candidate <= start or candidate > deadline:
+                        continue
+                    # A clock change may skip a local minute entirely.
+                    if datetime.fromtimestamp(candidate.timestamp(), now.tzinfo) == candidate:
+                        return candidate
         return None
 
     def cron_matches(self, expression: str, moment: datetime) -> bool:

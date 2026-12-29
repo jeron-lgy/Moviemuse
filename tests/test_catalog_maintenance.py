@@ -4,7 +4,7 @@ import threading
 import unittest
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -57,6 +57,21 @@ class CatalogMaintenance(unittest.TestCase):
         self.assertFalse(visible["actress_poll"]["enabled"])
         self.assertTrue(visible["maker_refresh"]["success_at"])
         self.assertFalse(self.service.get_settings()["poll_enabled"])
+
+    def test_schedule_previews_use_controller_time_and_exclude_paused_tasks(self):
+        now = datetime(2026, 12, 29, 9, 22, 37, tzinfo=timezone(timedelta(hours=8)))
+        with patch.object(schedule, "local_now", return_value=now):
+            rows = {row["id"]: row for row in self.jobs.subscription_tasks_payload()}
+        self.assertEqual(rows["maker_refresh"]["next_run_at"], datetime(2026, 12, 29, 4, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(rows["maker_refresh"]["timezone"], "UTC+08:00")
+        self.assertIsNone(rows["actress_poll"]["next_run_at"])
+        for row in rows.values():
+            if row["enabled"]:
+                due = datetime.fromtimestamp(row["next_run_at"], now.tzinfo)
+                self.assertGreater(due, now)
+                self.assertTrue(self.jobs.cron_matches(row["cron"], due))
+        self.assertIsNone(self.jobs.next_run("0 0 31 2 *", now))
+        self.assertEqual(self.jobs.next_run("22,33 9 * * 1", now), now.replace(minute=33, second=0))
 
     def test_independent_opt_in_and_acceptance_gate(self):
         self.service.update_settings(dict(actress_poll_enabled=True, maker_refresh_enabled=False))

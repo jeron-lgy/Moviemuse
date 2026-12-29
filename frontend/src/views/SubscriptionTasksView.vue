@@ -17,6 +17,9 @@
         <div>
           <h2>定时任务</h2>
           <p>保存后按计划更新。缓存维护与自动下载独立，启用女优轮询可能新增订阅。</p>
+          <p v-if="controllerZone && controllerZone !== browserZone">
+            计划按控制端时区 {{ controllerZone }} 执行。下次执行和最近记录按本机时区 {{ browserZone }} 显示。
+          </p>
         </div>
         <span class="mm-pill">{{ tasks.length }} 个任务</span>
       </div>
@@ -108,7 +111,7 @@ const message = ref('')
 const errorMessage = ref('')
 const lastResult = ref('')
 
-const { data, isLoading, error, refetch } = useQuery({
+const { data, dataUpdatedAt, isLoading, error, refetch } = useQuery({
   queryKey: ['subscription-tasks'],
   queryFn: () => api('/api/subscriptions/tasks'),
   staleTime: 10_000,
@@ -116,6 +119,8 @@ const { data, isLoading, error, refetch } = useQuery({
 })
 
 const tasks = computed(() => Array.isArray(data.value?.tasks) ? data.value.tasks : [])
+const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+const controllerZone = computed(() => tasks.value[0]?.timezone)
 const recentTaskResult = computed(() => {
   return tasks.value
     .map((task) => task.last_result || {})
@@ -129,7 +134,7 @@ const nextRunPreviews = computed(() => {
   for (const task of tasks.value) {
     previews[task.id] = task.enabled === false
       ? { label: '已暂停', detail: '不会定时执行' }
-      : nextRunPreview(task.id)
+      : nextRunPreview(task, dataUpdatedAt.value)
   }
   return previews
 })
@@ -201,15 +206,21 @@ function formatTime(value) {
   return new Date(seconds * 1000).toLocaleString()
 }
 
-function nextRunPreview(taskId) {
-  const expression = cronEdits[taskId] || ''
+function nextRunPreview(task, now) {
+  const expression = cronEdits[task.id] || ''
+  const edited = expression !== task.cron
+  if (!edited && task.next_run_at) {
+    const date = new Date(task.next_run_at * 1000)
+    return { label: formatNextRun(date), detail: relativeNextRun(date, now), invalid: false }
+  }
+  // Retain live previews for unsaved edits and compatibility with older controllers.
   const next = nextCronRun(expression)
   if (next.status === 'empty') return { label: '未设置', detail: '', invalid: true }
   if (next.status === 'invalid') return { label: '表达式无效', detail: '不会自动执行', invalid: true }
   if (next.status === 'not_found') return { label: '一年内无匹配', detail: '', invalid: true }
   return {
     label: formatNextRun(next.date),
-    detail: relativeNextRun(next.date),
+    detail: (edited ? '本机试算 · ' : '') + relativeNextRun(next.date, now),
     invalid: false
   }
 }
@@ -296,8 +307,8 @@ function formatNextRun(date) {
   return date.toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
-function relativeNextRun(date) {
-  const minutes = Math.max(1, Math.round((date.getTime() - Date.now()) / 60000))
+function relativeNextRun(date, now) {
+  const minutes = Math.max(1, Math.round((date.getTime() - (now || Date.now())) / 60000))
   if (minutes < 60) return `${minutes} 分钟后`
   const hours = Math.floor(minutes / 60)
   const rest = minutes % 60
