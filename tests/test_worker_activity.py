@@ -51,6 +51,8 @@ class WorkerActivities(unittest.TestCase):
         service.settings.translation_max_workers = 2
         service.list_jobs.return_value = []
         result = status.worker_console_payload(service)
+        self.assertFalse(result["compute_enabled"])
+        self.assertNotIn("library_handoff", result["capabilities"])
         counts = result["counts"]
         self.assertEqual(counts["completed_today"], 1)
         self.assertEqual(counts["failed_today"], 1)

@@ -129,8 +129,9 @@ def _runtime_advertisement() -> dict[str, Any]:
     """Expose one consistent pause snapshot to both the local UI and older controllers."""
     runtime = worker_runtime_control.snapshot()
     protocol = advertisement()
-    if not runtime["compute_enabled"]:
-        protocol["capabilities"] = [item for item in protocol["capabilities"] if item != "library_handoff"]
+    if runtime.get("compute_enabled") is not True:
+        runtime = dict(runtime, compute_enabled=False)
+        protocol["capabilities"] = [item for item in protocol.get("capabilities", []) if item != "library_handoff"]
     return {**runtime, **protocol}
 
 
