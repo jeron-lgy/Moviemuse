@@ -33,7 +33,13 @@
         >
         <BaseButton type="submit" :disabled="!manualUrl">读取</BaseButton>
       </form>
-      <p>数据源：{{ activeMaker?.preferred_listing_source === 'javlibrary' ? 'JavLibrary 最新列表 + DMM/FANZA 资料补全' : '按常驻厂牌首选源调度' }}，本地 SQLite 缓存；演员信息在详情页补齐后复用。</p>
+      <p aria-live="polite">
+        {{ cacheMeta.failed ? '刷新失败，保留已有列表' : cacheMeta.refresh ? '正在更新，暂时显示上次列表' : cacheMeta.cached ? '本地缓存' : '最近发售' }}
+        <span v-if="cacheMeta.fetched_at"> · {{ new Date(cacheMeta.fetched_at * 1000).toLocaleString() }}</span>
+        <span v-if="cacheMeta.strategy"> · JavLibrary {{ cacheMeta.javlibrary }} 条{{ sourceHint }} · DMM {{ cacheMeta.dmm }} 条 · JavDB {{ cacheMeta.javdb }} 条</span>
+        <span v-else> · {{ activeMaker?.preferred_listing_source === 'javlibrary' ? 'JavLibrary 优先，DMM 补全' : '按厂牌首选源查询' }}</span>
+        <span v-if="cacheMeta.retained"> · 保留历史 {{ cacheMeta.retained }} 条</span>
+      </p>
     </BaseCard>
 
     <NoticeBanner v-if="errorMessage" tone="error">{{ errorMessage }}</NoticeBanner>
@@ -44,7 +50,7 @@
         <h2>最近发售</h2>
         <span>{{ movies.length }} 条</span>
       </div>
-      <BaseCard as="div" class="empty" v-if="loading">正在读取厂牌发售...</BaseCard>
+      <BaseCard as="div" class="empty" v-if="loading && !movies.length">正在读取厂牌发售...</BaseCard>
       <BaseCard as="div" class="empty" v-else-if="!movies.length">该厂牌暂时没有作品数据。</BaseCard>
       <div v-else class="card-grid">
         <SubscriptionMovieCard
@@ -142,7 +148,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useRoute, useRouter } from 'vue-router'
 import MovieDetailDialog from '../components/MovieDetailDialog.vue'
@@ -165,7 +171,7 @@ const defaultMakers = [
   { name: 'SOD Create', url: 'https://javdb.com/makers/q6?f=download', preferred_listing_source: 'javlibrary' }
 ]
 
-const { data: settingsData, refetch: refetchSettings } = useQuery({
+const { data: settingsData, refetch: refetchSettings, isFetched: settingsReady } = useQuery({
   queryKey: ['subscription-settings'],
   queryFn: () => api('/api/subscriptions/settings'),
   staleTime: 60_000
@@ -186,6 +192,10 @@ const loadingMore = ref(false)
 const listingLimit = ref(14)
 const hasMore = ref(false)
 const listingMemoryCache = new Map()
+let requestId = 0
+let displayedUrl = ''
+const cacheMeta = ref({})
+const sourceHint = computed(() => ({ stale: '（沿用旧缓存）', empty: '（无结果）', error: '（读取失败）' })[cacheMeta.value.javlibrary_status] || '')
 const errorMessage = ref('')
 const successMessage = ref('')
 const subscribeItem = ref(null)
@@ -205,11 +215,9 @@ const makers = computed(() => {
 const activeMaker = computed(() => makers.value.find((maker) => maker.url === activeUrl.value) || makers.value[0])
 const avSubscriptions = computed(() => Array.isArray(avQuery.data.value?.subscriptions) ? avQuery.data.value.subscriptions : [])
 
-onMounted(() => {
-  applyRouteMaker()
-})
-
-watch(() => route.query.url, () => applyRouteMaker())
+watch([() => route.query.url, settingsReady], ([, ready]) => {
+  if (ready) applyRouteMaker()
+}, { immediate: true })
 
 function selectMaker(maker) {
   activeUrl.value = maker.url
@@ -229,12 +237,11 @@ function searchByUrl() {
 }
 
 function refreshCurrent() {
-  listingLimit.value = 14
   loadListing(true)
 }
 
 function loadMore() {
-  listingLimit.value += 14
+  listingLimit.value = Math.min(60, listingLimit.value + 14)
   loadListing(false, true)
 }
 
@@ -254,81 +261,69 @@ function applyRouteMaker() {
 async function loadListing(force = false, keepContent = false) {
   const url = activeUrl.value || manualUrl.value
   if (!url) return
-  const cacheKey = `${url}|${activeMaker.value?.name || ''}|${listingLimit.value}`
-  if (!force && !keepContent && listingMemoryCache.has(cacheKey)) {
-    const cached = listingMemoryCache.get(cacheKey)
-    movies.value = cached.movies
-    hasMore.value = cached.hasMore
-    return
+  const sequence = ++requestId
+  const limit = listingLimit.value
+  const maker = activeMaker.value
+  const key = [url, maker?.name, maker?.preferred_listing_source, limit].join('|')
+  if (displayedUrl !== url) {
+    displayedUrl = url
+    movies.value = []
+    hasMore.value = false
+    cacheMeta.value = {}
   }
+  // A session snapshot is only for immediate paint. Always check the server
+  // for a newer scheduled result, even in a long-lived browser tab.
   if (!force && !keepContent) {
-    const cached = readListingCache(cacheKey)
-    if (cached) {
-      listingMemoryCache.set(cacheKey, cached)
+    const cached = listingMemoryCache.get(key) || readListingCache(key)
+    if (cached && Date.now() - cached.cachedAt < 300000) {
       movies.value = cached.movies
+      cacheMeta.value = { ...cached.meta, cached: true }
       hasMore.value = cached.hasMore
-      return
     }
   }
-  if (keepContent) {
-    loadingMore.value = true
-  } else {
-    loading.value = true
-  }
+  loading.value = !keepContent
+  loadingMore.value = keepContent
   errorMessage.value = ''
   successMessage.value = ''
   try {
-    const requestedLimit = listingLimit.value + 1
-    const params = new URLSearchParams({ url, limit: String(requestedLimit) })
-    if (activeMaker.value?.name) params.set('name', activeMaker.value.name)
+    const params = new URLSearchParams({ url, limit: String(Math.min(60, limit + 1)) })
+    if (maker?.name) params.set('name', maker.name)
     if (force) params.set('force', 'true')
-    const payload = await api(`/api/javdb/listing?${params.toString()}`)
-    const results = Array.isArray(payload.results) ? payload.results : []
-    hasMore.value = results.length > listingLimit.value
-    movies.value = results.slice(0, listingLimit.value)
-    if (!keepContent) {
-      const cached = { movies: movies.value, hasMore: hasMore.value, cachedAt: Date.now() }
-      listingMemoryCache.set(cacheKey, cached)
-      writeListingCache(cacheKey, cached)
+    else if (!keepContent) params.set('prefer_cache', 'true')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const payload = await api('/api/javdb/listing?' + params)
+      if (sequence !== requestId) return
+      const results = Array.isArray(payload.results) ? payload.results : []
+      cacheMeta.value = payload.cache || {}
+      hasMore.value = limit < 60 && (results.length > limit || !!cacheMeta.value.more)
+      movies.value = results.slice(0, limit)
+      if (!cacheMeta.value.refresh) break
+      params.delete('prefer_cache')
+    }
+    if (!cacheMeta.value.failed && movies.value.length) {
+      const cached = { movies: movies.value, hasMore: hasMore.value, cachedAt: Date.now(), meta: cacheMeta.value }
+      listingMemoryCache.set(key, cached)
+      try { sessionStorage.setItem(LISTING_CACHE_PREFIX + key, JSON.stringify(cached)) } catch { /* quota */ }
     }
   } catch (error) {
-    if (keepContent) {
-      listingLimit.value = Math.max(14, listingLimit.value - 14)
-    } else {
-      movies.value = []
-      hasMore.value = false
-    }
+    if (sequence !== requestId) return
+    if (keepContent) listingLimit.value = Math.max(14, Math.ceil(movies.value.length / 14) * 14)
+    cacheMeta.value = { ...cacheMeta.value, refresh: false, failed: !!movies.value.length }
     errorMessage.value = error.message || '读取厂牌发售失败'
   } finally {
-    if (keepContent) {
+    if (sequence === requestId) {
       loadingMore.value = false
-    } else {
       loading.value = false
     }
   }
 }
 
-function readListingCache(cacheKey) {
+function readListingCache(key) {
   try {
-    const raw = sessionStorage.getItem(`${LISTING_CACHE_PREFIX}${cacheKey}`)
-    if (!raw) return null
-    const payload = JSON.parse(raw)
-    if (!Array.isArray(payload.movies)) return null
-    return {
-      movies: payload.movies,
-      hasMore: !!payload.hasMore,
-      cachedAt: Number(payload.cachedAt || 0)
-    }
+    const value = JSON.parse(sessionStorage.getItem(LISTING_CACHE_PREFIX + key) || 'null')
+    return Array.isArray(value?.movies) && Number.isFinite(value.cachedAt) ? value : null
   } catch {
     return null
-  }
-}
-
-function writeListingCache(cacheKey, payload) {
-  try {
-    sessionStorage.setItem(`${LISTING_CACHE_PREFIX}${cacheKey}`, JSON.stringify(payload))
-  } catch {
-    // 浏览器缓存满时不影响主流程。
   }
 }
 

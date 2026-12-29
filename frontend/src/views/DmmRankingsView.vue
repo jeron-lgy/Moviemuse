@@ -29,7 +29,7 @@
       </div>
       <p>
         数据源：DMM/FANZA 通贩 HTML 榜单。当前 {{ rankingLabel }}，
-        {{ rankingMeta.cached ? '来自本地 SQLite 缓存' : '来自本次读取或服务缓存' }}。
+        {{ rankingMeta.failed ? '更新失败，保留上次结果' : rankingMeta.refresh ? '正在更新，暂时显示上次结果' : rankingMeta.cached ? '来自本地 SQLite 缓存' : '来自本次读取或服务缓存' }}。
         <span v-if="rankingMeta.fetched_at">读取时间：{{ formatTime(rankingMeta.fetched_at) }}</span>
       </p>
     </BaseCard>
@@ -43,7 +43,7 @@
         <span>{{ items.length }} 条</span>
       </div>
 
-      <BaseCard as="div" class="empty" v-if="loading">正在读取 DMM/FANZA 榜单...</BaseCard>
+      <BaseCard as="div" class="empty" v-if="loading && !items.length">正在读取 DMM/FANZA 榜单...</BaseCard>
       <BaseCard as="div" class="empty" v-else-if="!items.length">暂无榜单数据。</BaseCard>
 
       <div v-else-if="activeKind === 'actress'" class="actress-grid">
@@ -218,30 +218,38 @@ function selectTab(key) {
   loadRanking()
 }
 
+let rankingRequest = 0
+let displayedTab = ''
 async function loadRanking(force = false) {
+  const sequence = ++rankingRequest
+  if (displayedTab !== activeTab.value) {
+    displayedTab = activeTab.value
+    items.value = []
+    rankingMeta.value = {}
+  }
   loading.value = true
   errorMessage.value = ''
   successMessage.value = ''
   try {
     const params = new URLSearchParams({
-      kind: activeConfig.value.kind,
-      term: activeConfig.value.term,
-      limit: '100'
+      kind: activeConfig.value.kind, term: activeConfig.value.term, limit: '100'
     })
-    if (force) params.set('force', 'true')
-    const payload = await api(`/api/dmm/ranking?${params.toString()}`)
-    const ranking = payload.ranking || {}
-    rankingMeta.value = {
-      cached: !!ranking.cached,
-      fetched_at: Number(ranking.fetched_at || 0)
+    params.set(force ? 'force' : 'prefer_cache', 'true')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const payload = await api('/api/dmm/ranking?' + params)
+      if (sequence !== rankingRequest) return
+      const ranking = payload.ranking || {}
+      rankingMeta.value = ranking
+      items.value = Array.isArray(ranking.items) ? ranking.items : []
+      if (!ranking.refresh) break
+      params.delete('prefer_cache')
     }
-    items.value = Array.isArray(ranking.items) ? ranking.items : []
   } catch (error) {
+    if (sequence !== rankingRequest) return
+    rankingMeta.value = { ...rankingMeta.value, refresh: false, failed: !!items.value.length }
     errorMessage.value = error.message || '读取 DMM/FANZA 榜单失败'
-    items.value = []
-    rankingMeta.value = { cached: false, fetched_at: 0 }
   } finally {
-    loading.value = false
+    if (sequence === rankingRequest) loading.value = false
   }
 }
 

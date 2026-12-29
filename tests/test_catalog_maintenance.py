@@ -1,0 +1,135 @@
+"""Standard migration, calendar and stale-cache regressions. No real providers."""
+import os
+import threading
+import unittest
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from app.controller.subscriptions import schedule
+from app.controller.metadata import javlibrary, rankings
+
+
+class CatalogMaintenance(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, APP_DATA_DIR=str(root), MEDIA_DIRS=str(root / "media"),
+                                     TRASH_DIR=str(root / "trash"), MOVIEMUSE_STANDARD="1",
+                                     MOVIEMUSE_SAFE_MODE="0", MOVIEMUSE_ACCEPTANCE="0",
+                                     MOVIEMUSE_SUBSCRIPTION_PREVIEW="0", COMPUTE_NODE_ONLY="0",
+                                     MOVIEMUSE_INSTANCE_ID="unit"))
+        from app import main
+        self.main = main
+        for name in ("subscription_service", "app_log_service", "system_settings_service"):
+            self.enterContext(patch.object(main, name, None))
+        self.enterContext(patch.object(main.details, "remember_av_summaries"))
+        self.service = main.get_subscription_service()
+        self.service.update_settings({"poll_enabled": False})
+        self.jobs = replace(main.subscription_schedule, subscription_poll_stop=threading.Event(),
+                            refresh_pinned_makers=Mock(return_value={"errors": []}),
+                            refresh_dmm_rankings=Mock(return_value={"errors": []}),
+                            maintain_asset_cache=Mock(return_value={"errors": []}),
+                            subscription_polling=Mock())
+        self.url = "https://javdb.com/makers/UNIT"
+        self.maker = main.listings
+        self.rows = [{"id": f"TEST-{i:03}", "title": f"Test {i}"} for i in range(1, 61)]
+
+    def ticks(self, minutes):
+        stop = self.jobs.subscription_poll_stop
+        stop.clear()
+        remaining = iter(range(len(minutes)-1))
+        with patch.object(schedule, "local_now", side_effect=minutes), patch.object(
+                stop, "wait", side_effect=lambda _: stop.set() if next(remaining, None) is None else None):
+            self.jobs.catalog_poll_loop()
+
+    def test_production_caches_do_not_enable_legacy_downloader(self):
+        self.service.update_settings({k: "0 6 * * *" for k in
+            ("actress_cron", "av_cron", "wash_cron", "maker_cron", "ranking_cron", "asset_cron")})
+        self.ticks([datetime(2026, 1, 1, 6)]*2)
+        for job in (self.jobs.refresh_pinned_makers, self.jobs.refresh_dmm_rankings, self.jobs.maintain_asset_cache):
+            job.assert_called_once_with()
+        self.assertEqual(self.jobs.subscription_polling.mock_calls, [])
+        visible = {r["id"]: r for r in self.jobs.subscription_tasks_payload()}
+        self.assertEqual(visible.keys(), schedule.CATALOG_TASKS)
+        self.assertFalse(visible["actress_poll"]["enabled"])
+        self.assertTrue(visible["maker_refresh"]["success_at"])
+        self.assertFalse(self.service.get_settings()["poll_enabled"])
+
+    def test_independent_opt_in_and_acceptance_gate(self):
+        self.service.update_settings(dict(actress_poll_enabled=True, maker_refresh_enabled=False))
+        self.assertTrue(schedule.scheduled("actress_poll", self.service.get_settings()))
+        self.assertFalse(schedule.scheduled("maker_refresh", self.service.get_settings()))
+        for mode in ("MOVIEMUSE_SAFE_MODE", "MOVIEMUSE_ACCEPTANCE"):
+            with patch.dict(os.environ, {mode: "1"}):
+                self.assertFalse(any(schedule.scheduled(key, self.service.get_settings()) for key in schedule.CATALOG_TASKS))
+        self.assertTrue(schedule.scheduled("ranking_refresh", self.service.get_settings()))
+        self.assertFalse(schedule.scheduled("wash_download", {"poll_enabled": True}))
+
+    def test_only_latest_cache_window_is_recovered_after_a_gap(self):
+        self.service.update_settings(dict(actress_poll_enabled=True))
+        self.ticks([datetime(2026, 1, 1, 17, 59), datetime(2026, 1, 2, 0, 4)])
+        self.jobs.refresh_pinned_makers.assert_called_once_with()
+        self.assertFalse(self.jobs.subscription_polling.mock_calls)
+        self.assertEqual(self.service.get_settings()["last_maker_poll_minute"], "2026-01-02 00:00")
+
+    def test_failed_job_does_not_hide_last_success(self):
+        self.jobs.run_subscription_task("maker_refresh")
+        at = self.service.get_settings()["last_maker_poll_at"]
+        self.jobs.refresh_pinned_makers.return_value = {"errors": ["partial"]}
+        self.jobs.run_subscription_task("maker_refresh")
+        self.assertEqual(self.service.get_settings()["last_task_results"]["maker_refresh"]["success_at"], at)
+
+    def test_expand_short_first_page_and_preserve_large_cache_on_refresh(self):
+        with patch.object(self.maker, "fetch_listing_sources", side_effect=[self.rows[:15], self.rows, self.rows[:12]]) as fetch:
+            self.assertEqual(len(self.maker.cached_listing(self.url, 15)), 15)
+            self.assertEqual(len(self.maker.cached_listing(self.url, 29)), 29)
+            self.assertEqual(len(self.maker.cached_listing(self.url, 15, force_refresh=True)), 15)
+            self.assertEqual(len(self.maker.cached_listing(self.url, 60)), 60)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(fetch.call_args_list[1].args[2], 60)
+
+    def expire(self):
+        with self.service._connect() as db:
+            db.execute("UPDATE subscription_metadata_cache SET expires_at=1")
+
+    def test_show_stale_before_revalidate_and_preserve_on_empty_response(self):
+        with patch.object(self.maker, "fetch_listing_sources", return_value=self.rows):
+            self.maker.cached_listing(self.url, 60, force_refresh=True)
+        self.expire()
+        old, info = {}, {}
+        with patch.object(self.maker, "fetch_listing_sources", return_value=[]) as fetch:
+            self.assertEqual(len(self.maker.cached_listing(self.url, 15, prefer_cache=True, info=old)), 15)
+            fetch.assert_not_called()
+            self.assertTrue(old["refresh"])
+            self.assertEqual(len(self.maker.cached_listing(self.url, 15, info=info)), 15)
+            self.assertTrue(info["failed"])
+            self.assertTrue(info["stale"])
+            self.assertFalse(info["refresh"])
+
+    def test_three_ranking_keys_and_failed_revalidation(self):
+        ranking = self.main.rankings.cached_dmm_ranking
+        with patch.object(rankings.dmm, "get_ranking") as provider:
+            for kind, term in [("actress","monthly"), ("movie","monthly"), ("movie","week")]:
+                provider.return_value = dict(kind=kind, term=term, items=self.rows, fetched_at=41)
+                self.assertFalse(ranking(kind, term)["cached"])
+                self.assertTrue(ranking(kind, term)["cached"])
+            self.assertEqual(provider.call_count, 3)
+            self.expire()
+            self.assertTrue(ranking("movie","week",prefer_cache=True)["refresh"])
+            provider.return_value = {"items": []}
+            self.assertTrue(ranking("movie","week")["failed"])
+            provider.side_effect = OSError("offline")
+            self.assertEqual(ranking("movie","week",force_refresh=True)["fetched_at"], 41)
+            self.assertEqual(provider.call_count, 5)
+
+    def test_empty_primary_source_falls_back_to_known_records(self):
+        with patch.object(javlibrary, "javlibrary_urls_for_maker", return_value=[self.url]), \
+                patch.object(javlibrary, "javlibrary_get_listing_avs", side_effect=[self.rows[:4], []]):
+            read = self.main.library_catalog.javlibrary_maker_avs
+            self.assertEqual(len(read("Unit", 20)), 4)
+            self.expire()
+            info = {}
+            self.assertEqual(len(read("Unit", 20, report=info)), 4)
+            self.assertEqual(info["javlibrary_status"], "stale")

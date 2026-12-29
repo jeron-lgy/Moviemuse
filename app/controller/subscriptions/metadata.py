@@ -202,22 +202,27 @@ class SubscriptionMetadata:
             print(f"[API] get_av_detail error: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
-    def api_get_javdb_listing(self, url: str = "", force: bool = False, limit: int = 16, name: str = "") -> dict[str, object]:
+    def api_get_javdb_listing(self, url: str = "", force: bool = False, limit: int = 16, name: str = "",
+                              prefer_cache: bool = False) -> dict[str, object]:
         if not url:
             raise HTTPException(status_code=400, detail="url 参数不能为空")
         if not (allowed_external_url(url, JAVDB_HOSTS) or allowed_external_url(url, DMM_HOSTS)):
             raise HTTPException(status_code=403, detail="只允许访问 javdb 或 DMM 页面")
         try:
             safe_limit = max(1, min(60, int(limit or 16)))
-            return {"results": self.cached_listing(url, limit=safe_limit, force_refresh=force, maker_name=name)}
+            info = {}
+            rows = self.cached_listing(url, limit=safe_limit, force_refresh=force, maker_name=name,
+                                       prefer_cache=prefer_cache, info=info)
+            return {"results": rows, "cache": info}
         except Exception as e:
             print(f"[API] get_javdb_listing error: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
-    def api_get_dmm_ranking(self, kind: str = "movie", term: str = "daily", force: bool = False, limit: int = 100) -> dict[str, object]:
+    def api_get_dmm_ranking(self, kind: str = "movie", term: str = "daily", force: bool = False,
+                            limit: int = 100, prefer_cache: bool = False) -> dict[str, object]:
         try:
             safe_limit = max(1, min(100, int(limit or 100)))
-            ranking = self.cached_dmm_ranking(kind, term, safe_limit, force_refresh=force)
+            ranking = self.cached_dmm_ranking(kind, term, safe_limit, force_refresh=force, prefer_cache=prefer_cache)
             return {"status": "ok", "ranking": ranking}
         except Exception as e:
             print(f"[API] get_dmm_ranking error: {e}")

@@ -39,7 +39,11 @@ class CacheMaintenance:
             url = str(maker.get("url") or "")
             try:
                 started_at = time.time()
-                results = self.listings.cached_listing(url, limit=prewarm_limit, force_refresh=True, maker_name=name)
+                info = {}
+                results = self.listings.cached_listing(url, limit=prewarm_limit, force_refresh=True,
+                                                       maker_name=name, info=info)
+                if info.get("failed") or not results:
+                    raise ValueError("未获取新列表，保留已有缓存")
                 cover_cached = 0
                 cover_errors = 0
                 for item in results[:cover_limit]:
@@ -68,6 +72,7 @@ class CacheMaintenance:
                     "name": name,
                     "url": url,
                     "source_strategy": self.listings.maker_listing_source_strategy(name, url),
+                    "sources": info,
                     "requested": prewarm_limit,
                     "cached_listing": len(results),
                     "first_screen_cache_ok": len(cache_probe) >= min(14, prewarm_limit),
@@ -154,6 +159,8 @@ class CacheMaintenance:
             started_at = time.time()
             try:
                 ranking = self.rankings.cached_dmm_ranking(kind, term, 100, force_refresh=True)
+                if ranking.get("failed") or not ranking.get("items"):
+                    raise ValueError("未获取新榜单，保留已有缓存")
                 items = ranking.get("items") if isinstance(ranking.get("items"), list) else []
                 missing_covers = 0
                 for item in items:

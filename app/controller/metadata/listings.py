@@ -203,7 +203,8 @@ class MakerListings:
                 enriched.append(merged)
         return prioritize_dmm_maker_labels(enriched, maker_name, limit)
 
-    def fetch_listing_sources(self, page_url: str, maker_name: str, safe_limit: int, *, force_refresh: bool) -> list[dict[str, Any]]:
+    def fetch_listing_sources(self, page_url: str, maker_name: str, safe_limit: int, *, force_refresh: bool,
+                              report=None) -> list[dict[str, Any]]:
         if maker_name:
             self.remember_maker_identity(maker_name)
         javdb_results: list[dict[str, Any]] = []
@@ -271,8 +272,11 @@ class MakerListings:
                 })
                 return []
 
+        def fetch_library():
+            return self.library_catalog.javlibrary_maker_avs(maker_name, safe_limit, force=force_refresh, report=report)
+
         if source_strategy == "javlibrary":
-            javlibrary_results = self.library_catalog.javlibrary_maker_avs(maker_name, safe_limit)
+            javlibrary_results = fetch_library()
             javlibrary_ids = {canonical_av_id(item.get("id")) for item in javlibrary_results if isinstance(item, dict)}
             if force_refresh or len(javlibrary_ids) < safe_limit:
                 dmm_results = fetch_dmm()
@@ -290,13 +294,13 @@ class MakerListings:
         elif source_strategy == "javdb":
             javdb_results = fetch_javdb()
             if len(merge_av_sources(javdb_results)) < safe_limit:
-                javlibrary_results = self.library_catalog.javlibrary_maker_avs(maker_name, safe_limit)
+                javlibrary_results = fetch_library()
             if len(merge_av_sources(javdb_results, javlibrary_results)) < safe_limit:
                 dmm_results = fetch_dmm()
         else:
             dmm_results = fetch_dmm()
             if len(merge_av_sources(dmm_results)) < safe_limit or source_strategy == "auto":
-                javlibrary_results = self.library_catalog.javlibrary_maker_avs(maker_name, safe_limit)
+                javlibrary_results = fetch_library()
             if len(merge_av_sources(javdb_results, javlibrary_results, dmm_results)) < safe_limit:
                 javdb_results = fetch_javdb()
         dmm_results = [
@@ -320,6 +324,11 @@ class MakerListings:
         ]
         results = self.filter_avs_by_actor_limit(results, context="maker_listing")
         results = sort_maker_listing_items(results, maker_name)
+        if report is not None:
+            report.update(javlibrary=len(javlibrary_results), dmm=len(dmm_results),
+                          javdb=len(javdb_results), strategy=source_strategy)
+            if source_strategy == "javlibrary" and not javlibrary_results:
+                report.setdefault("javlibrary_status", "empty")
         self.services.log("info", "maker", "厂牌发售数据源合并完成", {
             "stage": "maker_listing_merged",
             "maker": maker_name,
@@ -331,40 +340,74 @@ class MakerListings:
         })
         return results
 
-    def cached_listing(self, page_url: str, limit: int = 60, *, force_refresh: bool = False, maker_name: str = "") -> list[dict[str, Any]]:
+    def cached_listing(self, page_url: str, limit: int = 60, *, force_refresh: bool = False,
+                       maker_name: str = "", prefer_cache: bool = False, info=None) -> list[dict[str, Any]]:
         url = str(page_url or "").strip()
         if not url:
             return []
-        safe_limit = max(1, min(60, int(limit or 60)))
-        resolved_maker_name = self.maker_name_for_listing_url(url, maker_name)
-        source_strategy = self.maker_listing_source_strategy(resolved_maker_name, url)
-        key = hashlib.sha256(f"v21|{url}|{resolved_maker_name}|{source_strategy}".encode("utf-8")).hexdigest()
-        if force_refresh:
-            results = self.fetch_listing_sources(url, resolved_maker_name, safe_limit, force_refresh=True)
-            if results:
-                self.metadata_cache.cache_set("listing", key, [public_metadata_item(item) for item in results], METADATA_MAKER_LISTING_TTL)
-                self.details.remember_av_summaries(results)
-            return results[:safe_limit]
-        cached = self.metadata_cache.cache_get("listing", key)
-        cached_count = len(cached) if isinstance(cached, list) else 0
-        if isinstance(cached, list) and cached_count > 0:
-            result = [
-                public_metadata_item(explain_match({**item, "_cache_hit": True}, default_reason="sqlite_cache", default_confidence="high"))
-                for item in cached
-                if isinstance(item, dict)
-            ]
+        limit = max(1, min(60, int(limit or 60)))
+        name = self.maker_name_for_listing_url(url, maker_name)
+        strategy = self.maker_listing_source_strategy(name, url)
+        key = hashlib.sha256(f"v21|{url}|{name}|{strategy}".encode("utf-8")).hexdigest()
+        cache = self.metadata_cache
+        current = cache.cache_get("listing", key)
+        previous = current or cache.cache_get("listing", key, allow_stale=True)
+        previous = [v for v in previous if isinstance(v, dict)] if isinstance(previous, list) else []
+        previous = self.filter_avs_by_actor_limit(previous, context="listing_cache")
+        metadata = cache.cache_get("listing_info", key, allow_stale=True) if previous else {}
+        metadata = metadata if isinstance(metadata, dict) else {}
+
+        def present(rows, details, *, cached=False, stale=False, refresh=False, failed=False):
+            if info is not None:
+                info.update(details, cached=cached, stale=stale, refresh=refresh, failed=failed,
+                            total=len(rows), more=(limit < 60 and (len(rows) >= limit or
+                                (bool(rows) and details.get("requested", 0) < 60))))
+            if cached:
+                return [public_metadata_item(explain_match({**item, "_cache_hit": True},
+                    default_reason="sqlite_cache", default_confidence="high")) for item in rows[:limit]]
+            return rows[:limit]
+
+        # 15/29/... include the UI's single extra row. An incomplete first screen
+        # stays instant. Explicit expansion may extend a short catalog to 60.
+        expand = limit > 15 and len(previous) < limit - 1 and metadata.get("requested", 0) < 60
+        if not force_refresh and previous and not expand and (current or prefer_cache):
             self.services.log("info", "metadata-cache", "厂牌发售命中 SQLite 缓存", {
-                "stage": "listing_sqlite_cache_hit",
-                "maker": resolved_maker_name,
-                "count": len(cached),
-                "limit": safe_limit,
-                "partial": len(cached) < safe_limit,
-            })
-            return self.filter_avs_by_actor_limit(result, context="listing_cache")[:safe_limit]
-        else:
-            result = self.fetch_listing_sources(url, resolved_maker_name, safe_limit, force_refresh=False)
-            if result:
-                self.metadata_cache.cache_set("listing", key, [public_metadata_item(item) for item in result], METADATA_MAKER_LISTING_TTL)
-        items = self.filter_avs_by_actor_limit(result if isinstance(result, list) else [], context="listing_cache")
-        self.details.remember_av_summaries([item for item in items if isinstance(item, dict)])
-        return items[:safe_limit]
+                "stage": "listing_sqlite_cache_hit", "maker": name, "count": len(previous),
+                "limit": limit, "partial": len(previous) < limit, "stale": not current})
+            return present(previous, metadata, cached=True, stale=not current, refresh=not current)
+
+        def load():
+            target = 60 if expand or force_refresh else max(limit, min(60, len(previous)))
+            report = {"requested": target}
+            fresh = self.fetch_listing_sources(url, name, target, force_refresh=force_refresh, report=report)
+            if not fresh or (report.get("javlibrary_status") == "stale"
+                             and not report.get("dmm") and not report.get("javdb") and previous):
+                raise ValueError("厂牌数据源未返回有效新内容")
+            # Keep the existing list format for older versions. A short response
+            # must not evict previously valid pages. New items take precedence.
+            rows, seen = [], set()
+            for item in [*fresh, *previous]:
+                code = canonical_av_id(item.get("id"))
+                if not code or code in seen:
+                    continue
+                seen.add(code)
+                rows.append(public_metadata_item(item))
+                if len(rows) >= 60:
+                    break
+            if not rows:
+                raise ValueError("厂牌没有可用条目")
+            report.update(fetched_at=time.time(), retained=max(0, len(rows) - len(fresh)))
+            cache.cache_set("listing", key, rows, METADATA_MAKER_LISTING_TTL)
+            cache.cache_set("listing_info", key, report, METADATA_MAKER_LISTING_TTL)
+            self.details.remember_av_summaries(fresh)
+            return rows, report
+
+        try:
+            rows, report = cache.refresh("listing", key, load)
+        except Exception:
+            if not previous:
+                raise
+            self.services.log("warning", "metadata-cache", "厂牌更新失败，保留上次结果",
+                              {"stage": "listing_stale", "maker": name})
+            return present(previous, metadata, cached=True, stale=True, failed=True)
+        return present(rows, report)

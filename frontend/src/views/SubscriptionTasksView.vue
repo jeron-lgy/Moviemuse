@@ -16,7 +16,7 @@
       <div class="panel-head">
         <div>
           <h2>定时任务</h2>
-          <p>保存后由后台轮询线程按 cron 执行。立即执行会直接跑当前任务链路。</p>
+          <p>保存后按计划更新。缓存维护与自动下载独立，启用女优轮询可能新增订阅。</p>
         </div>
         <span class="mm-pill">{{ tasks.length }} 个任务</span>
       </div>
@@ -36,16 +36,21 @@
           <div>
             <strong>{{ task.name }}</strong>
             <em>{{ task.id }}</em>
+            <BaseSwitch v-if="task.switch" v-model="enabledEdits[task.id]" :aria-label="task.name + '定时执行'" label="定时执行" />
           </div>
           <input v-model.trim="cronEdits[task.id]" aria-label="cron">
           <span class="next-run" :class="{ invalid: nextRunPreviews[task.id]?.invalid }">
             {{ nextRunPreviews[task.id]?.label || '未设置' }}
             <em v-if="nextRunPreviews[task.id]?.detail">{{ nextRunPreviews[task.id].detail }}</em>
           </span>
-          <span>{{ formatTime(task.last_run_at) }}</span>
+          <span>{{ formatTime(task.last_run_at) }}
+            <em v-if="task.running">正在执行</em>
+            <em v-else-if="task.last_run_at">{{ resultLabel(task.last_result) }}</em>
+            <em v-if="task.success_at && task.success_at !== task.last_run_at">上次成功 {{ formatTime(task.success_at) }}</em>
+          </span>
           <p>{{ task.description }}</p>
-          <BaseButton  type="button" :disabled="runningId === task.id" @click="runTask(task)">
-            {{ runningId === task.id ? '执行中' : '立即执行' }}
+          <BaseButton type="button" :disabled="task.running || !!runningId" @click="runTask(task)">
+            {{ task.running || runningId === task.id ? '执行中' : '立即执行' }}
           </BaseButton>
         </div>
       </div>
@@ -62,7 +67,7 @@
       <div v-if="recentResult" class="result-summary" :class="{ failed: recentResult.status === 'failed' }">
         <div class="summary-line">
           <strong>{{ taskName(recentResult.task_id) }}</strong>
-          <span>{{ recentResult.status === 'failed' ? '失败' : '成功' }}</span>
+          <span>{{ resultLabel(recentResult) }}</span>
           <em>{{ formatTime(recentResult.ran_at) }}</em>
         </div>
         <p v-for="line in recentResultLines" :key="line">{{ line }}</p>
@@ -76,6 +81,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { api, postJson } from '../lib/api'
+import { BaseSwitch } from '../components/ui'
 
 defineProps({
   embedded: {
@@ -95,6 +101,7 @@ const cronKeys = {
 }
 
 const cronEdits = reactive({})
+const enabledEdits = reactive({})
 const saving = ref(false)
 const runningId = ref('')
 const message = ref('')
@@ -120,14 +127,18 @@ const recentResultLines = computed(() => formatResultRecord(recentResult.value))
 const nextRunPreviews = computed(() => {
   const previews = {}
   for (const task of tasks.value) {
-    previews[task.id] = nextRunPreview(task.id)
+    previews[task.id] = task.enabled === false
+      ? { label: '已暂停', detail: '不会定时执行' }
+      : nextRunPreview(task.id)
   }
   return previews
 })
 
-watch(tasks, (rows) => {
+watch(tasks, (rows, previous = []) => {
   for (const task of rows) {
-    if (!(task.id in cronEdits)) cronEdits[task.id] = task.cron || ''
+    const old = previous.find(v => v.id === task.id)
+    if (!old || cronEdits[task.id] === old.cron) cronEdits[task.id] = task.cron || ''
+    if (!old || enabledEdits[task.id] === old.enabled) enabledEdits[task.id] = task.enabled
   }
 }, { immediate: true })
 
@@ -137,8 +148,13 @@ async function saveCrons() {
   errorMessage.value = ''
   try {
     const payload = {}
-    for (const [taskId, key] of Object.entries(cronKeys)) {
-      payload[key] = cronEdits[taskId] || ''
+    for (const task of tasks.value) {
+      const key = cronKeys[task.id]
+      if (key && task.cron !== cronEdits[task.id]) {
+        if (parseCronExpression(cronEdits[task.id]).status !== 'ok') throw new Error(task.name + ' 的执行时间无效')
+        payload[key] = cronEdits[task.id]
+      }
+      if (task.switch && task.enabled !== enabledEdits[task.id]) payload[task.switch] = enabledEdits[task.id]
     }
     await postJson('/api/subscriptions/settings', payload)
     await refetch()
@@ -171,6 +187,12 @@ async function runTask(task) {
   } finally {
     runningId.value = ''
   }
+}
+
+function resultLabel(record) {
+  if (record?.status === 'failed') return '失败'
+  const errors = record?.result?.errors
+  return (Array.isArray(errors) ? errors.length : Number(errors)) ? '部分失败' : '成功'
 }
 
 function formatTime(value) {
@@ -460,7 +482,7 @@ h1 {
   font-style: normal;
 }
 
-.task-row input {
+.task-row > input {
   min-height: 42px;
   width: 100%;
   padding: 0 12px;

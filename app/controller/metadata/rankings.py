@@ -72,35 +72,36 @@ class DmmRankings:
             "items": items,
         }
 
-    def cached_dmm_ranking(self, kind: str = "movie", term: str = "daily", limit: int = 100, *, force_refresh: bool = False) -> dict[str, Any]:
+    def cached_dmm_ranking(self, kind: str = "movie", term: str = "daily", limit: int = 100, *,
+                           force_refresh: bool = False, prefer_cache: bool = False) -> dict[str, Any]:
         safe_kind = normalize_dmm_ranking_kind(kind)
         safe_term = normalize_dmm_ranking_term(safe_kind, term)
         safe_limit = max(1, min(100, int(limit or 100)))
         key = metadata_cache_key("v2", safe_kind, safe_term, safe_limit)
-        if force_refresh:
-            payload = dmm.get_ranking(safe_kind, safe_term, safe_limit, force_refresh=True)
-            if payload.get("items"):
-                self.metadata_cache.cache_set("dmm_ranking", key, payload, METADATA_DMM_RANKING_TTL)
-                if safe_kind == "movie":
-                    self.details.remember_av_summaries([item for item in payload.get("items", []) if isinstance(item, dict)])
-            return self.public_dmm_ranking(payload, cached=False)
-        cached = self.metadata_cache.cache_get("dmm_ranking", key)
-        if isinstance(cached, dict) and cached.get("items"):
+        cache = self.metadata_cache
+        cached = cache.cache_get("dmm_ranking", key)
+        if not force_refresh and isinstance(cached, dict) and cached.get("items"):
             self.services.log("info", "metadata-cache", "DMM 榜单命中 SQLite 缓存", {
-                "stage": "dmm_ranking_cache_hit",
-                "kind": safe_kind,
-                "term": safe_term,
-                "limit": safe_limit,
-            })
+                "stage": "dmm_ranking_cache_hit", "kind": safe_kind, "term": safe_term, "limit": safe_limit})
             return self.public_dmm_ranking(cached, cached=True)
-        payload = self.metadata_cache.cached_metadata(
-            "dmm_ranking",
-            key,
-            METADATA_DMM_RANKING_TTL,
-            lambda: dmm.get_ranking(safe_kind, safe_term, safe_limit, force_refresh=False),
-        )
-        if isinstance(payload, dict):
+        old = cache.cache_get("dmm_ranking", key, allow_stale=True)
+        has_old = isinstance(old, dict) and bool(old.get("items"))
+        if has_old and prefer_cache and not force_refresh:
+            return dict(self.public_dmm_ranking(old, cached=True), stale=True, refresh=True)
+
+        def load():
+            data = dmm.get_ranking(safe_kind, safe_term, safe_limit, force_refresh=force_refresh)
+            if not isinstance(data, dict) or not data.get("items"):
+                raise ValueError("榜单为空，未更新缓存")
+            cache.cache_set("dmm_ranking", key, data, METADATA_DMM_RANKING_TTL)
             if safe_kind == "movie":
-                self.details.remember_av_summaries([item for item in payload.get("items", []) if isinstance(item, dict)])
-            return self.public_dmm_ranking(payload, cached=False)
-        return {"kind": safe_kind, "term": safe_term, "source": "dmm", "cached": False, "fetched_at": 0, "items": []}
+                self.details.remember_av_summaries([item for item in data["items"] if isinstance(item, dict)])
+            return data
+        try:
+            return self.public_dmm_ranking(cache.refresh("dmm_ranking", key, load), cached=False)
+        except Exception:
+            if not has_old:
+                raise
+            self.services.log("warning", "metadata-cache", "榜单更新失败，保留上次结果",
+                              {"stage": "dmm_ranking_stale", "kind": safe_kind, "term": safe_term})
+            return dict(self.public_dmm_ranking(old, cached=True), stale=True, failed=True)

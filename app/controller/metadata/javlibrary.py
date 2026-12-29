@@ -233,7 +233,7 @@ class JavLibraryCatalog:
             self.metadata_cache.cache_set("javlibrary_actor_avs", key, [public_metadata_item(item) for item in normalized], METADATA_JAVLIBRARY_LIST_TTL)
         return normalized[:limit]
 
-    def javlibrary_maker_avs(self, maker_name: str, limit: int) -> list[dict[str, Any]]:
+    def javlibrary_maker_avs(self, maker_name: str, limit: int, *, force=False, report=None) -> list[dict[str, Any]]:
         urls = javlibrary_urls_for_maker(maker_name)
         if not urls:
             return []
@@ -242,7 +242,7 @@ class JavLibraryCatalog:
             scope = javlibrary_maker_scope(url)
             key = metadata_cache_key("url", url)
             cached = self.metadata_cache.cache_get("javlibrary_maker_avs", key)
-            if isinstance(cached, list):
+            if isinstance(cached, list) and cached and not force and len(cached) >= min(limit, 20):
                 merged.extend(
                     {**item, "source_scope": item.get("source_scope") or scope} for item in cached
                     if isinstance(item, dict) and not javlibrary_seed_disallowed({"id": item.get("id", ""), "title": item.get("title", "")})
@@ -250,8 +250,19 @@ class JavLibraryCatalog:
                 continue
             try:
                 items = javlibrary_get_listing_avs(url, limit=max(limit, 20), retries=0, timeout_ms=45000)
+                normalized = []
+                for item in items:
+                    av_id = canonical_av_id(item.get("id") or item.get("code"))
+                    if not av_id or javlibrary_seed_disallowed({"id": av_id, "title": item.get("title", "")}):
+                        continue
+                    normalized.append({**item, "id": av_id, "source": "javlibrary",
+                                       "maker": maker_name, "source_scope": scope})
+                if not normalized:
+                    raise ValueError("厂牌页未解析到有效作品，请核对数据源")
             except Exception as exc:
                 stale = self.metadata_cache.cache_get("javlibrary_maker_avs", key, allow_stale=True)
+                if report is not None:
+                    report["javlibrary_status"] = "stale" if stale else "error"
                 if isinstance(stale, list):
                     self.services.log("warning", "javlibrary", "JavLibrary 厂牌抓取失败，返回过期缓存", {
                         "stage": "javlibrary_maker_avs_stale",
@@ -271,16 +282,7 @@ class JavLibraryCatalog:
                     "error": str(exc),
                 })
                 continue
-            normalized: list[dict[str, Any]] = []
-            for item in items:
-                av_id = canonical_av_id(item.get("id") or item.get("code"))
-                if not av_id:
-                    continue
-                if javlibrary_seed_disallowed({"id": av_id, "title": item.get("title", "")}):
-                    continue
-                normalized.append({**item, "id": av_id, "source": "javlibrary", "maker": maker_name, "source_scope": scope})
-            if normalized:
-                self.metadata_cache.cache_set("javlibrary_maker_avs", key, [public_metadata_item(item) for item in normalized], METADATA_JAVLIBRARY_LIST_TTL)
-                merged.extend(normalized)
+            self.metadata_cache.cache_set("javlibrary_maker_avs", key, [public_metadata_item(item) for item in normalized], METADATA_JAVLIBRARY_LIST_TTL)
+            merged.extend(normalized)
         dedupe_order = sorted(merged, key=lambda item: 1 if str(item.get("source_scope") or "").lower() == "label" else 0)
         return sort_javlibrary_maker_items(merge_av_sources(dedupe_order))[:limit]

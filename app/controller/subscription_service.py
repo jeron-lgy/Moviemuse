@@ -615,6 +615,10 @@ class SubscriptionService:
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             settings = self.data.setdefault("settings", {})
+            for key in ("maker_refresh_enabled", "ranking_refresh_enabled", "asset_maintenance_enabled",
+                        "actress_poll_enabled"):
+                if isinstance(payload.get(key), bool):
+                    settings[key] = payload[key]
             if "poll_enabled" in payload:
                 settings["poll_enabled"] = bool(payload.get("poll_enabled"))
             if "actress_cron" in payload:
@@ -1152,9 +1156,15 @@ class SubscriptionService:
                 if not isinstance(results, dict):
                     results = {}
                     settings["last_task_results"] = results
+                prior = results.get(task_id) or {}
+                success = prior.get("success_at", prior.get("ran_at", 0)
+                                    if prior.get("status") == "ok" and not (prior.get("result") or {}).get("errors") else 0)
+                if status == "ok" and not result.get("errors"):
+                    success = settings[at_key]
                 results[task_id] = {
                     "task_id": task_id,
                     "ran_at": settings[at_key],
+                    "success_at": success,
                     "status": status if status in {"ok", "failed"} else "ok",
                     "result": result,
                 }

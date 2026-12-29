@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -23,6 +24,18 @@ AUTOMATION_NOTIFICATION_EVENTS: dict[str, str] = {
     "av_download": "automation_av_download",
     "wash_download": "automation_wash_download",
 }
+
+CACHE_TASKS = frozenset({"maker_refresh", "ranking_refresh", "asset_maintenance"})
+CATALOG_TASKS = CACHE_TASKS | {"actress_poll"}
+
+
+def scheduled(task_id: str, settings: dict[str, Any]) -> bool:
+    if os.getenv("MOVIEMUSE_ACCEPTANCE") == "1" or os.getenv("MOVIEMUSE_SAFE_MODE") == "1":
+        return False
+    if resident.production():
+        # The legacy master switch must stay off. Only catalog jobs may run here.
+        return task_id in CATALOG_TASKS and settings.get(task_id + "_enabled", task_id in CACHE_TASKS) is True
+    return settings.get("poll_enabled", True) is True
 
 
 def automation_result_status(result: dict[str, Any]) -> str:
@@ -71,6 +84,8 @@ class SubscriptionSchedule:
     subscription_poll_stop: threading.Event
     subscription_polling: SubscriptionPolling
     task_recovery: TaskRecovery
+    _running: set[str] = field(default_factory=set, init=False, compare=False)
+    _mutex: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False)
 
     def subscription_tasks_payload(self) -> list[dict[str, Any]]:
         sub_settings = self.services.subscriptions().get_settings()
@@ -134,7 +149,16 @@ class SubscriptionSchedule:
             },
         ]
         if resident.production():
-            return [r for r in rows if r["id"] not in {"av_download", "wash_download", "postprocess_qb"}]
+            rows = [r for r in rows if r["id"] in CATALOG_TASKS]
+        for row in rows:
+            key = row["id"]
+            last = row["last_result"]
+            row.update(enabled=scheduled(key, sub_settings), running=key in self._running,
+                       success_at=last.get("success_at", last.get("ran_at", 0)
+                           if last.get("status") == "ok" and not (last.get("result") or {}).get("errors") else 0))
+            if resident.production() and not (os.getenv("MOVIEMUSE_ACCEPTANCE") == "1"
+                                              or os.getenv("MOVIEMUSE_SAFE_MODE") == "1"):
+                row["switch"] = key + "_enabled"
         return rows
 
     def notify_automation_task_completed(self, task_id: str, result: dict[str, Any]) -> None:
@@ -155,6 +179,17 @@ class SubscriptionSchedule:
         })
 
     def run_subscription_task(self, task_id: str, *, minute_key: str | None = None) -> dict[str, Any]:
+        with self._mutex:
+            if task_id in self._running:
+                raise HTTPException(409, "任务正在执行，请稍后查看结果")
+            self._running.add(task_id)
+        try:
+            return self._execute(task_id, minute_key)
+        finally:
+            with self._mutex:
+                self._running.discard(task_id)
+
+    def _execute(self, task_id, minute_key):
         if resident.production() and task_id in {"av_download", "wash_download", "postprocess_qb"}:
             raise HTTPException(409, "标准库统一跟踪下载和派发，请在订阅页管理自动订阅")
         service = self.services.subscriptions()
@@ -208,22 +243,47 @@ class SubscriptionSchedule:
         )
         if resident.production():
             schedules = tuple(row for row in schedules if row[0] not in {"av_download", "wash_download"})
+        previous = {}
         while not self.subscription_poll_stop.is_set():
             try:
                 service = self.services.subscriptions()
                 settings = service.get_settings()
-                if settings.get("poll_enabled", True):
-                    now = local_now()
-                    minute_key = now.strftime("%Y-%m-%d %H:%M")
-                    for task_id, cron_key, last_key in schedules:
-                        if settings.get(last_key) == minute_key or not self.cron_matches(str(settings.get(cron_key) or ""), now):
-                            continue
-                        current = service.get_settings()
-                        if self.subscription_poll_stop.is_set() or not current.get("poll_enabled", True):
-                            break
-                        if current.get(cron_key) != settings.get(cron_key) or current.get(last_key) == minute_key:
-                            continue
+                now = local_now().replace(second=0, microsecond=0)
+                for task_id, cron_key, last_key in schedules:
+                    cron = settings.get(cron_key) or ""
+                    enabled = scheduled(task_id, settings)
+                    prior = previous.get(task_id)
+                    previous[task_id] = (cron, enabled, now)
+                    if not enabled:
+                        continue
+                    due = now if self.cron_matches(cron, now) else None
+                    last_at = settings.get(last_key.replace("_minute", "_at")) or 0
+                    if not due and resident.production() and task_id in CACHE_TASKS:
+                        # Catch up only one cache window. Never replay subscriptions or downloads.
+                        since = prior[2] if prior and prior[:2] == (cron, True) else now
+                        if not prior and last_at:
+                            since = datetime.fromtimestamp(last_at, now.tzinfo)
+                        minute = now - timedelta(minutes=1)
+                        while minute > since and minute >= now - timedelta(days=3):
+                            if self.cron_matches(cron, minute):
+                                due = minute
+                                break
+                            minute -= timedelta(minutes=1)
+                    if not due or (task_id in CACHE_TASKS and last_at >= due.timestamp()):
+                        continue
+                    minute_key = due.strftime("%Y-%m-%d %H:%M")
+                    current = service.get_settings()
+                    if self.subscription_poll_stop.is_set():
+                        break
+                    if (not scheduled(task_id, current) or current.get(cron_key) != cron
+                            or current.get(last_key) == minute_key
+                            or (task_id in CACHE_TASKS and (current.get(last_key.replace("_minute", "_at")) or 0)
+                                >= due.timestamp())):
+                        continue
+                    try:
                         self.run_subscription_task(task_id, minute_key=minute_key)
+                    except Exception as exc:
+                        print(f"[CatalogPoll] {task_id}: {exc}", flush=True)
             except Exception as exc:
                 print(f"[CatalogPoll] error: {exc}", flush=True)
             self.subscription_poll_stop.wait(30)

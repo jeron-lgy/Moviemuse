@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import threading
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..catalog import canonical_av_id
@@ -16,6 +18,28 @@ def metadata_cache_key(*parts: object) -> str:
 @dataclass
 class MetadataCache:
     services: ControllerServices
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _loads: dict[tuple[str, str], Future] = field(default_factory=dict, init=False)
+
+    def refresh(self, namespace: str, key: str, fetch: Callable[[], Any]) -> Any:
+        """A scheduled refresh and an open page share the same in-flight request."""
+        ident = (namespace, key)
+        with self._lock:
+            pending = self._loads.get(ident)
+            if pending is None:
+                future = self._loads[ident] = Future()
+        if pending is not None:
+            return pending.result()
+        try:
+            value = fetch()
+            future.set_result(value)
+            return value
+        except BaseException as error:
+            future.set_exception(error)
+            raise
+        finally:
+            with self._lock:
+                self._loads.pop(ident, None)
 
     def cache_get(self, namespace: str, key: str, *, allow_stale: bool = False) -> Any | None:
         return self.services.subscriptions().get_metadata_cache(namespace, key, allow_stale=allow_stale)
