@@ -261,10 +261,11 @@ class PublicationReviewTests(unittest.TestCase):
                 self.assertTrue(self.finished.wait(5))
             self.assertEqual(digest.call_count, 1)
         self.assertEqual(self.call("status", plan)["state"], "stopped")
+        self.assertTrue(all(j.get("publication_recheck") for j in self.store.restore().values()))
         self.assertIsNone(self.idle())
         self.assertEqual(self.reload(), 2)
         self.assertEqual(self.run_review()["done"], 2)
-        self.assertTrue(all(j.get("publication_recheck") for j in self.store.restore().values()))
+        self.assertEqual(self.reload(), 0)
 
     def test_expired_preview_busy_output_or_new_file_at_original_path(self):
         job = self.job()
