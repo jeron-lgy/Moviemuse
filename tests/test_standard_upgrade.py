@@ -15,7 +15,7 @@ from app.controller.postprocess_service import PostprocessService
 from app.controller.playback_versions import PlaybackVersions
 from app.controller.subscriptions import trial, resident, upgrade_runner, release_policy, upgrades, standard_runner
 from app.controller.subscriptions.release import release_profile, archive_source
-from app.controller.subscriptions import manual_wash
+from app.controller.subscriptions import manual_wash, stages
 from fastapi import HTTPException
 from app.shared.transcode_output import file_identity, output_digest
 
@@ -204,10 +204,63 @@ class Acquisition(_Baseline):
         self.assertEqual(self.row["qb_hash"], self.parent["hash"])
         self.assertEqual(self.t.read_bytes(), b"old_av1")
 
+    def test_subscription_without_standard_history_keeps_independent_candidate_only(self):
+        resident.path(self.parent["run"]).unlink()
+        with self.post._connect() as db:
+            db.execute("DELETE FROM media_versions")
+            db.execute("DELETE FROM qb_torrents")
+            db.execute("DELETE FROM postprocess_tasks")
+        self.row.pop("qb_hash")
+        original = dict(self.row)
+        self.assertTrue(self.manual(**self.selection(detached=True))["candidate_only"])
+        job, = resident.active()
+        runner = upgrade_runner.UpgradeJob(self.services, self.client, Mock(), Mock(), job)
+        runner.tick()
+        self.assertEqual(job["phase"], "downloading")
+        task = self.post.get_task(job["task"])
+        self.assertFalse(task["source_version_id"])
+        progress = stages.snapshot(job, task)
+        self.assertEqual([s["key"] for s in progress["stages"]], ["download", "original"])
+        self.assertEqual(progress["active"], "download")
+        self.post.update_task(job["task"], status="downloading")
+        runner.step("stage", "fixture", source="DEMO-123-LTX.mp4", size=8)
+        with patch.object(upgrade_runner, "seed_receipt") as seed, patch.object(upgrade_files, "plan") as plan:
+            runner.tick()
+            seed.assert_called_once()
+            plan.assert_not_called()
+        task = self.post.get_task(job["task"])
+        stages.attach([task], resident.jobs())
+        progress = task["standard_progress"]
+        self.assertEqual(progress["status"], "completed")
+        self.assertFalse(progress["published"])
+        self.assertTrue(all(s["state"] == "done" for s in progress["stages"]))
+        self.assertEqual(task["status"], "archived")
+        self.assertFalse(self.post.active_version(self.av))
+        self.assertEqual(self.row, original)
+        self.assertEqual(self.t.read_bytes(), b"old_av1")
+
+    def test_partial_source_snapshot_can_only_offer_independent_download(self):
+        self.parent["record"].pop("original_codec")
+        resident.save(self.parent)
+        self.row.update(mteam_torrent_id="1", mteam_torrent_title="DEMO-123 1080p")
+        with self.post._connect() as db:
+            db.execute("UPDATE media_versions SET metadata_json=json_remove(metadata_json,'$.release_profile')")
+        self.selection(detached=True)
+
+    def test_source_number_conflict_allows_comparison_but_blocks_submission(self):
+        payload = self.selection()
+        self.row["mteam_torrent_id"] = "61"
+        result = self.manual(action="compare", mode="smart")
+        self.assertTrue(result["results"])
+        self.assertFalse(any(r["allowed"] for r in result["results"]))
+        with self.assertRaises(HTTPException):
+            self.manual(**payload)
+        self.assertFalse(self.calls)
+
     def test_manual_selection_requires_same_release_and_explicit_confirmation(self):
         payload = self.selection()
         for change in (dict(confirmed=False), dict(binding="stale"), dict(expires=0),
-                       dict(torrent_id="13"), dict(identity="0"*64)):
+                       dict(expires=payload["expires"] - 120), dict(torrent_id="13"), dict(identity="0"*64)):
             with self.assertRaises(HTTPException):
                 self.manual(**dict(payload, **change))
         self.search.return_value["results"][0]["title"] = "DEMO-123 4K LTX"

@@ -48,6 +48,17 @@ def snapshot(job, task):
     add("original", "片源核对" if upgrade else "原片播放", linked,
         {"linking":"建链中","metadata":"识别中","stage":"核验中"}.get(state, ""),
         "已核对" if upgrade else "可播放")
+    if ((job.get("upgrade") or {}).get("manual") or {}).get("candidate_only"):
+        active = stages[-1 if downloaded else 0]
+        if held:
+            active.update(state="held", text="待核对")
+        if job.get("candidate_saved"):
+            active.update(state="done", text="已核对", percent=100)
+        return dict(stages=stages, active=active["key"], phase=phase, updated=job.get("updated", 0),
+                    status="completed" if job.get("candidate_saved") else "failed" if held else "running",
+                    message=job.get("message", ""), original=False, original_subtitles=False, published=False,
+                    final_subtitles=False, manual_subtitle_selection=False, upgrade=True, candidate_only=True,
+                    metadata_missing=[])
     encoding = {"waiting_worker":"waiting","ready_to_run":"waiting","dispatching":"派发中",
                 "sent_to_worker":"已派发","transcoding":"编码中","worker_done":"核验中",
                 "transcode_validating":"核验中"}.get(status, "")
@@ -102,7 +113,8 @@ def snapshot(job, task):
 def attach(tasks, jobs):
     from .resident import RESUMABLE
 
-    by_id = {j["task"]:j for j in jobs if j.get("task") and j.get("hash") and j["phase"] != "skipped"}
+    by_id = {j["task"]:j for j in jobs if j.get("task") and j.get("hash")
+             and (j["phase"] != "skipped" or j.get("candidate_saved"))}
     subtitle_ids = set()
     for task in tasks:
         job = by_id.get(task["id"])

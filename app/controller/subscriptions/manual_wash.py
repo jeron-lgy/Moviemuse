@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import time
 
 import httpx
@@ -90,33 +91,41 @@ def verify_anchor(services, manual):
 def _profile(row, parent, version, post, *, probe):
     """Reconstruct only from this version's own source. Never turn AI subtitles into source Chinese."""
     meta = version.get("metadata") or {}
-    if meta.get("release_profile"):
-        return meta["release_profile"], "原片档案"
+    profile = meta.get("release_profile")
+    if isinstance(profile, dict) and isinstance(profile.get("edition"), str) and type(profile.get("source_chinese")) is bool:
+        if policy.tier_name(profile) in policy.TIERS:
+            return profile, "原片档案"
     record = parent.get("record") or {}
-    matched = bool(parent and row.get("qb_hash") == parent.get("hash") == record.get("hash")
-                   and parent.get("task") == meta.get("task_id") and record.get("owner"))
+    matched = bool(parent.get("hash") and row.get("qb_hash") == parent["hash"] == record.get("hash")
+                   and parent.get("task") and parent["task"] == meta.get("task_id") and record.get("owner"))
     data = (post.get_task(parent["task"]) or {}).get("data", {}) if matched else {}
-    title = row.get("mteam_torrent_title") or data.get("selected_torrent_title")
-    tid = row.get("mteam_torrent_id") or data.get("selected_torrent_id")
+    saved = data.get("release_profile")
+    if not isinstance(saved, dict):
+        saved = {}
+    title = row.get("mteam_torrent_title") or data.get("selected_torrent_title") or saved.get("title")
+    tid = row.get("mteam_torrent_id") or data.get("selected_torrent_id") or saved.get("torrent_id")
     if not (title or tid or matched):
         return None, "缺少原片档案"
-    source = parent["source"] if matched else ""
+    source = parent.get("source", "") if matched else ""
     profile = release_profile({"title": title, "id": tid}, source)
-    if not matched:
-        return profile, "历史订阅资料，仅供比较"
-    if (data.get("selected_torrent_id") and str(tid) != str(data["selected_torrent_id"])):
+    if any(other and str(tid) != str(other) for other in (data.get("selected_torrent_id"), saved.get("torrent_id"))):
         return None, "原种子编号冲突"
+    if (not source or not parent.get("size") or not record.get("sha256") or not record.get("original_codec")):
+        return profile, "历史订阅资料，仅供比较"
+    if (isinstance(saved.get("edition"), str) and type(saved.get("source_chinese")) is bool
+            and policy.tier_name(saved) in policy.TIERS and saved.get("torrent_id")):
+        profile = saved
     original = dict(record)
     if probe and (not original.get("original_height") or not original.get("original_width")):
         # Only inspect an owned, single, fixed standard source. No user-supplied paths.
-        path = standard.paths(parent)[0].source
         try:
+            path = standard.paths(parent)[0].source
             if (str(path) == record.get("source") and path.resolve(strict=True) == path
                     and file_identity(path)["size"] == parent.get("size") and path.stat().st_nlink == 1):
                 video, = (s for s in standard.run_ffprobe(path)["streams"] if s.get("codec_type") == "video"
                           and not s.get("disposition", {}).get("attached_pic"))
                 original.update(original_height=video["height"], original_width=video["width"])
-        except (OSError, KeyError, ValueError, RuntimeError):
+        except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
             pass
     profile = archive_source(profile, original, source, parent["size"])
     return profile, "从原订阅、任务和做种记录补充"
@@ -146,6 +155,9 @@ def context(services, av, mode, *, probe=True):
         blocked = "影片已受保护或列入不再下载"
     elif origin == "原种子编号冲突":
         blocked = origin
+    elif previous and any(previous.get(key) and row.get(field) and str(previous[key]) != str(row[field])
+                          for key, field in (("torrent_hash", "qb_hash"), ("torrent_id", "mteam_torrent_id"))):
+        blocked = "原种子与当前订阅不一致，请先核对关联"
     elif any(j["av"] == av and j["phase"] not in resident.TERMINAL for j in history):
         blocked = "已有标准库任务，请先查看进度"
     tasks = post.tasks_for_av(av)
@@ -182,9 +194,10 @@ def find(services, search, av, mode, *, probe=True):
                          reason=reason or decision["reason"], allowed=bool(decision["allowed"] and not reason and not blocked),
                          identity=_identity(p)))
     rows.sort(key=lambda item: not item["allowed"])
+    expires = int(time.time()) + 900
     return dict(av=av, mode=mode, previous=policy.public_profile(previous, values), origin=origin,
                 blocked=blocked, candidate_only=manual["candidate_only"], results=rows,
-                binding=fingerprint(manual), expires=int(time.time()) + 900)
+                binding=fingerprint([manual, expires]), expires=expires)
 
 
 def submit(services, client, search, av, mode, payload):
@@ -193,7 +206,7 @@ def submit(services, client, search, av, mode, payload):
     require(type(expires) is int and time.time() < expires <= time.time() + 901, "比较结果已过期，请重新搜索")
     manual, parent, _, _, _, blocked, _ = context(services, av, mode)
     require(not blocked, blocked)
-    require(payload.get("binding") == fingerprint(manual) and payload.get("candidate_only") is manual["candidate_only"],
+    require(payload.get("binding") == fingerprint([manual, expires]) and payload.get("candidate_only") is manual["candidate_only"],
             "影片或处理方式已变化，请重新比较")
     tid, identity = payload.get("torrent_id"), payload.get("identity")
     require(isinstance(tid, str) and re.fullmatch(r"\d{1,20}", tid)
