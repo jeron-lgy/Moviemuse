@@ -28,12 +28,13 @@ from app.main import app, standard_queue, controller_services, subscription_api
 from app.controller.subscriptions import resident, release_policy
 routes = list(app.openapi()['paths'])
 payload = subscription_api.api_get_subscribed_av()
-print(json.dumps([bool(standard_queue), len([x for x in routes if '/standard/' in x or '/standard-' in x]),
+print(json.dumps([bool(standard_queue), '/api/subscriptions/standard/wash' in routes,
+                  len([x for x in routes if '/standard/' in x or '/standard-' in x]),
                   payload['single_trial']['resident'], release_policy.load()['settings']['automatic'],
                   controller_services.subscriptions().get_settings()['poll_enabled']]))
 """
         result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, check=True, timeout=60)
-        self.assertEqual(json.loads(result.stdout.splitlines()[-1]), [True, 9, True, False, False])
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1]), [True, True, 10, True, False, False])
 
     def test_standard_settings_and_pinned_service(self):
         services = Mock()
