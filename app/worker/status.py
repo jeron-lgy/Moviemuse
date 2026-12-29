@@ -125,6 +125,15 @@ def build_activity_items(subtitle_jobs: list[SubtitleJob], transcode_items_raw: 
     return sorted(subtitle_items + transcode_items, key=lambda item: float(item.get("updated_at") or item.get("created_at") or 0), reverse=True)
 
 
+def _runtime_advertisement() -> dict[str, Any]:
+    """Expose one consistent pause snapshot to both the local UI and older controllers."""
+    runtime = worker_runtime_control.snapshot()
+    protocol = advertisement()
+    if not runtime["compute_enabled"]:
+        protocol["capabilities"] = [item for item in protocol["capabilities"] if item != "library_handoff"]
+    return {**runtime, **protocol}
+
+
 def worker_console_payload(service: SubtitleService) -> dict[str, Any]:
     model_service = get_worker_model_service()
     _, _, data_dir = settings()
@@ -143,8 +152,7 @@ def worker_console_payload(service: SubtitleService) -> dict[str, Any]:
     return {
         "status": "ok",
         "online": True,
-        **worker_runtime_control.snapshot(),
-        **advertisement(),
+        **_runtime_advertisement(),
         "worker_id": worker_id(),
         "hostname": platform.node() or "Windows Worker",
         "updated_at": now,
@@ -253,16 +261,10 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
     inventory["items"] = inventory.pop("jobs")[:10]
     gpus = gpu_summary()
     safe_limits = worker_safe_concurrency_limits(gpus)
-    runtime = worker_runtime_control.snapshot()
-    protocol = advertisement()
-    if not runtime["compute_enabled"]:
-        # Older controllers only check this capability before a handoff.
-        protocol["capabilities"] = [c for c in protocol["capabilities"] if c != "library_handoff"]
     return {
         "status": "ok",
         "online": True,
-        **runtime,
-        **protocol,
+        **_runtime_advertisement(),
         "mode": "local",
         "isolated_subtitle_repair": True,
         "worker_id": worker_id(),

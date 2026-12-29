@@ -36,6 +36,24 @@ class ComputeBoundaryTests(TestCase):
             self.assertFalse(pairing.consume_worker_pairing_code("１２３４５６"))
             self.assertTrue(pairing.consume_worker_pairing_code("123456"))
 
+    def test_paused_advertisement_keeps_review_but_hides_handoff_until_resume(self):
+        from app.worker import status
+        from app.worker.worker_service import WorkerRuntimeControl
+
+        runtime = WorkerRuntimeControl(self.root)
+        with patch.object(status, "worker_runtime_control", runtime):
+            runtime.set_enabled(False)
+            paused = status._runtime_advertisement()
+            self.assertFalse(paused["compute_enabled"])
+            self.assertIn("history_review", paused["capabilities"])
+            self.assertNotIn("library_handoff", paused["capabilities"])
+            runtime.set_enabled(True)
+            resumed = status._runtime_advertisement()
+            self.assertTrue(resumed["compute_enabled"])
+            self.assertIn("library_handoff", resumed["capabilities"])
+            self.assertNotIn("library_handoff", paused["capabilities"])
+            self.assertGreater(resumed["maintenance_resumed_at"], 0)
+
     def test_paused_worker_rejects_all_handoff_phases(self):
         worker = FastAPI()
         enabled = Mock(side_effect=HTTPException(503, "paused"))
