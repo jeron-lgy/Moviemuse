@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -65,32 +67,60 @@ class WorkerRuntimeControl:
     def __init__(self, directory: Path | None = None) -> None:
         self._lock = threading.RLock()
         self._pause = directory / "worker-paused" if directory else None
+        self._resume = directory / "worker-last-resume" if directory else None
         self._enabled = self._pause is None or not self._pause.exists()
         self._changed_at = time.time()
+        self._resumed_at = self._read_resume()
+
+    def _read_resume(self) -> float | None:
+        # A process restart isn't a resume. Never treat a damaged marker as a new install.
+        if self._resume is None:
+            return 0.0
+        try:
+            value = float(self._resume.read_text(encoding="ascii"))
+            return value if math.isfinite(value) and value > 0 else None
+        except FileNotFoundError:
+            return 0.0
+        except (OSError, ValueError):
+            return None
+
+    @contextmanager
+    def enabled_section(self):
+        """Serialize short receipt writes and readiness probes with the pause acknowledgement."""
+        with self._lock:
+            yield self._enabled
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "compute_enabled": self._enabled,
                 "runtime_changed_at": self._changed_at,
+                "maintenance_resumed_at": self._resumed_at,
             }
 
     def set_enabled(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
             next_value = bool(enabled)
             if self._enabled != next_value:
+                now = time.time()
                 if self._pause is not None:
                     if next_value:
+                        # Publish the cutoff before lifting the durable pause, including after an upgrade.
+                        temporary = self._resume.with_suffix(".tmp")
+                        with temporary.open("w", encoding="ascii") as handle:
+                            handle.write(str(now))
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.replace(temporary, self._resume)
                         self._pause.unlink(missing_ok=True)
                     else:
                         self._pause.parent.mkdir(parents=True, exist_ok=True)
                         self._pause.touch(mode=0o600)
                 self._enabled = next_value
-                self._changed_at = time.time()
-            return {
-                "compute_enabled": self._enabled,
-                "runtime_changed_at": self._changed_at,
-            }
+                self._changed_at = now
+                if next_value:
+                    self._resumed_at = now
+            return self.snapshot()
 
     def require_enabled(self) -> None:
         with self._lock:

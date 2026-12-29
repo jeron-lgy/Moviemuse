@@ -93,9 +93,25 @@ def journal_for(job):
     return journal
 
 
-def worker_inventory(compute):
-    status = compute.status()
-    require(status.get("online") and "library_handoff" in status.get("capabilities", []), "原算力端离线或版本不兼容")
+def runtime(status):
+    enabled = status.get("compute_enabled")
+    require(status.get("online") is True and status.get("worker_id") and type(enabled) is bool
+            and (not enabled or "library_handoff" in status.get("capabilities", [])),
+            "原算力端离线或暂停状态无法确认")
+    return (status["worker_id"], enabled, status.get("runtime_changed_at"), status.get("maintenance_resumed_at"))
+
+
+def automatic_allowed(status, expires):
+    # Older nodes can't tell whether a deadline passed while they were paused.
+    _, enabled, changed, resumed = runtime(status)
+    return (enabled and type(changed) in (float, int) and math.isfinite(changed) and changed > 0
+            and type(resumed) in (float, int) and math.isfinite(resumed) and 0 <= resumed <= changed
+            and (expires is None or expires > resumed))
+
+
+def worker_inventory(compute, status=None):
+    status = status if status is not None else compute.status()
+    runtime(status)
     inventory = compute.get("/api/transcode/jobs?limit=0")
     storage_status = inventory.get("storage") or {}
     jobs = {x["id"]:x for x in inventory["jobs"]}
@@ -242,6 +258,13 @@ class Copies:
         released = journal.get("phase") == "released"
         resume = journal.get("phase") in ("releasing", "staged")
         due = not released and expires is not None and expires <= time.time()
+        status = inventory[0]
+        state = runtime(status)
+        if not state[1] and not released:
+            return dict(id=job["av"], run=job["run"], action="paused", automatic=False,
+                        can_archive=False, due=due, expires=expires, confirmed=confirmed, recheck=recheck,
+                        bytes=binding["size"] if journal.get("phase") != "staged" else 0,
+                        reason="交接中断，暂停保留" if resume else "到期，暂停保留" if due else "算力端暂停，保留副本")
         deep = not released and not preparing and (recheck or resume or due or applying)
         stamps = work_copy.check_files(job, journal, deep=False)
         # Preview clicks may reuse a recent comparison only for the exact same files (including
@@ -260,15 +283,17 @@ class Copies:
         archived = journal.get("phase") == "archived"
         action = ("released" if released else "cleanup" if due else "review" if resume else
                   "archive" if not archived else "retain")
+        backlog = due and not automatic_allowed(status, expires)
         reason = ("工作副本已清理" if released else "上次清理中断，等待重新确认" if resume else
+                  "已到期，须手动确认清理" if backlog else
                   "副本已到期，原片与播放版保留" if due else "回执待核对，文件摘要一致" if recheck else
                   "已交接，按策略保留" if archived else "已确认入库，待交接")
-        evidence = dict(binding=binding, stamps=stamps, journal=journal, phase=phase,
+        evidence = dict(binding=binding, stamps=stamps, journal=journal, phase=phase, runtime=state,
                         version=task["data"]["version_id"], revision=job["revision"], recheck=recheck)
         return dict(id=job["av"], run=job["run"], bytes=binding["size"] if stamps["work"] else 0,
                     confirmed=confirmed, expires=expires, due=due, recheck=recheck, archived=archived,
                     verified=deep, action=action, can_archive=not journal, reason=reason,
-                    automatic=automatic_for(settings, confirmed, evidence),
+                    backlog=backlog, automatic=automatic_allowed(status, expires) and automatic_for(settings, confirmed, evidence),
                     _proof=fingerprint(evidence), _evidence=evidence, **excluded_files(job))
 
     def _post(self, binding, phase):
@@ -295,6 +320,9 @@ class Copies:
         def checkpoint(value):
             journal.update(phase=value, updated=time.time())
             resident.write(_journal_file(job), journal)
+        def check_runtime():
+            require(runtime(self.compute.status()) == evidence["runtime"] and evidence["runtime"][1],
+                    "算力端暂停或状态变化，请重新试算")
         def guard():
             require(policy() == settings, "保留策略已变更")
             _, same = _local(self.services, job, self.row(job["av"]))
@@ -303,6 +331,7 @@ class Copies:
             require(all(snapshot[k] == v for k, v in stamps.items() if k != "work"), "播放版或源文件变化")
             if journal.get("phase") not in {"releasing", "staged"}:
                 require(stamps["work"] == snapshot["work"], "工作副本已发生变化")
+            check_runtime()
         with trial.LOCK:
             guard()
             if not phase:
@@ -319,9 +348,11 @@ class Copies:
                 journal.update(nonce=uuid4().hex, work=stamps["work"], folder=stamps["folder"])
                 checkpoint("releasing")
             if phase == "archived":
+                check_runtime()
                 self._post(binding, "releasing")
                 phase = "releasing"
             if phase == "releasing":
                 work_copy.retire(job, journal, checkpoint, guard)
+                check_runtime()
                 self._post(binding, "released")
             checkpoint("released")

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from app.controller import worker_connection, worker_results
@@ -35,6 +35,21 @@ class ComputeBoundaryTests(TestCase):
         with patch.object(pairing.secrets, "randbelow", return_value=123456):
             self.assertFalse(pairing.consume_worker_pairing_code("１２３４５６"))
             self.assertTrue(pairing.consume_worker_pairing_code("123456"))
+
+    def test_paused_worker_rejects_all_handoff_phases(self):
+        worker = FastAPI()
+        enabled = Mock(side_effect=HTTPException(503, "paused"))
+        register_compute_routes(worker, get_subtitle_service=Mock(), save_local_compute_settings=Mock(),
+                                update_transcode_settings=Mock(), create_transcode_job=Mock(),
+                                require_worker_compute_enabled=enabled)
+        with (TestClient(worker) as client, patch.dict(os.environ, SUBTITLE_API_TOKEN="test-only"),
+              patch("app.shared.compute_api.worker_id", return_value="original"),
+              patch.object(transcode, "accept_library_receipt") as accept):
+            for phase in ("archived", "releasing", "released"):
+                response = client.post("/api/transcode/jobs/old/library-handoff", headers={"X-API-Key":"test-only"},
+                                       json={"worker_id":"original", "protocol_version":1, "phase":phase})
+                self.assertEqual(response.status_code, 503)
+            accept.assert_not_called()
 
     def test_pairing_and_compute_access_without_loading_whisper(self):
         service = Mock()

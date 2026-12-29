@@ -46,6 +46,11 @@
               <div><small>交接回执</small><strong>{{ stats.copy_actions.archive || 0 }} 份</strong></div>
             </div>
             <p v-if="group === 'copies'">不清理做种源、播放库、{{ stats.captions }} 份字幕和 {{ stats.parts }} 份 .part 残留（{{ bytes(stats.part_bytes) }}）。仅交接回执不会删除文件。</p>
+            <p v-if="copies && stats.copy_actions.paused">算力端已暂停，保留 {{ stats.copy_actions.paused }} 份工作副本，其中 {{ stats.paused_due }} 份已到期。恢复后请重新试算。</p>
+            <p v-if="copies && stats.backlog">
+              {{ stats.backlog }} 份到期副本需单独确认，恢复算力不会自动清理。
+              <BaseButton type="button" variant="ghost" @click="search = ''; filter = 'backlog'">查看待确认</BaseButton>
+            </p>
             <div class="row tabs">
               <BaseButton v-for="tab in tabs" :key="tab.id" type="button" :aria-pressed="group === tab.id"
                 variant="ghost" @click="choose(tab.id)">
@@ -61,6 +66,7 @@
               <select v-if="group !== 'history'" v-model="filter" aria-label="筛选试算结果">
                 <option value="">全部结果</option>
                 <option v-if="group === 'copies'" value="recheck">待核对回执</option>
+                <option v-if="copies && stats.backlog" value="backlog">恢复后待确认</option>
                 <option v-for="key in filterKeys" :key="key" :value="key">{{ labels[key] }}</option>
               </select>
             </div>
@@ -139,7 +145,7 @@ function cancel() {
 }
 const endpoint = '/api/subscriptions/standard/maintenance'
 const choices = [[24, '24 小时'], [168, '7 天'], [0, '确认后立即清理'], [-1, '永久保留']]
-const labels = { archive: '可交接', cleanup: '已到期', released: '已清理', retain: '保留中', superseded: '历史版本', review: '人工核对',
+const labels = { archive: '可交接', cleanup: '已到期', paused: '暂停保留', released: '已清理', retain: '保留中', superseded: '历史版本', review: '人工核对',
   managed: '标准库', repair: '可修复', keep: '保留', waiting: '等待资源', align: '仅校正状态',
   rebind: '同路径换 ID', relocate: '跨目录关联', choose: '手动选择' }
 const buttonNames = { archive: '交接回执', cleanup: '清理到期副本', repair: '修复订阅记录' }
@@ -187,7 +193,7 @@ const availableActions = computed(() => group.value === 'copies' ? ['archive', '
 const filterKeys = computed(() => Object.keys(group.value === 'copies' ? stats.value.copy_actions : stats.value.history))
 const visible = computed(() => (plan.value?.[group.value] || []).filter(entry =>
   (!search.value || entry.id.toLowerCase().includes(search.value.toLowerCase())) &&
-  (!filter.value || (filter.value === 'recheck' ? entry.recheck : entry.action === filter.value))))
+  (!filter.value || (['recheck', 'backlog'].includes(filter.value) ? entry[filter.value] : entry.action === filter.value))))
 const selectable = computed(() => visible.value.filter(entry => actionable.includes(entry.action)))
 const all = computed(() => Boolean(selectable.value.length) && selected.value.length === selectable.value.length)
 function selectAll() {

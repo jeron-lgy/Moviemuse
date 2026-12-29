@@ -183,6 +183,7 @@ def retire(job, journal, checkpoint, guard):
                     raise
                 old, handle = handle, target
                 os.close(old)
+                guard()
                 require(compare(name, True, 2) == pair == compare(product.name, True, 2), "暂存链接已变化")
                 os.unlink(product.name, dir_fd=fd)
 

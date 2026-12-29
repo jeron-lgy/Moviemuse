@@ -27,6 +27,9 @@ export function environment(status, scanning = false) {
   const enabled = status.compute_enabled !== false
   const synced = Boolean(status.controller_synced_at)
   const checks = (scan.checks || []).map(check => {
+    if (enabled && check.skipped === 'paused') return {
+      ...check, summary: '暂停期间未测试输出权限，可重新体检', action: ''
+    }
     if (check.id === 'compute') return {
       ...check, status: enabled ? 'pass' : 'warning', summary: enabled ? '接单已开启' : '已暂停接单'
     }
@@ -35,7 +38,7 @@ export function environment(status, scanning = false) {
     }
     return check
   })
-  const problems = checks.filter(c => c.id !== 'compute' && c.status !== 'pass')
+  const problems = checks.filter(c => c.id !== 'compute' && c.status !== 'pass' && (enabled || !c.skipped))
   const issue = problems.find(c => c.id === scan.next_action?.check_id)
     || problems.find(c => c.status === 'fail') || problems[0]
   const checking = scanning || scan.status === 'checking'
@@ -67,7 +70,7 @@ export function overviewState(status, jobs, health) {
   }
   if (paused) {
     title = '已暂停接单'
-    note = busy ? `${running.length} 项运行中，已接收的任务继续处理` : '恢复接单后可接收新任务'
+    note = busy ? `${running.length} 项运行中，已接收的任务继续处理` : '暂停接收新任务、交接和清理工作副本'
   }
   const tone = paused || (health.issue && !pairing && !health.checking) ? 'warning' : checked ? 'success' : 'info'
   return { title, note: pairing || (paused && !busy) ? note : note + ' · ' + queue, tone, running, waiting, busy, paused, pairing }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -40,6 +41,7 @@ def register_compute_routes(
     update_transcode_settings: Callable[[dict[str, Any]], dict[str, Any]],
     create_transcode_job: Callable[[dict[str, Any]], dict[str, Any]],
     require_worker_compute_enabled: Callable[[], None],
+    enabled_section: Callable = nullcontext,
 ) -> None:
     @app.get("/api/compute/settings", dependencies=[Depends(require_subtitle_token)])
     def api_get_compute_settings() -> dict[str, object]:
@@ -148,8 +150,10 @@ def register_compute_routes(
         device = _check_device(payload)
         if not compute_node_only() or payload.get("worker_id") != device or not device:
             raise HTTPException(409, "请核对原算力端设备")
-        return {"receipt": accept_library_receipt(job_id, payload), "protocol_version": VERSION,
-                "worker_id": device}
+        with enabled_section():
+            require_worker_compute_enabled()
+            return {"receipt": accept_library_receipt(job_id, payload), "protocol_version": VERSION,
+                    "worker_id": device}
 
     @app.post("/api/transcode/jobs/{job_id}/cancel", dependencies=[Depends(require_subtitle_token)])
     def api_cancel_transcode_job(job_id: str, payload: dict[str, Any]) -> dict[str, object]:

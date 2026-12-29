@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,7 @@ class WorkerReadinessService:
     @staticmethod
     def _media_access_check(
         roots: list[Path], allowed: list[Path] | None = None,
+        *, compute_enabled: bool = True, enabled_section=None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         if not roots:
             missing = WorkerReadinessService._check(
@@ -81,6 +83,7 @@ class WorkerReadinessService:
 
         read_errors: list[str] = []
         write_errors: list[str] = []
+        skipped = not compute_enabled
         for root in roots:
             try:
                 if allowed is not None and not path_is_within(root, allowed):
@@ -92,22 +95,26 @@ class WorkerReadinessService:
                 read_errors.append(f"{root}: {exc}")
                 continue
 
-            probe = root / f".moviemuse-worker-write-test-{os.getpid()}-{uuid.uuid4().hex}.tmp"
-            created = False
-            try:
-                with probe.open("xb") as handle:
-                    created = True
-                    handle.write(b"MovieMuse Worker readiness probe\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            except OSError as exc:
-                write_errors.append(f"{root}: {exc}")
-            finally:
+            with (enabled_section() if enabled_section else nullcontext(compute_enabled)) as enabled:
+                if skipped or not enabled:
+                    skipped = True
+                    continue
+                probe = root / f".moviemuse-worker-write-test-{os.getpid()}-{uuid.uuid4().hex}.tmp"
+                created = False
                 try:
-                    if created:
-                        probe.unlink(missing_ok=True)
+                    with probe.open("xb") as handle:
+                        created = True
+                        handle.write(b"MovieMuse Worker readiness probe\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
                 except OSError as exc:
-                    write_errors.append(f"{root}: 临时文件清理失败: {exc}")
+                    write_errors.append(f"{root}: {exc}")
+                finally:
+                    try:
+                        if created:
+                            probe.unlink(missing_ok=True)
+                    except OSError as exc:
+                        write_errors.append(f"{root}: 临时文件清理失败: {exc}")
 
         read_check = WorkerReadinessService._check(
             "media_read",
@@ -117,6 +124,10 @@ class WorkerReadinessService:
             "；".join(read_errors[:3]),
             "controller" if read_errors else "",
         )
+        if skipped:
+            return read_check, dict(WorkerReadinessService._check(
+                "media_write", "输出权限", "warning", "算力已暂停，跳过写入测试", action="start"
+            ), skipped="paused")
         write_check = WorkerReadinessService._check(
             "media_write",
             "输出权限",
@@ -180,7 +191,7 @@ class WorkerReadinessService:
             ("compute", "start", "启动算力"),
             ("controller", "controller", "连接 MovieMuse 控制端"),
         ]
-        by_id = {str(item.get("id")): item for item in checks if item.get("status") != "pass"}
+        by_id = {str(item.get("id")): item for item in checks if item.get("status") != "pass" and not item.get("skipped")}
         for check_id, action, label in priority:
             if check_id in by_id:
                 return {"id": action, "label": label, "check_id": check_id}
@@ -197,6 +208,7 @@ class WorkerReadinessService:
         models: list[dict[str, Any]],
         recommended_model: str,
         ffmpeg_bin: str = "ffmpeg",
+        enabled_section=None,
     ) -> dict[str, Any]:
         with self._lock:
             self._snapshot = {
@@ -246,7 +258,10 @@ class WorkerReadinessService:
             f"已配置 {len(mapped_roots)} 个 Windows 映射" if mapped_roots else "控制端路径映射未同步",
             action="controller" if not mapped_roots else "",
         ))
-        read_check, write_check = self._media_access_check(mapped_roots, getattr(settings, "allowed_media_dirs", None))
+        read_check, write_check = self._media_access_check(
+            mapped_roots, getattr(settings, "allowed_media_dirs", None),
+            compute_enabled=compute_enabled, enabled_section=enabled_section,
+        )
         checks.extend([read_check, write_check])
 
         active_model = next((item for item in models if item.get("active")), None)
@@ -261,12 +276,13 @@ class WorkerReadinessService:
 
         blocking = [item for item in checks if item["status"] == "fail"]
         warnings = [item for item in checks if item["status"] == "warning"]
+        compute_enabled = compute_enabled and not write_check.get("skipped")
         ready = not blocking and compute_enabled
         status = "ready" if ready else "needs_attention"
         if blocking:
             summary = f"需要处理 {len(blocking)} 项后才能接任务"
         elif not compute_enabled:
-            summary = "环境正常，启动算力后即可接任务"
+            summary = "已暂停，恢复接单后可重新检查写入权限"
         elif warnings:
             summary = f"可以接任务，另有 {len(warnings)} 项提示"
         else:

@@ -137,7 +137,8 @@ class RetireTests(LibraryFixture):
             file_size=job["product_size"],metadata=dict(task_id=job["task"],worker_output=str(self.path),
                                                       output_sha256=self.digest))], {})
         self.compute=Mock()
-        self.compute.status.return_value=dict(advertisement(),online=True,worker_id="device")
+        self.compute.status.return_value=dict(advertisement(), online=True, worker_id="device",
+                                              compute_enabled=True, runtime_changed_at=time.time(), maintenance_resumed_at=0)
         self.compute.get.side_effect=lambda path:dict(storage=dict(history_complete=True),worker_id="device",
             total=1,jobs=[worker.public_transcode_job(self.worker)])
         self.requests=[]
@@ -173,6 +174,78 @@ class RetireTests(LibraryFixture):
         self.intact()
         with self.assertRaises(ValueError):
             self.controller.apply(item,self.policy,"cleanup")
+
+    def test_pause_or_lost_device_after_preview_blocks_cleanup_and_even_archive(self):
+        from app.controller.subscriptions.maintenance import summary
+        item = self.inspect()
+        machine = self.compute.status.return_value
+        machine.update(compute_enabled=False)
+        machine["capabilities"].remove("library_handoff")
+        self.external.reset_mock()
+        paused = self.inspect()
+        self.assertEqual(paused["action"], "paused")
+        self.assertFalse(paused["automatic"] or paused["can_archive"])
+        counts = summary([], [paused])
+        self.assertEqual((counts["paused_due"], counts["due_bytes"]), (1, 0))
+        for action in ("archive", "cleanup"):
+            with self.assertRaises(ValueError):
+                self.controller.apply(item, self.policy, action)
+        self.external.assert_not_called()
+        machine.update(advertisement())
+        for changed in (dict(compute_enabled=None), dict(compute_enabled=True, online=False),
+                        dict(online=True, worker_id="other"), dict(worker_id="device", runtime_changed_at=time.time()+1)):
+            machine.update(changed)
+            with self.assertRaises(ValueError):
+                self.controller.apply(item, self.policy, "cleanup")
+        self.assertEqual(self.requests, [])
+        self.assertTrue(self.path.exists())
+        self.intact()
+
+    def test_expiry_during_pause_is_never_automatically_caught_up_after_resume_or_restart(self):
+        from app.controller.subscriptions.maintenance import Maintenance, summary
+        queue = Mock(services=self.services, compute=self.compute, reload_pending=False, draining=False)
+        self.row["library_confirmed_at"] = time.time() - 3600
+        self.policy = copies.configure(self.policy, 24, True, [self.inspect()])
+        machine = self.compute.status.return_value
+        self.compute.reset_mock()
+        expiry = self.row["library_confirmed_at"] + 86400
+        with patch.object(time, "time", return_value=expiry + 10):
+            for enabled, resumed in ((False, 0), (True, None), (True, expiry), (True, expiry+1)):
+                machine.update(compute_enabled=enabled, runtime_changed_at=expiry+2, maintenance_resumed_at=resumed)
+                Maintenance(queue)._automatic(self.policy, expiry + 10)
+                self.assertEqual(self.requests, [])
+                self.compute.get.assert_not_called()
+            item = self.inspect()
+            self.assertTrue(item["backlog"])
+            self.assertEqual(summary([], [item])["backlog"], 1)
+            with self.assertRaises(ValueError):
+                self.controller.apply(item, self.policy, "cleanup", automatic=True)
+            self.assertTrue(self.path.exists())
+            self.controller.apply(item, self.policy, "cleanup")
+        self.assertEqual(self.requests, ["archived", "releasing", "released"])
+        self.intact()
+
+    def test_pause_after_staging_keeps_recoverable_copy_until_new_confirmation(self):
+        write = resident.write
+        machine = self.compute.status.return_value
+        def pause_at_staged(path, record):
+            write(path, record)
+            if record.get("phase") == "staged":
+                machine.update(compute_enabled=False)
+        with patch.object(resident, "write", side_effect=pause_at_staged), self.assertRaises(ValueError):
+            self.controller.apply(self.inspect(), self.policy, "cleanup")
+        journal = copies.journal_for(self.job)
+        self.assertEqual(journal["phase"], "staged")
+        staged = self.path.with_name(work_copy._hidden(journal))
+        self.assertEqual(hashlib.sha256(staged.read_bytes()).hexdigest(), self.digest)
+        self.assertEqual(self.requests, ["archived", "releasing"])
+        self.assertEqual(self.inspect()["action"], "paused")
+        machine.update(compute_enabled=True, runtime_changed_at=time.time()+1, maintenance_resumed_at=time.time())
+        item = self.inspect()
+        self.assertTrue(item["backlog"])
+        self.controller.apply(item, self.policy, "cleanup")
+        self.assertEqual(self.requests[-1], "released")
+        self.intact()
 
     def test_future_only_and_archive_without_deletion(self):
         self.row["library_confirmed_at"]=time.time()-100

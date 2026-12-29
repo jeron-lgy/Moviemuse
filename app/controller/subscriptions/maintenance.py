@@ -56,7 +56,9 @@ def summary(records, work):
     return dict(subscriptions=len(records), history=dict(Counter(r["action"] for r in records)),
                 tiers=dict(Counter(r["tier"] for r in records if r.get("tier"))),
                 copies=len(work), copy_actions=dict(Counter(c["action"] for c in work)),
-                bytes=sum(c["bytes"] for c in work), due_bytes=sum(c["bytes"] for c in work if c.get("due")),
+                bytes=sum(c["bytes"] for c in work), due_bytes=sum(c["bytes"] for c in work if c["action"] == "cleanup"),
+                backlog=sum(bool(c.get("backlog")) for c in work),
+                paused_due=sum(c["action"] == "paused" and c.get("due", False) for c in work),
                 recheck=sum(bool(c.get("recheck")) for c in work),
                 recheck_bytes=sum(c["bytes"] for c in work if c.get("recheck")),
                 **{k:sum(c.get(k, 0) for c in work) for k in ("parts", "part_bytes", "captions", "caption_bytes")})
@@ -364,6 +366,7 @@ class Maintenance:
 
     def _automatic(self, settings, now):
         # At most one work copy per idle pass. Fail closed on unavailable services.
+        status = None
         rows = {r["id"]:r for r in self.services.subscriptions().get_subscribed_av()}
         for job in resident.jobs():
             if job["phase"] != "done" or not job.get("hash") or self.deferred.get(job["run"], 0) > now:
@@ -382,7 +385,13 @@ class Maintenance:
             if journal and (journal["phase"] == "released" or expiry is None or expiry > now):
                 continue
             try:
-                inventory = copies.worker_inventory(self.queue.compute)
+                if status is None:
+                    status = self.queue.compute.status()
+                    if status.get("compute_enabled") is not True or status.get("online") is not True:
+                        return
+                if not copies.automatic_allowed(status, expiry):
+                    continue
+                inventory = copies.worker_inventory(self.queue.compute, status)
                 item = self.copies.inspect(job, row, settings, inventory, preparing=True)
                 require(item["automatic"], "授权后文件身份变化，等待重新核对")
                 if item["action"] in {"archive", "cleanup"} and not self.queue.reload_pending:

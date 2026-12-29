@@ -139,7 +139,7 @@ from .shared.runtime import BASE_DIR, WINDOWS_CREATE_NO_WINDOW, compute_node_onl
 from .shared.subtitle_runtime import SubtitleRuntime
 from .shared.transcode import transcode_jobs, transcode_jobs_lock, transcode_jobs_payload
 from .worker.api import register_worker_routes
-from .worker.runtime import apply_worker_limits, require_worker_compute_enabled
+from .worker.runtime import apply_worker_limits, require_worker_compute_enabled, worker_runtime_control
 from .worker.status import build_activity_items, build_node_status
 from .worker.ui import WORKER_UI_DIST, register_worker_ui
 
@@ -617,6 +617,7 @@ def create_app() -> FastAPI:
         update_transcode_settings=lambda payload: get_postprocess_service().update_settings(payload),
         create_transcode_job=create_transcode_job,
         require_worker_compute_enabled=require_worker_compute_enabled,
+        enabled_section=worker_runtime_control.enabled_section,
     )
     subtitle_jobs.register_routes(application, require_worker_compute_enabled)
     if worker:

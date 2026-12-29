@@ -89,7 +89,7 @@ export function useWorker() {
       const runtime = await request('runtime/' + (enable ? 'start' : 'stop'), 'POST')
       ++statusRequest
       Object.assign(worker.status, runtime)
-      notify(enable ? '已恢复接单' : '已暂停接单，已接收的任务会继续处理')
+      notify(enable ? '已恢复接单，积压的到期副本需在控制端确认' : '已暂停接单与副本清理，已接收的任务会继续处理')
     })
   }
 

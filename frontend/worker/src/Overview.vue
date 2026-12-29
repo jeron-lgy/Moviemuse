@@ -32,7 +32,7 @@ const gb = value => Number((value / 1024).toFixed(1))
         <p>{{ view.note }}</p>
       </div>
       <BaseButton :disabled="worker.busy.toggle" :class="{ resume: view.paused }"
-        :title="view.paused ? '允许控制端派发新任务' : '暂停接收新任务，已接收的任务继续处理'" @click="worker.toggle">
+        :title="view.paused ? '允许接收新任务，暂停期间到期的副本需另行确认' : '暂停接单、工作副本交接与清理，已接收的任务继续处理'" @click="worker.toggle">
         <component :is="worker.busy.toggle ? RefreshCw : view.paused ? Play : Pause" :class="{ spin: worker.busy.toggle }"/>
         {{ view.paused ? '恢复接单' : '暂停接单' }}
       </BaseButton>

@@ -53,6 +53,21 @@ class WorkerModelServiceTests(unittest.TestCase):
             (model_dir / name).write_bytes(b"model-data")
         return model_dir
 
+    def test_explicit_resume_cutoff_survives_restart_and_failed_resume_keeps_pause(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(WorkerRuntimeControl(root).snapshot()["maintenance_resumed_at"], 0)
+            (root / "worker-paused").touch()
+            runtime = WorkerRuntimeControl(root)
+            with patch("app.worker.worker_service.os.replace", side_effect=OSError), self.assertRaises(OSError):
+                runtime.set_enabled(True)
+            self.assertFalse(WorkerRuntimeControl(root).snapshot()["compute_enabled"])
+            resumed = runtime.set_enabled(True)["maintenance_resumed_at"]
+            self.assertGreater(resumed, 0)
+            self.assertEqual(WorkerRuntimeControl(root).set_enabled(True)["maintenance_resumed_at"], resumed)
+            (root / "worker-last-resume").write_text("nan", encoding="ascii")
+            self.assertIsNone(WorkerRuntimeControl(root).snapshot()["maintenance_resumed_at"])
+
     def test_installed_model_is_detected_and_verified(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

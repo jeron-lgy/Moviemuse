@@ -208,6 +208,7 @@ def scan_worker_readiness(service: SubtitleService) -> dict[str, Any]:
     return worker_readiness_service.scan(
         settings=service.settings,
         compute_enabled=bool(worker_runtime_control.snapshot().get("compute_enabled")),
+        enabled_section=worker_runtime_control.enabled_section,
         controller_synced_at=float(config.get("controller_synced_at") or 0),
         gpus=gpus,
         gpu_runtime=gpu_runtime,
@@ -250,11 +251,16 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
     inventory["items"] = inventory.pop("jobs")[:10]
     gpus = gpu_summary()
     safe_limits = worker_safe_concurrency_limits(gpus)
+    runtime = worker_runtime_control.snapshot()
+    protocol = advertisement()
+    if not runtime["compute_enabled"]:
+        # Older controllers only check this capability before a handoff.
+        protocol["capabilities"].remove("library_handoff")
     return {
         "status": "ok",
         "online": True,
-        **worker_runtime_control.snapshot(),
-        **advertisement(),
+        **runtime,
+        **protocol,
         "mode": "local",
         "isolated_subtitle_repair": True,
         "worker_id": worker_id(),

@@ -11,6 +11,16 @@ from app.worker.worker_readiness_service import WorkerReadinessService
 
 
 class WorkerReadinessServiceTest(unittest.TestCase):
+    def test_paused_media_check_never_creates_a_probe_even_if_paused_during_scan(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as root, patch.object(Path, "open", side_effect=AssertionError):
+            for enabled in (False, True):
+                read, write = WorkerReadinessService._media_access_check(
+                    [Path(root)], compute_enabled=enabled, enabled_section=lambda: nullcontext(False)
+                )
+                self.assertEqual((read["status"], write["status"]), ("pass", "warning"))
+                self.assertIn("跳过", write["summary"])
+
     def test_probe_never_writes_outside_the_configured_worker_roots(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
