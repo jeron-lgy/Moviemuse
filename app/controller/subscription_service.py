@@ -347,26 +347,37 @@ class SubscriptionService:
         except Exception:
             return None
 
-    def set_metadata_cache(self, namespace: str, cache_key: str, value: Any, ttl_seconds: int) -> None:
-        ns = str(namespace or "").strip()
+    def metadata_cache_updated_at(self, namespace: str, key: str) -> float:
+        """Legacy maker lists predate source metadata. Keep their original timestamp."""
+        try:
+            with self._connect() as conn:
+                row = conn.execute("SELECT updated_at FROM subscription_metadata_cache "
+                                   "WHERE namespace=? AND cache_key=?", (namespace, key)).fetchone()
+                return float(row[0]) if row else 0
+        except (TypeError, ValueError, sqlite3.Error):
+            return 0
+
+    def set_metadata_cache(self, namespace: str, cache_key: str, value: Any, ttl_seconds: int) -> bool:
+        return self.set_metadata_entries(cache_key, {namespace: value}, ttl_seconds)
+
+    def set_metadata_entries(self, cache_key: str, entries: dict[str, Any], ttl_seconds: int) -> bool:
+        """Write a list and its source diagnostics in the same SQLite transaction."""
         key = str(cache_key or "").strip()
-        if not ns or not key or value in (None, "", [], {}):
-            return
         now = time.time()
         ttl = max(60, int(ttl_seconds or 60))
+        if not key or not entries or any(not str(ns or "").strip() or value in (None, "", [], {})
+                                         for ns, value in entries.items()):
+            return False
         try:
-            payload = json.dumps(value, ensure_ascii=False)
+            rows = [(str(namespace).strip(), key, json.dumps(value, ensure_ascii=False), now, now + ttl)
+                    for namespace, value in entries.items()]
             with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO subscription_metadata_cache
-                    (namespace, cache_key, data, updated_at, expires_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (ns, key, payload, now, now + ttl),
-                )
-        except Exception:
-            return
+                conn.executemany(
+                    "INSERT OR REPLACE INTO subscription_metadata_cache "
+                    "(namespace, cache_key, data, updated_at, expires_at) VALUES (?,?,?,?,?)", rows)
+            return True
+        except (ValueError, TypeError, sqlite3.Error, OSError):
+            return False
 
     def delete_metadata_cache(self, namespace: str, cache_key: str) -> bool:
         ns = str(namespace or "").strip()

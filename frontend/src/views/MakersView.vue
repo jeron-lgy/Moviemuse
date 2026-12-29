@@ -34,9 +34,9 @@
         <BaseButton type="submit" :disabled="!manualUrl">读取</BaseButton>
       </form>
       <p aria-live="polite">
-        {{ cacheMeta.failed ? '刷新失败，保留已有列表' : cacheMeta.refresh ? '正在更新，暂时显示上次列表' : cacheMeta.cached ? '本地缓存' : '最近发售' }}
+        {{ cacheMeta.storage_failed ? '已获取列表，写入缓存失败' : cacheMeta.failed ? '刷新失败，保留已有列表' : cacheMeta.refresh ? '正在更新，暂时显示上次列表' : cacheMeta.cached ? '本地缓存' : '最近发售' }}
         <span v-if="cacheMeta.fetched_at"> · {{ new Date(cacheMeta.fetched_at * 1000).toLocaleString() }}</span>
-        <span v-if="cacheMeta.strategy"> · JavLibrary {{ cacheMeta.javlibrary }} 条{{ sourceHint }} · DMM {{ cacheMeta.dmm }} 条 · JavDB {{ cacheMeta.javdb }} 条</span>
+        <span v-if="cacheMeta.strategy"> · JavLibrary {{ sourceInfo('javlibrary') }} · DMM {{ sourceInfo('dmm') }} · JavDB {{ sourceInfo('javdb') }}</span>
         <span v-else> · {{ activeMaker?.preferred_listing_source === 'javlibrary' ? 'JavLibrary 优先，DMM 补全' : '按厂牌首选源查询' }}</span>
         <span v-if="cacheMeta.retained"> · 保留历史 {{ cacheMeta.retained }} 条</span>
       </p>
@@ -195,7 +195,12 @@ const listingMemoryCache = new Map()
 let requestId = 0
 let displayedUrl = ''
 const cacheMeta = ref({})
-const sourceHint = computed(() => ({ stale: '（沿用旧缓存）', empty: '（无结果）', error: '（读取失败）' })[cacheMeta.value.javlibrary_status] || '')
+function sourceInfo(name) {
+  const hints = { stale: '沿用旧缓存', empty: '无结果', error: '读取失败', partial: '部分失败', skipped: '未使用', disabled: '已关闭' }
+  const hint = hints[cacheMeta.value[name + '_status']]
+  const count = cacheMeta.value[name] || 0
+  return hint ? (count ? count + ' 条（' + hint + '）' : hint) : count + ' 条'
+}
 const errorMessage = ref('')
 const successMessage = ref('')
 const subscribeItem = ref(null)
@@ -300,7 +305,7 @@ async function loadListing(force = false, keepContent = false) {
       if (!cacheMeta.value.refresh) break
       params.delete('prefer_cache')
     }
-    if (!cacheMeta.value.failed && movies.value.length) {
+    if (!cacheMeta.value.failed && !cacheMeta.value.storage_failed && movies.value.length) {
       const cached = { movies: movies.value, hasMore: hasMore.value, cachedAt: Date.now(), meta: cacheMeta.value }
       listingMemoryCache.set(key, cached)
       try { sessionStorage.setItem(LISTING_CACHE_PREFIX + key, JSON.stringify(cached)) } catch { /* quota */ }

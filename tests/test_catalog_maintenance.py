@@ -3,7 +3,8 @@ import os
 import threading
 import unittest
 from dataclasses import replace
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -133,3 +134,82 @@ class CatalogMaintenance(unittest.TestCase):
             info = {}
             self.assertEqual(len(read("Unit", 20, report=info)), 4)
             self.assertEqual(info["javlibrary_status"], "stale")
+
+    def test_standard_migration_replays_48_hours_without_enabling_download_or_actress_poll(self):
+        # Old SQLite settings did not carry the four independent switches.
+        settings = self.service.get_settings()
+        self.assertTrue(all(key + "_enabled" not in settings for key in schedule.CATALOG_TASKS))
+        self.assertFalse(settings["poll_enabled"])
+        start = datetime(2028, 1, 1, 0, 0)
+        self.ticks([start + timedelta(minutes=i) for i in range(48 * 60)])
+        self.assertEqual([job.call_count for job in (self.jobs.refresh_pinned_makers,
+                         self.jobs.refresh_dmm_rankings, self.jobs.maintain_asset_cache)], [8, 1, 2])
+        self.assertEqual(self.jobs.subscription_polling.mock_calls, [])
+        self.assertEqual(self.service.get_settings()["pinned_makers"], settings["pinned_makers"])
+        self.assertFalse(self.service.get_settings()["poll_enabled"])
+
+    def test_small_cold_read_then_concurrent_larger_prewarm_fills_the_cache(self):
+        entered, proceed, waiting = threading.Event(), threading.Event(), threading.Event()
+        def fetch(url, name, limit, **kwargs):
+            if limit == 15:
+                entered.set()
+                if not proceed.wait(5):
+                    raise TimeoutError()
+            return self.rows[:limit]
+        def prewarm():
+            waiting.set()
+            return self.maker.cached_listing(self.url, 60, force_refresh=True)
+        with patch.object(self.maker, "fetch_listing_sources", side_effect=fetch) as source, ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.maker.cached_listing, self.url, 15)
+            self.assertTrue(entered.wait(5))
+            second = pool.submit(prewarm)
+            self.assertTrue(waiting.wait(5))
+            proceed.set()
+            self.assertEqual(len(first.result(5)), 15)
+            self.assertEqual(len(second.result(5)), 60)
+            self.assertEqual(len(self.maker.cached_listing(self.url, 60)), 60)
+            self.assertEqual(source.call_count, 2)
+
+    def test_legacy_list_timestamp_and_transaction_rollback_on_metadata_failure(self):
+        with patch.object(self.maker, "fetch_listing_sources", return_value=self.rows):
+            self.maker.cached_listing(self.url, 60)
+        with self.service._connect() as db:
+            db.execute("DELETE FROM subscription_metadata_cache WHERE namespace='listing_info'")
+            db.execute("UPDATE subscription_metadata_cache SET updated_at=123 WHERE namespace='listing'")
+            db.execute("""CREATE TRIGGER reject_info BEFORE INSERT ON subscription_metadata_cache
+                       WHEN NEW.namespace='listing_info' BEGIN SELECT RAISE(ABORT,'simulated write failure'); END""")
+        info = {}
+        self.maker.cached_listing(self.url, 15, info=info)
+        self.assertEqual(info["fetched_at"], 123)
+        with patch.object(self.maker, "fetch_listing_sources", return_value=[{"id":"NEW-001"}]):
+            fresh = self.maker.cached_listing(self.url,15,force_refresh=True,info=info)
+            self.assertEqual(fresh[0]["id"], "NEW-001")
+            self.assertTrue(info["storage_failed"])
+        old = self.maker.cached_listing(self.url,60,info=info)
+        self.assertEqual((len(old),old[0]["id"],info["fetched_at"]), (60,"TEST-001",123))
+
+    def test_malformed_ranking_and_wrong_period_do_not_replace_valid_data(self):
+        ranking = self.main.rankings.cached_dmm_ranking
+        with patch.object(rankings.dmm, "get_ranking") as provider:
+            provider.return_value = dict(kind="movie",term="week",items=self.rows,fetched_at=2)
+            ranking("movie","week")
+            for invalid in ({"items":[{},None]}, {"items":"blocked"},
+                            dict(kind="movie",term="monthly",items=self.rows)):
+                provider.return_value = invalid
+                stale = ranking("movie","week",force_refresh=True)
+                self.assertTrue(stale["failed"])
+                self.assertEqual(stale["fetched_at"], 2)
+            provider.return_value = dict(items=self.rows, fetched_at=5)
+            with patch.object(self.service, "set_metadata_entries",return_value=False):
+                public = ranking("movie", "week", force_refresh=True)
+                self.assertEqual(public["fetched_at"],5)
+                self.assertTrue(public["storage_failed"])
+            self.assertEqual(ranking("movie","week")["fetched_at"], 2)
+
+    def test_javlibrary_expands_its_own_cached_twenty_rows(self):
+        with patch.object(javlibrary, "javlibrary_urls_for_maker", return_value=[self.url]), \
+                patch.object(javlibrary, "javlibrary_get_listing_avs", side_effect=[self.rows[:20], self.rows]) as provider:
+            read = self.main.library_catalog.javlibrary_maker_avs
+            self.assertEqual(len(read("Unit", 15)),15)
+            self.assertEqual(len(read("Unit", 60)),60)
+            self.assertEqual(provider.call_count,2)

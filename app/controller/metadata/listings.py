@@ -212,13 +212,16 @@ class MakerListings:
         javlibrary_results: list[dict[str, Any]] = []
         dmm_limit = min(80, max(safe_limit * 3, safe_limit + 14))
         source_strategy = self.maker_listing_source_strategy(maker_name, page_url)
+        states = {"javdb": "skipped", "dmm": "skipped", "javlibrary": "skipped"}
 
         def fetch_dmm() -> list[dict[str, Any]]:
+            states["dmm"] = "empty"
             results: list[dict[str, Any]] = []
             if allowed_external_url(page_url, DMM_HOSTS):
                 try:
                     results.extend(dmm.get_listing_avs(page_url, limit=dmm_limit, force_refresh=force_refresh))
                 except Exception as exc:
+                    states["dmm"] = "error"
                     self.services.log("warning", "maker", "DMM/FANZA 厂牌页面读取失败", {
                         "stage": "maker_dmm_page_listing_error",
                         "url": page_url,
@@ -229,6 +232,7 @@ class MakerListings:
                 try:
                     results.extend(dmm.get_listing_avs(dmm_url, limit=dmm_limit, force_refresh=force_refresh))
                 except Exception as exc:
+                    states["dmm"] = "error"
                     self.services.log("warning", "maker", "DMM/FANZA 厂牌映射读取失败", {
                         "stage": "maker_dmm_mapped_listing_error",
                         "maker": maker_name,
@@ -240,6 +244,7 @@ class MakerListings:
                     try:
                         results.extend(dmm.get_maker_avs(term, limit=dmm_limit, force_refresh=force_refresh))
                     except Exception as exc:
+                        states["dmm"] = "error"
                         self.services.log("warning", "maker", "DMM/FANZA 厂牌发售读取失败", {
                             "stage": "maker_dmm_listing_error",
                             "maker": maker_name,
@@ -254,6 +259,7 @@ class MakerListings:
 
         def fetch_javdb() -> list[dict[str, Any]]:
             if not self.details.javdb_source_enabled():
+                states["javdb"] = "disabled"
                 self.services.log("info", "maker", "JavDB 数据源已关闭，跳过厂牌发售兜底", {
                     "stage": "javdb_source_disabled",
                     "context": "maker_listing",
@@ -262,9 +268,11 @@ class MakerListings:
                 return []
             if not allowed_external_url(page_url, JAVDB_HOSTS):
                 return []
+            states["javdb"] = "empty"
             try:
                 return javdb.get_listing(page_url, limit=safe_limit, force_refresh=force_refresh)
             except Exception as exc:
+                states["javdb"] = "error"
                 self.services.log("warning", "maker", "JavDB 厂牌发售读取失败", {
                     "stage": "maker_javdb_listing_error",
                     "url": page_url,
@@ -273,6 +281,7 @@ class MakerListings:
                 return []
 
         def fetch_library():
+            states["javlibrary"] = "empty"
             return self.library_catalog.javlibrary_maker_avs(maker_name, safe_limit, force=force_refresh, report=report)
 
         if source_strategy == "javlibrary":
@@ -325,10 +334,15 @@ class MakerListings:
         results = self.filter_avs_by_actor_limit(results, context="maker_listing")
         results = sort_maker_listing_items(results, maker_name)
         if report is not None:
-            report.update(javlibrary=len(javlibrary_results), dmm=len(dmm_results),
-                          javdb=len(javdb_results), strategy=source_strategy)
-            if source_strategy == "javlibrary" and not javlibrary_results:
-                report.setdefault("javlibrary_status", "empty")
+            report["strategy"] = source_strategy
+            visible = {canonical_av_id(item.get("id")) for item in results[:60]}
+            for source, items in (("javlibrary", javlibrary_results), ("dmm", dmm_results), ("javdb", javdb_results)):
+                count = len(visible.intersection(canonical_av_id(item.get("id")) for item in items) - {""})
+                report[source] = count
+                state = report.get(source + "_status", states[source])
+                if count and state not in ("stale", "error", "partial"):
+                    state = "ok"
+                report[source + "_status"] = "partial" if state == "error" and count else state
         self.services.log("info", "maker", "厂牌发售数据源合并完成", {
             "stage": "maker_listing_merged",
             "maker": maker_name,
@@ -356,6 +370,8 @@ class MakerListings:
         previous = self.filter_avs_by_actor_limit(previous, context="listing_cache")
         metadata = cache.cache_get("listing_info", key, allow_stale=True) if previous else {}
         metadata = metadata if isinstance(metadata, dict) else {}
+        if previous and not metadata.get("fetched_at"):
+            metadata["fetched_at"] = self.services.subscriptions().metadata_cache_updated_at("listing", key)
 
         def present(rows, details, *, cached=False, stale=False, refresh=False, failed=False):
             if info is not None:
@@ -376,17 +392,25 @@ class MakerListings:
                 "limit": limit, "partial": len(previous) < limit, "stale": not current})
             return present(previous, metadata, cached=True, stale=not current, refresh=not current)
 
+        target = 60 if expand or force_refresh else max(limit, min(60, len(previous)))
+
         def load():
-            target = 60 if expand or force_refresh else max(limit, min(60, len(previous)))
             report = {"requested": target}
             fresh = self.fetch_listing_sources(url, name, target, force_refresh=force_refresh, report=report)
-            if not fresh or (report.get("javlibrary_status") == "stale"
-                             and not report.get("dmm") and not report.get("javdb") and previous):
+            fresh = [r for r in fresh if isinstance(r, dict) and canonical_av_id(r.get("id"))]
+            stale_only = report.get("javlibrary_status") == "stale" and not report.get("dmm") and not report.get("javdb")
+            if not fresh or (stale_only and previous):
                 raise ValueError("厂牌数据源未返回有效新内容")
+            if stale_only:
+                return fresh, report
             # Keep the existing list format for older versions. A short response
             # must not evict previously valid pages. New items take precedence.
             rows, seen = [], set()
-            for item in [*fresh, *previous]:
+            # A smaller in-flight request may have completed while this caller was waiting.
+            saved = cache.cache_get("listing", key, allow_stale=True)
+            prior = self.filter_avs_by_actor_limit([v for v in saved if isinstance(v, dict)],
+                                                   context="listing_cache") if isinstance(saved, list) else previous
+            for item in [*fresh, *prior]:
                 code = canonical_av_id(item.get("id"))
                 if not code or code in seen:
                     continue
@@ -397,17 +421,20 @@ class MakerListings:
             if not rows:
                 raise ValueError("厂牌没有可用条目")
             report.update(fetched_at=time.time(), retained=max(0, len(rows) - len(fresh)))
-            cache.cache_set("listing", key, rows, METADATA_MAKER_LISTING_TTL)
-            cache.cache_set("listing_info", key, report, METADATA_MAKER_LISTING_TTL)
+            if not self.services.subscriptions().set_metadata_entries(
+                    key, {"listing": rows, "listing_info": report}, METADATA_MAKER_LISTING_TTL):
+                report["storage_failed"] = True
             self.details.remember_av_summaries(fresh)
             return rows, report
 
         try:
-            rows, report = cache.refresh("listing", key, load)
+            rows, report = cache.refresh("listing", key, load, capacity=target)
         except Exception:
             if not previous:
                 raise
             self.services.log("warning", "metadata-cache", "厂牌更新失败，保留上次结果",
                               {"stage": "listing_stale", "maker": name})
             return present(previous, metadata, cached=True, stale=True, failed=True)
+        if report.get("javlibrary_status") == "stale" and not report.get("fetched_at"):
+            return present(rows, report, cached=True, stale=True, failed=True)
         return present(rows, report)

@@ -238,11 +238,13 @@ class JavLibraryCatalog:
         if not urls:
             return []
         merged: list[dict[str, Any]] = []
+        live = False
         for url in urls:
             scope = javlibrary_maker_scope(url)
             key = metadata_cache_key("url", url)
             cached = self.metadata_cache.cache_get("javlibrary_maker_avs", key)
-            if isinstance(cached, list) and cached and not force and len(cached) >= min(limit, 20):
+            if isinstance(cached, list) and cached and not force and len(cached) >= limit:
+                live = True
                 merged.extend(
                     {**item, "source_scope": item.get("source_scope") or scope} for item in cached
                     if isinstance(item, dict) and not javlibrary_seed_disallowed({"id": item.get("id", ""), "title": item.get("title", "")})
@@ -282,7 +284,13 @@ class JavLibraryCatalog:
                     "error": str(exc),
                 })
                 continue
-            self.metadata_cache.cache_set("javlibrary_maker_avs", key, [public_metadata_item(item) for item in normalized], METADATA_JAVLIBRARY_LIST_TTL)
+            live = True
+            prior = cached or self.metadata_cache.cache_get("javlibrary_maker_avs", key, allow_stale=True)
+            existing = [item for item in prior if isinstance(item, dict)] if isinstance(prior, list) else []
+            library = merge_av_sources(normalized, existing)[:60]
+            self.metadata_cache.cache_set("javlibrary_maker_avs", key, [public_metadata_item(item) for item in library], METADATA_JAVLIBRARY_LIST_TTL)
             merged.extend(normalized)
+        if report is not None and live and report.get("javlibrary_status") in ("error", "stale"):
+            report["javlibrary_status"] = "partial"
         dedupe_order = sorted(merged, key=lambda item: 1 if str(item.get("source_scope") or "").lower() == "label" else 0)
         return sort_javlibrary_maker_items(merge_av_sources(dedupe_order))[:limit]

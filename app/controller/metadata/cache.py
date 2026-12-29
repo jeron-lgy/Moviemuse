@@ -19,33 +19,38 @@ def metadata_cache_key(*parts: object) -> str:
 class MetadataCache:
     services: ControllerServices
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
-    _loads: dict[tuple[str, str], Future] = field(default_factory=dict, init=False)
+    _loads: dict[tuple[str, str], tuple[Future, int]] = field(default_factory=dict, init=False)
 
-    def refresh(self, namespace: str, key: str, fetch: Callable[[], Any]) -> Any:
-        """A scheduled refresh and an open page share the same in-flight request."""
+    def refresh(self, namespace: str, key: str, fetch: Callable[[], Any], *, capacity: int = 0) -> Any:
+        """Share identical reads. A larger prewarm waits for a smaller read, then fills the remaining pages."""
         ident = (namespace, key)
-        with self._lock:
-            pending = self._loads.get(ident)
-            if pending is None:
-                future = self._loads[ident] = Future()
-        if pending is not None:
-            return pending.result()
+        while True:
+            with self._lock:
+                pending = self._loads.get(ident)
+                if pending is None:
+                    future = Future()
+                    self._loads[ident] = (future, capacity)
+                    break
+            value = pending[0].result()
+            if pending[1] >= capacity:
+                return value
         try:
             value = fetch()
-            future.set_result(value)
-            return value
         except BaseException as error:
-            future.set_exception(error)
-            raise
-        finally:
             with self._lock:
-                self._loads.pop(ident, None)
+                self._loads.pop(ident)
+                future.set_exception(error)
+            raise
+        with self._lock:
+            self._loads.pop(ident)
+            future.set_result(value)
+        return value
 
     def cache_get(self, namespace: str, key: str, *, allow_stale: bool = False) -> Any | None:
         return self.services.subscriptions().get_metadata_cache(namespace, key, allow_stale=allow_stale)
 
-    def cache_set(self, namespace: str, key: str, value: Any, ttl_seconds: int) -> None:
-        self.services.subscriptions().set_metadata_cache(namespace, key, value, ttl_seconds)
+    def cache_set(self, namespace: str, key: str, value: Any, ttl_seconds: int) -> bool:
+        return self.services.subscriptions().set_metadata_cache(namespace, key, value, ttl_seconds)
 
     def cached_metadata(self, namespace: str, key: str, ttl_seconds: int, fetch: Callable[[], Any]) -> Any:
         cached = self.cache_get(namespace, key)

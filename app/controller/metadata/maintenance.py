@@ -42,6 +42,8 @@ class CacheMaintenance:
                 info = {}
                 results = self.listings.cached_listing(url, limit=prewarm_limit, force_refresh=True,
                                                        maker_name=name, info=info)
+                if info.get("storage_failed"):
+                    raise ValueError("厂牌列表已获取，写入缓存失败")
                 if info.get("failed") or not results:
                     raise ValueError("未获取新列表，保留已有缓存")
                 cover_cached = 0
@@ -159,6 +161,8 @@ class CacheMaintenance:
             started_at = time.time()
             try:
                 ranking = self.rankings.cached_dmm_ranking(kind, term, 100, force_refresh=True)
+                if ranking.get("storage_failed"):
+                    raise ValueError("榜单已获取，写入缓存失败")
                 if ranking.get("failed") or not ranking.get("items"):
                     raise ValueError("未获取新榜单，保留已有缓存")
                 items = ranking.get("items") if isinstance(ranking.get("items"), list) else []

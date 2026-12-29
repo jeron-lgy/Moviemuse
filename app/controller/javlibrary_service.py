@@ -130,8 +130,51 @@ class JavLibraryService:
         target_url = str(url or "").strip()
         if not target_url:
             return []
+        count = max(1, int(limit or 20))
+        deadline = time.monotonic() + timeout_ms / 1000
         html = self.fetch_with_flaresolverr(target_url, retries=retries, timeout_ms=timeout_ms)
-        return [self._video_to_dict(item) for item in self.parse_videos(html, target_url)[: max(1, int(limit or 20))]]
+        items = {v.code: v for v in self.parse_videos(html, target_url)}
+        # Only maker pages advertise additional pages. A failed extension must preserve page one.
+        for page in (2, 3):
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if not items or len(items) >= count or count <= 20 or remaining < 5000:
+                break
+            next_url = self._maker_page(html, target_url, page)
+            if not next_url:
+                break
+            try:
+                html = self.fetch_with_flaresolverr(next_url, retries=0, timeout_ms=remaining)
+            except (RuntimeError, requests.RequestException, OSError, ValueError):
+                self._log("warning", "厂牌后续页面读取失败，保留已取得的列表",
+                          {"stage": "maker_page_partial", "page": page, "count": len(items)})
+                break
+            before = len(items)
+            for item in self.parse_videos(html, next_url):
+                items.setdefault(item.code, item)
+            if len(items) == before:
+                break
+        return [self._video_to_dict(item) for item in list(items.values())[:count]]
+
+    @staticmethod
+    def _maker_page(html: str, initial: str, page: int) -> str:
+        base = urlparse(initial)
+        if (base.scheme != "https" or base.netloc != urlparse(BASE_URL).netloc
+                or not base.path.endswith(("/vl_label.php", "/vl_maker.php"))):
+            return ""
+        params = parse_qs(base.query)
+        if not (params.get("l") or params.get("m")) or "page" in params:
+            return ""
+        # Never follow a URL supplied by the provider. Confirm the same listing has a next
+        # page and construct its address from our pinned initial URL.
+        for node in BeautifulSoup(html, "html.parser").select("a[href*='page=']"):
+            try:
+                target = urlparse(urljoin(initial, node["href"]))
+            except ValueError:
+                continue
+            if (target.scheme == base.scheme and target.netloc == base.netloc and target.path == base.path
+                    and parse_qs(target.query) == dict(params, page=[str(page)])):
+                return initial + "&page=" + str(page)
+        return ""
 
     def fetch_with_flaresolverr(
         self,
@@ -232,7 +275,7 @@ class JavLibraryService:
         soup = BeautifulSoup(html, "html.parser")
         items: list[JavLibraryVideo] = []
         seen: set[str] = set()
-        for video in soup.select("div.video"):
+        for video in soup.select("div.video, article.video, li.video"):
             anchor = video.select_one("a[href*='?v='], a[href*='vl_searchbyid.php?keyword='], a[href$='.html']")
             if not anchor:
                 continue
@@ -243,11 +286,15 @@ class JavLibraryService:
             img_node = video.select_one("img")
             raw_code = code_node.get_text(" ", strip=True) if code_node else ""
             title = title_node.get_text(" ", strip=True) if title_node else anchor.get_text(" ", strip=True)
-            code = self.normalize_code(raw_code or title or href)
+            label = str(anchor.get("title") or (img_node.get("alt") if img_node else "") or "")
+            title = title or label
+            code = self.normalize_code(raw_code) or self.normalize_code(title) or self.normalize_code(label)
+            if not code and ("keyword=" in href or href.endswith(".html")):
+                code = self.normalize_code(href)
             if not code or code in seen:
                 continue
             seen.add(code)
-            cover = self._abs_url(img_node.get("src") or "", page_url) if img_node else ""
+            cover = self._abs_url(img_node.get("data-src") or img_node.get("src") or "", page_url) if img_node else ""
             items.append(JavLibraryVideo(code=code, title=title, url=url, cover=cover))
         return items
 
@@ -274,7 +321,7 @@ class JavLibraryService:
 
     @staticmethod
     def normalize_code(text: str) -> str:
-        match = re.search(r"\b([A-Z]{2,10})[-_ ]?(\d{2,5})\b", str(text or "").upper())
+        match = re.search(r"(?<![A-Z0-9])([A-Z]{2,10})[-_ ]?([0-9]{2,5})(?![A-Z0-9])", str(text or "").upper())
         if not match:
             return ""
         return f"{match.group(1)}-{match.group(2)}"

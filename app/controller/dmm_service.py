@@ -663,6 +663,9 @@ class DMMService:
                         seen_ranks.add(rank)
                     items.append(item)
             items = sorted(items, key=lambda item: int(item.get("rank") or 9999))
+            if not items:
+                # Keep the last working provider cache as well as the shared SQLite ranking.
+                return {}
             return {
                 "kind": safe_kind,
                 "term": safe_term,

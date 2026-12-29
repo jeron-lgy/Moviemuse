@@ -29,7 +29,7 @@
       </div>
       <p>
         数据源：DMM/FANZA 通贩 HTML 榜单。当前 {{ rankingLabel }}，
-        {{ rankingMeta.failed ? '更新失败，保留上次结果' : rankingMeta.refresh ? '正在更新，暂时显示上次结果' : rankingMeta.cached ? '来自本地 SQLite 缓存' : '来自本次读取或服务缓存' }}。
+        {{ rankingMeta.storage_failed ? '已获取最新榜单，写入缓存失败' : rankingMeta.failed ? '更新失败，保留上次结果' : rankingMeta.refresh ? '正在更新，暂时显示上次结果' : rankingMeta.cached ? '来自本地 SQLite 缓存' : '来自本次读取或服务缓存' }}。
         <span v-if="rankingMeta.fetched_at">读取时间：{{ formatTime(rankingMeta.fetched_at) }}</span>
       </p>
     </BaseCard>

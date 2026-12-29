@@ -24,6 +24,28 @@ def ok_html(html: str) -> dict[str, object]:
 
 
 class JavLibraryServiceSessionTest(unittest.TestCase):
+    def test_maker_extension_only_uses_the_same_label_and_preserves_first_page(self):
+        service = JavLibraryService()
+        url = "https://www.javlibrary.com/cn/vl_label.php?l=demo"
+        first = """<div class="video"><a href="./?v=abcd" title="样片TEST-001作品">
+                   <img data-src="/thumb.jpg"></a></div>
+                   <a href="https://elsewhere.invalid/cn/vl_label.php?l=demo&amp;page=2">next</a>
+                   <a href="?l=wrong&amp;page=2">next</a><a href="?l=demo&amp;page=2">next</a>"""
+        second = """<li class="video"><a href="./?v=abcd"><div class="id">TEST-001</div></a></li>
+                    <article class="video"><a href="./?v=efgh"><img alt="TEST-002"></a></article>
+                    <div class="video"><a href="./?v=RAND1234"></a></div>
+                    <a href="/cn/vl_maker.php?m=demo&amp;page=3">another maker</a>"""
+        with patch.object(service, "fetch_with_flaresolverr", side_effect=[first,second]) as fetch:
+            rows = service.get_listing_avs(url,60)
+            self.assertEqual([item["id"] for item in rows], ["TEST-001", "TEST-002"])
+            self.assertTrue(rows[0]["cover"].endswith("/thumb.jpg"))
+            self.assertEqual([c.args[0] for c in fetch.call_args_list], [url,url+"&page=2"])
+        with patch.object(service, "fetch_with_flaresolverr", side_effect=[first,RuntimeError("offline")]):
+            self.assertEqual(len(service.get_listing_avs(url,60)),1)
+        with patch.object(service, "fetch_with_flaresolverr", return_value=first) as fetch:
+            self.assertEqual(len(service.get_listing_avs(url,15)),1)
+            fetch.assert_called_once()
+
     def test_exhausted_service_errors_pause_followup_lookups_until_cooldown(self):
         service = JavLibraryService()
         service.set_service_url_provider(lambda: "http://service.test/v1")

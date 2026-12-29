@@ -49,7 +49,7 @@ class DmmRankings:
         items: list[dict[str, Any]] = []
         if kind == "actress":
             for item in raw_items:
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or not (item.get("name") or item.get("id")):
                     continue
                 row = normalize_image_fields({key: value for key, value in item.items() if not str(key).startswith("_")})
                 row["source"] = str(row.get("source") or "dmm")
@@ -91,14 +91,21 @@ class DmmRankings:
 
         def load():
             data = dmm.get_ranking(safe_kind, safe_term, safe_limit, force_refresh=force_refresh)
-            if not isinstance(data, dict) or not data.get("items"):
+            if (not isinstance(data, dict) or not isinstance(data.get("items"), list)
+                    or data.get("kind", safe_kind) != safe_kind
+                    or normalize_dmm_ranking_term(safe_kind, data.get("term", safe_term)) != safe_term):
+                raise ValueError("榜单格式或类型不符，未更新缓存")
+            data = dict(data, kind=safe_kind, term=safe_term)
+            public = self.public_dmm_ranking(data, cached=False)
+            if not public["items"]:
                 raise ValueError("榜单为空，未更新缓存")
-            cache.cache_set("dmm_ranking", key, data, METADATA_DMM_RANKING_TTL)
+            if cache.cache_set("dmm_ranking", key, data, METADATA_DMM_RANKING_TTL) is False:
+                public["storage_failed"] = True
             if safe_kind == "movie":
                 self.details.remember_av_summaries([item for item in data["items"] if isinstance(item, dict)])
-            return data
+            return public
         try:
-            return self.public_dmm_ranking(cache.refresh("dmm_ranking", key, load), cached=False)
+            return cache.refresh("dmm_ranking", key, load)
         except Exception:
             if not has_old:
                 raise
