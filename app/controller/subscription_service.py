@@ -1176,7 +1176,7 @@ class SubscriptionService:
                     "task_id": task_id,
                     "ran_at": settings[at_key],
                     "success_at": success,
-                    "status": status if status in {"ok", "failed"} else "ok",
+                    "status": status if status in {"ok", "partial", "failed"} else "ok",
                     "result": result,
                 }
             self._save()

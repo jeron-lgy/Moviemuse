@@ -40,10 +40,16 @@ class JavLibraryServiceSessionTest(unittest.TestCase):
             self.assertEqual([item["id"] for item in rows], ["TEST-001", "TEST-002"])
             self.assertTrue(rows[0]["cover"].endswith("/thumb.jpg"))
             self.assertEqual([c.args[0] for c in fetch.call_args_list], [url,url+"&page=2"])
-        with patch.object(service, "fetch_with_flaresolverr", side_effect=[first,RuntimeError("offline")]):
-            self.assertEqual(len(service.get_listing_avs(url,60)),1)
+        for continuation in (RuntimeError("offline"), "", first):
+            with self.subTest(continuation=type(continuation).__name__), patch.object(
+                    service, "fetch_with_flaresolverr", side_effect=[first, continuation]):
+                report = {}
+                self.assertEqual(len(service.get_listing_avs(url, 60, report=report)), 1)
+                self.assertTrue(report["partial"])
         with patch.object(service, "fetch_with_flaresolverr", return_value=first) as fetch:
-            self.assertEqual(len(service.get_listing_avs(url,15)),1)
+            report = {}
+            self.assertEqual(len(service.get_listing_avs(url, 15, report=report)), 1)
+            self.assertFalse(report.get("partial"))
             fetch.assert_called_once()
 
     def test_exhausted_service_errors_pause_followup_lookups_until_cooldown(self):

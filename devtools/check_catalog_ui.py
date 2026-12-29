@@ -94,7 +94,25 @@ def check_cache(page, client, service, listings, charts):
     charts.side_effect = OSError("Simulated source outage")
     page.reload(wait_until="networkidle")
     assert charts.call_count == 2 and "更新失败" in body.inner_text() and "TEST-001" in body.inner_text()
+    run = "/api/subscriptions/tasks/ranking_refresh/run"
+    failed = client.post(run, json={}).raise_for_status().json()
+    assert failed["status"] == "failed" and len(failed["result"]["errors"]) == 3
     page.goto(ORIGIN + "/automation", wait_until="networkidle")
+    row = page.locator(".task-row").filter(has_text="ranking_refresh")
+    assert row.get_by_text("失败", exact=True).count() == 1
+
+    def missing_page(kind, term, limit, **kwargs):
+        items = [dict(id=f"RANK-{n:03}", rank=n, name=f"Demo {n}") for n in range(1, limit+1)
+                 if term != "week" or not 41 <= n <= 60]
+        return dict(kind=kind, term=term, fetched_at=time.time(), items=items)
+
+    charts.side_effect = missing_page
+    page.goto(ORIGIN + "/rankings", wait_until="networkidle")
+    assert "榜单缺页" in body.inner_text() and "TEST-001" in body.inner_text()
+    mixed = client.post(run, json={}).raise_for_status().json()
+    assert mixed["status"] == "partial" and mixed["result"]["refreshed_count"] == 2
+    page.goto(ORIGIN + "/automation", wait_until="networkidle")
+    assert row.get_by_text("部分失败", exact=True).count() == 1
     assert all(label in body.inner_text() for label in ("厂牌发售更新", "DMM/FANZA 榜单更新", "已暂停"))
     tasks = client.get("/api/subscriptions/tasks").json()["tasks"]
     maker = next(task for task in tasks if task["id"] == "maker_refresh")

@@ -18,7 +18,7 @@ from ..worker_results import postprocess_task_is_terminal
 from .identities import ActorIdentities
 from .metadata import SubscriptionMetadata
 from .polling import SubscriptionPolling
-from .schedule import SubscriptionSchedule
+from .schedule import SubscriptionSchedule, refresh_status
 from .selection import SubscriptionSelection
 from .wash import WashRequests
 from . import trial, resident, release_policy
@@ -417,7 +417,8 @@ class SubscriptionAPI:
         return {"tasks": self.subscription_schedule.subscription_tasks_payload()}
 
     def api_run_subscription_task(self, task_id: str) -> dict[str, object]:
-        return {"status": "ok", "result": self.subscription_schedule.run_subscription_task(task_id)}
+        result = self.subscription_schedule.run_subscription_task(task_id)
+        return {"status": refresh_status(task_id, result), "result": result}
 
     def register_routes(self, app: FastAPI, metadata: SubscriptionMetadata) -> None:
         app.add_api_route("/api/subscriptions/search", self.api_search_subscriptions, methods=["GET"])

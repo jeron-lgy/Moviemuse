@@ -1,4 +1,5 @@
 """Standard migration, calendar and stale-cache regressions. No real providers."""
+import json
 import os
 import threading
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from app.controller.subscriptions import schedule
 from app.controller.metadata import javlibrary, rankings
+from app.controller.dmm_service import DMMService
 
 
 class CatalogMaintenance(unittest.TestCase):
@@ -220,6 +222,105 @@ class CatalogMaintenance(unittest.TestCase):
                 self.assertEqual(public["fetched_at"],5)
                 self.assertTrue(public["storage_failed"])
             self.assertEqual(ranking("movie","week")["fetched_at"], 2)
+
+    def ranking_source(self):
+        provider = DMMService()
+        provider._cache_dir = self.service.db_file.parent / "dmm-cache"
+        provider._cache_dir.mkdir(exist_ok=True)
+        self.enterContext(patch.object(rankings, "dmm", provider))
+        self.enterContext(patch.object(provider, "_pass_age_gate"))
+        self.enterContext(patch.object(provider, "_get", return_value=Mock(text="fixture")))
+        parse = self.enterContext(patch.object(provider, "_parse_ranking_html"))
+        pages = [[dict(rank=n, id=f"TEST-{n:03}") for n in range(i, i+20)] for i in range(1, 101, 20)]
+        return provider, parse, pages
+
+    def test_ranking_page_loss_preserves_both_caches_and_complete_refresh_repairs_them(self):
+        provider, parse, pages = self.ranking_source()
+        read = self.main.rankings.cached_dmm_ranking
+        parse.side_effect = pages
+        original = read("movie", "week")
+        disk, = provider._cache_dir.glob("*.json")
+        saved = disk.read_bytes()
+        def snapshot():
+            with self.service._connect() as db:
+                return tuple(db.execute("SELECT data, updated_at, expires_at FROM subscription_metadata_cache "
+                                        "WHERE namespace='dmm_ranking'").fetchone())
+        prior = snapshot()
+        for page, replacement in [(0, []), (2, []), (4, []), (1, pages[0])]:
+            with self.subTest(page=page):
+                parse.side_effect = [*pages[:page], replacement, *pages[page+1:]]
+                current = read("movie", "week", force_refresh=True)
+                self.assertEqual(current["items"], original["items"])
+                self.assertTrue(current["failed"] and current["partial"] and current["cached"])
+                self.assertEqual(current["fetched_at"], original["fetched_at"])
+                self.assertEqual(saved, disk.read_bytes())
+                self.assertEqual(snapshot(), prior)
+        parse.side_effect = [*pages[:4], pages[-1][:14]]
+        shorter = read("movie", "week", force_refresh=True)
+        self.assertEqual(len(shorter["items"]), 94)
+        self.assertFalse(shorter.get("failed"))
+
+    def test_cold_partial_chart_is_visible_but_retried_and_legacy_gaps_are_not_hits(self):
+        provider, parse, pages = self.ranking_source()
+        read = self.main.rankings.cached_dmm_ranking
+        parse.side_effect = [*pages[:2], [], *pages[3:]]
+        result = read("actress", "monthly")
+        self.assertTrue(result["partial"] and not result["cached"])
+        self.assertEqual(len(result["items"]), 80)
+        self.assertFalse(list(provider._cache_dir.glob("*.json")))
+        parse.side_effect = pages
+        self.assertEqual(len(read("actress", "monthly")["items"]), 100)
+        disk, = provider._cache_dir.glob("*.json")
+        bad = json.loads(disk.read_text(encoding="utf-8"))
+        del bad["value"]["items"][40:60]
+        disk.write_text(json.dumps(bad), encoding="utf-8")
+        with self.service._connect() as db:
+            db.execute("UPDATE subscription_metadata_cache SET data=? WHERE namespace='dmm_ranking'",
+                       (json.dumps(bad["value"]),))
+        first = read("actress", "monthly", prefer_cache=True)
+        self.assertTrue(first["refresh"] and first["partial"])
+        parse.side_effect = pages
+        self.assertEqual(len(read("actress", "monthly")["items"]), 100)
+        self.assertEqual(len(json.loads(disk.read_text(encoding="utf-8"))["value"]["items"]), 100)
+
+    def test_task_distinguishes_total_failure_and_incomplete_refresh(self):
+        job = "ranking_refresh"
+        self.jobs.run_subscription_task(job)
+        def last():
+            return self.service.get_settings()["last_task_results"][job]
+        success = last()["success_at"]
+        for refreshed, errors, partial, status in [
+            ([], ["missing"], 0, "failed"), ([{}], ["missing"], 0, "partial"), ([{}], [], 1, "partial"),
+        ]:
+            self.jobs.refresh_dmm_rankings.return_value = dict(refreshed=refreshed, errors=errors,
+                                                               partial_count=partial)
+            self.jobs.run_subscription_task(job)
+            self.assertEqual((last()["status"], last()["success_at"]), (status, success))
+
+    def test_partial_listing_preserves_source_cache_and_reports_incomplete_maintenance(self):
+        url = "https://www.javlibrary.com/cn/vl_label.php?l=demo"
+        with patch.object(javlibrary, "javlibrary_urls_for_maker", return_value=[url]), \
+                patch.object(javlibrary, "javlibrary_get_listing_avs", return_value=self.rows):
+            read = self.main.library_catalog.javlibrary_maker_avs
+            self.assertEqual(len(read("Unit", 60)), 60)
+        first = '<div class="video"><a href="?v=next"><div class="id">TEST-101</div></a></div>'
+        first += '<a href="?l=demo&amp;page=2">next</a>'
+        report = {}
+        with patch.object(javlibrary, "javlibrary_urls_for_maker", return_value=[url]), \
+                patch.object(javlibrary.javlibrary, "fetch_with_flaresolverr", side_effect=[first, TimeoutError()]):
+            fresh = read("Unit", 60, force=True, report=report)
+            self.assertEqual(fresh[0]["id"], "TEST-101")
+            self.assertEqual((report["partial"], report["javlibrary_status"]), (True, "partial"))
+            self.assertEqual({x["id"] for x in read("Unit", 60)}, {x["id"] for x in self.rows})
+        def update(*args, **kwargs):
+            if "info" in kwargs:
+                kwargs["info"].update(report)
+            return self.rows
+        with patch.object(self.maker, "cached_listing", side_effect=update), \
+                patch("app.controller.metadata.maintenance.MAKER_REFRESH_COVER_PREWARM_LIMIT", 0):
+            result = self.main.maintenance.refresh_pinned_makers()
+        self.assertEqual(result["partial_count"], 5)
+        self.assertEqual(schedule.refresh_status("maker_refresh", result), "partial")
 
     def test_javlibrary_expands_its_own_cached_twenty_rows(self):
         with patch.object(javlibrary, "javlibrary_urls_for_maker", return_value=[self.url]), \

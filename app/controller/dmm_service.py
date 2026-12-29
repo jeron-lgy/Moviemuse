@@ -17,6 +17,19 @@ import requests
 from bs4 import BeautifulSoup
 
 
+def ranking_has_missing_pages(payload: dict[str, Any], limit: int) -> bool:
+    """Check raw rank ranges, before display filters. A short final page is valid."""
+    pages = set()
+    for row in payload.get("items") or []:
+        if not isinstance(row, dict):
+            continue
+        rank = str(row.get("rank", ""))
+        if re.fullmatch(r"[0-9]{1,3}", rank) and 1 <= int(rank) <= limit:
+            pages.add((int(rank) - 1) // 20)
+    # Historical payloads without rank numbers cannot establish a gap.
+    return bool(pages) and len(pages) < (limit + 19) // 20
+
+
 class DMMService:
     BASE_URL = "https://www.dmm.co.jp"
 
@@ -65,20 +78,22 @@ class DMMService:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         return self._cache_dir / f"{digest}.json"
 
-    def _cached(self, key: str, fetch: Callable[[], Any], ttl: int, *, force_refresh: bool = False) -> Any:
+    def _cached(self, key: str, fetch: Callable[[], Any], ttl: int, *, force_refresh: bool = False,
+                cacheable: Callable[[Any], bool] | None = None) -> Any:
         now = time.time()
         path = self._cache_path(key)
         if path.exists() and not force_refresh:
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
-                if float(payload.get("expires_at") or 0) > now:
+                if (float(payload.get("expires_at") or 0) > now
+                        and (cacheable is None or cacheable(payload.get("value")))):
                     self._cache_hits += 1
                     return payload.get("value")
             except Exception:
                 pass
         self._cache_misses += 1
         value = fetch()
-        if value:
+        if value and (cacheable is None or cacheable(value)):
             try:
                 path.write_text(
                     json.dumps({"key": key, "expires_at": now + ttl, "value": value}, ensure_ascii=False),
@@ -675,7 +690,11 @@ class DMMService:
             }
 
         key = f"dmm_ranking:v1:{safe_kind}:{safe_term}:{safe_limit}"
-        result = self._cached(key, fetch, self._ranking_cache_ttl, force_refresh=force_refresh)
+        result = self._cached(
+            key, fetch, self._ranking_cache_ttl, force_refresh=force_refresh,
+            cacheable=lambda data: isinstance(data, dict) and bool(data.get("items"))
+            and not ranking_has_missing_pages(data, safe_limit),
+        )
         return result if isinstance(result, dict) else {"kind": safe_kind, "term": safe_term, "source": "dmm", "items": []}
 
     def stats(self) -> dict[str, Any]:

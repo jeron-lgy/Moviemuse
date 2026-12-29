@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from ..catalog import append_source_chain, canonical_av_id, explain_match, normalize_image_fields
 from ..dependencies import ControllerServices
-from ..dmm_service import dmm
+from ..dmm_service import dmm, ranking_has_missing_pages
 from .assets import MetadataAssets, public_metadata_item
 from .cache import MetadataCache, metadata_cache_key
 from .details import MetadataDetails
@@ -80,14 +80,16 @@ class DmmRankings:
         key = metadata_cache_key("v2", safe_kind, safe_term, safe_limit)
         cache = self.metadata_cache
         cached = cache.cache_get("dmm_ranking", key)
-        if not force_refresh and isinstance(cached, dict) and cached.get("items"):
+        if (not force_refresh and isinstance(cached, dict) and cached.get("items")
+                and not ranking_has_missing_pages(cached, safe_limit)):
             self.services.log("info", "metadata-cache", "DMM 榜单命中 SQLite 缓存", {
                 "stage": "dmm_ranking_cache_hit", "kind": safe_kind, "term": safe_term, "limit": safe_limit})
             return self.public_dmm_ranking(cached, cached=True)
         old = cache.cache_get("dmm_ranking", key, allow_stale=True)
         has_old = isinstance(old, dict) and bool(old.get("items"))
         if has_old and prefer_cache and not force_refresh:
-            return dict(self.public_dmm_ranking(old, cached=True), stale=True, refresh=True)
+            return dict(self.public_dmm_ranking(old, cached=True), stale=True, refresh=True,
+                        partial=ranking_has_missing_pages(old, safe_limit))
 
         def load():
             data = dmm.get_ranking(safe_kind, safe_term, safe_limit, force_refresh=force_refresh)
@@ -99,6 +101,13 @@ class DmmRankings:
             public = self.public_dmm_ranking(data, cached=False)
             if not public["items"]:
                 raise ValueError("榜单为空，未更新缓存")
+            if ranking_has_missing_pages(data, safe_limit):
+                self.services.log("warning", "metadata-cache", "榜单分页不完整，未更新缓存", {
+                    "stage": "dmm_ranking_partial", "kind": safe_kind, "term": safe_term,
+                    "received": len(data["items"]), "limit": safe_limit})
+                if has_old:
+                    public = self.public_dmm_ranking(old, cached=True)
+                return dict(public, partial=True, failed=True, stale=has_old)
             if cache.cache_set("dmm_ranking", key, data, METADATA_DMM_RANKING_TTL) is False:
                 public["storage_failed"] = True
             if safe_kind == "movie":

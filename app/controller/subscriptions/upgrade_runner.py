@@ -206,7 +206,7 @@ class UpgradeJob(LibraryJob):
                 library_checked_at=time.time(),library_confirmed_at=time.time(),library_confirmation_source="jellyfin",
                 jellyfin_item_id=item_id,jellyfin_path=str(slot.target),qb_hash=self.digest,
                 mteam_torrent_id=profile["torrent_id"],mteam_torrent_title=profile["title"],download_status="completed",
-                downloaded_at=job["started"],download_message="已确认新版 AV1 和字幕，保留两个做种源")), "订阅已变化")
+                downloaded_at=job["started"],download_message="已确认新版 AV1 和字幕，保留新旧做种源")), "订阅已变化")
         preserved = all(job["before"][k] == item[k] for k in ("position","favorite","played"))
         self.event("upgrade_confirmed","洗版确认，原始做种和旧播放版本已保留",item=item_id,preserved=preserved)
         self.step("done","洗版完成，保留旧版和做种文件")

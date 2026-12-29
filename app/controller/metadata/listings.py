@@ -385,7 +385,8 @@ class MakerListings:
 
         # 15/29/... include the UI's single extra row. An incomplete first screen
         # stays instant. Explicit expansion may extend a short catalog to 60.
-        expand = limit > 15 and len(previous) < limit - 1 and metadata.get("requested", 0) < 60
+        expand = (limit > 15 and len(previous) < limit - 1
+                  and (metadata.get("requested", 0) < 60 or metadata.get("partial")))
         if not force_refresh and previous and not expand and (current or prefer_cache):
             self.services.log("info", "metadata-cache", "厂牌发售命中 SQLite 缓存", {
                 "stage": "listing_sqlite_cache_hit", "maker": name, "count": len(previous),

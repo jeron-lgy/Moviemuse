@@ -50,9 +50,10 @@ def javlibrary_seed_disallowed(seed: dict[str, Any]) -> bool:
     ))
 
 
-def javlibrary_get_listing_avs(url: str, limit: int, *, retries: int = 3, timeout_ms: int = 120000) -> list[dict[str, Any]]:
+def javlibrary_get_listing_avs(url: str, limit: int, *, retries: int = 3, timeout_ms: int = 120000,
+                              report=None) -> list[dict[str, Any]]:
     try:
-        return javlibrary.get_listing_avs(url, limit=limit, retries=retries, timeout_ms=timeout_ms)
+        return javlibrary.get_listing_avs(url, limit=limit, retries=retries, timeout_ms=timeout_ms, report=report)
     except TypeError:
         return javlibrary.get_listing_avs(url, limit=limit)
 
@@ -251,7 +252,8 @@ class JavLibraryCatalog:
                 )
                 continue
             try:
-                items = javlibrary_get_listing_avs(url, limit=max(limit, 20), retries=0, timeout_ms=45000)
+                page = {}
+                items = javlibrary_get_listing_avs(url, limit=max(limit, 20), retries=0, timeout_ms=45000, report=page)
                 normalized = []
                 for item in items:
                     av_id = canonical_av_id(item.get("id") or item.get("code"))
@@ -288,6 +290,12 @@ class JavLibraryCatalog:
             prior = cached or self.metadata_cache.cache_get("javlibrary_maker_avs", key, allow_stale=True)
             existing = [item for item in prior if isinstance(item, dict)] if isinstance(prior, list) else []
             library = merge_av_sources(normalized, existing)[:60]
+            if page.get("partial"):
+                if report is not None:
+                    report.update(partial=True, javlibrary_status="partial")
+                # Don't extend the source TTL on a failed continuation.
+                merged.extend(normalized)
+                continue
             self.metadata_cache.cache_set("javlibrary_maker_avs", key, [public_metadata_item(item) for item in library], METADATA_JAVLIBRARY_LIST_TTL)
             merged.extend(normalized)
         if report is not None and live and report.get("javlibrary_status") in ("error", "stale"):

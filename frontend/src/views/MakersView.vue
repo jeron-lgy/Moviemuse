@@ -34,7 +34,7 @@
         <BaseButton type="submit" :disabled="!manualUrl">读取</BaseButton>
       </form>
       <p aria-live="polite">
-        {{ cacheMeta.storage_failed ? '已获取列表，写入缓存失败' : cacheMeta.failed ? '刷新失败，保留已有列表' : cacheMeta.refresh ? '正在更新，暂时显示上次列表' : cacheMeta.cached ? '本地缓存' : '最近发售' }}
+        {{ cacheStatus }}
         <span v-if="cacheMeta.fetched_at"> · {{ new Date(cacheMeta.fetched_at * 1000).toLocaleString() }}</span>
         <span v-if="cacheMeta.strategy"> · JavLibrary {{ sourceInfo('javlibrary') }} · DMM {{ sourceInfo('dmm') }} · JavDB {{ sourceInfo('javdb') }}</span>
         <span v-else> · {{ activeMaker?.preferred_listing_source === 'javlibrary' ? 'JavLibrary 优先，DMM 补全' : '按厂牌首选源查询' }}</span>
@@ -195,6 +195,14 @@ const listingMemoryCache = new Map()
 let requestId = 0
 let displayedUrl = ''
 const cacheMeta = ref({})
+const cacheStatus = computed(() => {
+  const meta = cacheMeta.value
+  if (meta.storage_failed) return '已获取列表，写入缓存失败'
+  if (meta.failed) return '刷新失败，保留已有列表'
+  if (meta.refresh) return '正在更新，暂时显示上次列表'
+  if (meta.partial) return '部分页面未能更新，显示可用条目'
+  return meta.cached ? '本地缓存' : '最近发售'
+})
 function sourceInfo(name) {
   const hints = { stale: '沿用旧缓存', empty: '无结果', error: '读取失败', partial: '部分失败', skipped: '未使用', disabled: '已关闭' }
   const hint = hints[cacheMeta.value[name + '_status']]

@@ -181,10 +181,12 @@ async function runTask(task) {
     lastResult.value = {
       task_id: task.id,
       ran_at: Date.now() / 1000,
-      status: payload.status === 'ok' ? 'ok' : (payload.status || 'ok'),
+      status: payload.status || 'ok',
       result: payload.result || payload
     }
-    message.value = `${task.name} 执行完成`
+    const label = resultLabel(lastResult.value)
+    if (label === '成功') message.value = `${task.name} 执行完成`
+    else errorMessage.value = `${task.name} ${label}，请查看最近执行结果`
     await refetch()
   } catch (err) {
     errorMessage.value = err.message || `${task.name} 执行失败`
@@ -196,6 +198,7 @@ async function runTask(task) {
 
 function resultLabel(record) {
   if (record?.status === 'failed') return '失败'
+  if (record?.status === 'partial') return '部分失败'
   const errors = record?.result?.errors
   return (Array.isArray(errors) ? errors.length : Number(errors)) ? '部分失败' : '成功'
 }
@@ -325,7 +328,7 @@ function startOfDay(date) {
 function formatResultRecord(record) {
   if (!record?.result) return []
   const result = record.result || {}
-  if (record.status === 'failed') {
+  if (record.status === 'failed' && !Array.isArray(result.errors)) {
     return [
       `失败位置：${result.failed_at || result.task_id || record.task_id || '任务执行'}`,
       `失败原因：${result.error || result.message || '未知错误'}`
@@ -371,9 +374,10 @@ function rankingRefreshLines(result) {
 function makerRefreshLines(result) {
   const refreshed = Array.isArray(result.refreshed) ? result.refreshed : []
   const errors = Array.isArray(result.errors) ? result.errors : []
-  const lines = [`厂牌：成功 ${refreshed.length} 个，失败 ${errors.length} 个。`]
+  const partial = Number(result.partial_count || 0)
+  const lines = [`厂牌更新成功 ${refreshed.length - partial} 个，部分更新 ${partial} 个，失败 ${errors.length} 个。`]
   for (const item of refreshed) {
-    const ok = item.first_screen_cache_ok ? '可秒开' : '首屏缓存不足'
+    const ok = item.sources?.partial ? '部分页面未能更新' : item.first_screen_cache_ok ? '首屏已缓存' : '首屏缓存不足'
     lines.push(`${item.name || '未知厂牌'}：${ok}，番号 ${item.cached_listing ?? item.count ?? 0} 条，封面 ${item.cover_cached ?? 0}/${item.cover_checked ?? 0}，耗时 ${item.elapsed ?? '-'}s`)
     if (Number(item.cover_errors || 0) > 0) {
       lines.push(`${item.name || '未知厂牌'}：封面失败 ${item.cover_errors} 张`)

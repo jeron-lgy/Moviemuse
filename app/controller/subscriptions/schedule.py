@@ -38,6 +38,14 @@ def scheduled(task_id: str, settings: dict[str, Any]) -> bool:
     return settings.get("poll_enabled", True) is True
 
 
+def refresh_status(task_id: str, result: dict[str, Any]) -> str:
+    if task_id not in {"maker_refresh", "ranking_refresh"}:
+        return "ok"
+    if result.get("errors"):
+        return "partial" if result.get("refreshed") else "failed"
+    return "partial" if result.get("partial_count") else "ok"
+
+
 def automation_result_status(result: dict[str, Any]) -> str:
     errors = result.get("errors")
     if isinstance(errors, list) and errors:
@@ -154,6 +162,9 @@ class SubscriptionSchedule:
         for row in rows:
             key = row["id"]
             last = row["last_result"]
+            if last.get("status") == "ok":
+                # Older controllers recorded "ok" even if every provider failed.
+                last = row["last_result"] = dict(last, status=refresh_status(key, last.get("result") or {}))
             row.update(enabled=scheduled(key, sub_settings), running=key in self._running,
                        success_at=last.get("success_at", last.get("ran_at", 0)
                            if last.get("status") == "ok" and not (last.get("result") or {}).get("errors") else 0))
@@ -229,7 +240,7 @@ class SubscriptionSchedule:
                 "task_id": task_id,
             })
             raise
-        service.mark_task_poll(task_id, minute_key, result)
+        service.mark_task_poll(task_id, minute_key, result, status=refresh_status(task_id, result))
         self.notify_automation_task_completed(task_id, result)
         self.services.log("info", "task", "定时任务执行完成", {"stage": "task_done", "task_id": task_id})
         return result

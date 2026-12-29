@@ -29,7 +29,7 @@
       </div>
       <p>
         数据源：DMM/FANZA 通贩 HTML 榜单。当前 {{ rankingLabel }}，
-        {{ rankingMeta.storage_failed ? '已获取最新榜单，写入缓存失败' : rankingMeta.failed ? '更新失败，保留上次结果' : rankingMeta.refresh ? '正在更新，暂时显示上次结果' : rankingMeta.cached ? '来自本地 SQLite 缓存' : '来自本次读取或服务缓存' }}。
+        {{ rankingStatus }}。
         <span v-if="rankingMeta.fetched_at">读取时间：{{ formatTime(rankingMeta.fetched_at) }}</span>
       </p>
     </BaseCard>
@@ -164,6 +164,14 @@ const tabs = [
 const defaultTab = 'movie-week'
 const activeTab = ref(normalizeTab(route.query.tab))
 const rankingMeta = ref({ cached: false, fetched_at: 0 })
+const rankingStatus = computed(() => {
+  const meta = rankingMeta.value
+  if (meta.storage_failed) return '已获取最新榜单，写入缓存失败'
+  if (meta.refresh) return '正在更新，暂时显示上次结果'
+  if (meta.partial) return meta.cached ? '榜单缺页，暂用上次结果' : '榜单缺页，仅展示已取得的条目，未写入缓存'
+  if (meta.failed) return '更新失败，保留上次结果'
+  return meta.cached ? '来自本地 SQLite 缓存' : '来自本次读取或服务缓存'
+})
 const items = ref([])
 const loading = ref(false)
 const errorMessage = ref('')

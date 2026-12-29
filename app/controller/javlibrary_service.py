@@ -126,7 +126,8 @@ class JavLibraryService:
             return self.parse_video_actresses(detail_html, video.url)
         return []
 
-    def get_listing_avs(self, url: str, limit: int = 20, *, retries: int = 3, timeout_ms: int = 120000) -> list[dict[str, Any]]:
+    def get_listing_avs(self, url: str, limit: int = 20, *, retries: int = 3, timeout_ms: int = 120000,
+                        report: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         target_url = str(url or "").strip()
         if not target_url:
             return []
@@ -136,22 +137,26 @@ class JavLibraryService:
         items = {v.code: v for v in self.parse_videos(html, target_url)}
         # Only maker pages advertise additional pages. A failed extension must preserve page one.
         for page in (2, 3):
-            remaining = int((deadline - time.monotonic()) * 1000)
-            if not items or len(items) >= count or count <= 20 or remaining < 5000:
+            if not items or len(items) >= count or count <= 20:
                 break
             next_url = self._maker_page(html, target_url, page)
             if not next_url:
                 break
+            remaining = int((deadline - time.monotonic()) * 1000)
+            before = len(items)
             try:
+                if remaining < 5000:
+                    raise TimeoutError("厂牌分页时间不足")
                 html = self.fetch_with_flaresolverr(next_url, retries=0, timeout_ms=remaining)
+                for item in self.parse_videos(html, next_url):
+                    items.setdefault(item.code, item)
+                if len(items) == before:
+                    raise ValueError("厂牌后续页为空或重复")
             except (RuntimeError, requests.RequestException, OSError, ValueError):
+                if report is not None:
+                    report["partial"] = True
                 self._log("warning", "厂牌后续页面读取失败，保留已取得的列表",
                           {"stage": "maker_page_partial", "page": page, "count": len(items)})
-                break
-            before = len(items)
-            for item in self.parse_videos(html, next_url):
-                items.setdefault(item.code, item)
-            if len(items) == before:
                 break
         return [self._video_to_dict(item) for item in list(items.values())[:count]]
 

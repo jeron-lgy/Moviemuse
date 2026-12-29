@@ -92,6 +92,7 @@ class CacheMaintenance:
             "refreshed": refreshed,
             "errors": errors,
             "maker_count": len(makers),
+            "partial_count": sum(bool(item["sources"].get("partial")) for item in refreshed),
             "refreshed_count": len(refreshed),
             "error_count": len(errors),
             "prewarm_limit": prewarm_limit,
@@ -161,6 +162,8 @@ class CacheMaintenance:
             started_at = time.time()
             try:
                 ranking = self.rankings.cached_dmm_ranking(kind, term, 100, force_refresh=True)
+                if ranking.get("partial"):
+                    raise ValueError("榜单分页不完整，未更新缓存")
                 if ranking.get("storage_failed"):
                     raise ValueError("榜单已获取，写入缓存失败")
                 if ranking.get("failed") or not ranking.get("items"):
