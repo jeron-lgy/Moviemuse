@@ -1,8 +1,8 @@
 # MovieMuse
 
-[下载 v3.2.9 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.2.9) · [本版更新与回退](docs/releases/v3.2.9.md) · [标准库迁移说明](docs/releases/v3.2.0.md)
+[下载 v3.2.10 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.2.10) · [本版更新与回退](docs/releases/v3.2.10.md) · [标准库迁移说明](docs/releases/v3.2.0.md)
 
-[v3.2.10 开发说明](docs/releases/v3.2.10.md)介绍手动洗版、厂牌与榜单缓存、暂停保护和历史成品核对。本地开发版尚未发布。
+在订阅的「已入库」卡片或媒体库影片详情中打开「洗版」。厂牌发售和榜单恢复独立缓存计划，刷新缺页时保留可用的旧数据。两端升级后，暂停算力可保留到期的工作副本，历史成品支持预览和批量核对。
 
 `main` 是唯一维护主线。正式控制端和 Windows Worker 使用同一发布标签构建。控制端通过 `18188` 调度标准库，Worker 通过 `18181` 接单。
 
@@ -103,7 +103,7 @@ mkdir -p /mnt/user/appdata/moviemuse
 cd /mnt/user/appdata/moviemuse
 ```
 
-下载 [v3.2.9 的 Compose 文件](https://github.com/jeron-lgy/Moviemuse/releases/download/v3.2.9/docker-compose.release.yml)，按需在同目录的 `.env` 设置 `MOVIEMUSE_IMAGE_TAG=v3.2.9`、媒体目录和端口。正式配置允许写入媒体目录，并为同盘移动挂载 `/mnt:/unraid`，请先核对路径和用户权限。
+下载 [v3.2.10 的 Compose 文件](https://github.com/jeron-lgy/Moviemuse/releases/download/v3.2.10/docker-compose.release.yml)，按需在同目录的 `.env` 设置 `MOVIEMUSE_IMAGE_TAG=v3.2.10`、媒体目录和端口。正式配置允许写入媒体目录，并为同盘移动挂载 `/mnt:/unraid`，请先核对路径和用户权限。
 
 **从旧版本升级**时，先等待任务结束，停服并备份整个数据目录。首次启动如出现升级核对页，请按[升级保护与回滚步骤](deploy/unraid-frontend/README.md#确认恢复和回滚)确认备份、任务和数据库指纹。不要让两个实例共写一个数据库。
 
@@ -139,7 +139,7 @@ cat /mnt/user/appdata/moviemuse/data/initial_admin_password.txt
 
 | 参数 | 默认值 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `MOVIEMUSE_IMAGE_TAG` | `latest` | 否 | 建议固定为 `v3.2.9`，便于控制升级时间。 |
+| `MOVIEMUSE_IMAGE_TAG` | `latest` | 否 | 建议固定为 `v3.2.10`，便于控制升级时间。 |
 | `MOVIEMUSE_HTTP_PORT` | `18188` | 否 | Unraid 对外 WebUI 端口；容器内固定为 `18180`。 |
 | `MOVIEMUSE_MEDIA_DIR` | `/mnt/user/media` | 是 | Unraid 上真实媒体库目录，挂载到容器 `/media`。 |
 | `MOVIEMUSE_DATA_DIR` | `/mnt/user/appdata/moviemuse/data` | 是 | 保存设置、任务状态和 SQLite 数据；不要放进媒体目录。 |
@@ -149,7 +149,7 @@ Windows 算力端地址、回调地址、路径映射、翻译 API、后处理�
 
 ### Windows 算力端
 
-1. 从 [v3.2.9 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.2.9) 下载 `Moviemuse-Windows-Worker-v3.2.9-win64.zip`，按 `SHA256SUMS.txt` 校验后完整解压到新目录。
+1. 从 [v3.2.10 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.2.10) 下载 `Moviemuse-Windows-Worker-v3.2.10-win64.zip`，按 `SHA256SUMS.txt` 校验后完整解压到新目录。
 2. 在 Windows x64 上启动 `MovieMuseWorker.exe`。桌面窗口需要 WebView2。转码还需要支持 NVENC 的 FFmpeg 和 ffprobe，安装后将其 bin 目录加入 PATH 并重启 Worker。
 3. 根据 Worker 的环境检查提示安装 GPU 运行库、下载并验证 Whisper 模型。轻量包不含这些依赖和模型。
 4. 在控制台扫描算力端，或手动填写 `http://WINDOWS-IP:18181`，输入 Worker 窗口显示的配对码。只在可信局域网内开放端口。模型选择、翻译和路径映射由控制台管理。

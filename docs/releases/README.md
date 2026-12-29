@@ -1,6 +1,6 @@
 # 正式版构建与核对
 
-发布前先在 [Worker 正式版清单](../../deploy/windows-backend/worker-release.json) 更新版本、发布日期和 Release 链接，准备对应的版本说明。以下命令在 Windows 项目根目录运行，示例版本为 [v3.2.9](v3.2.9.md)。
+发布前先在 [Worker 正式版清单](../../deploy/windows-backend/worker-release.json) 更新版本、发布日期和 Release 链接，准备对应的版本说明。以下命令在 Windows 项目根目录运行，示例版本为 [v3.2.10](v3.2.10.md)。
 
 ## 测试
 
@@ -25,8 +25,8 @@ docker compose -f deploy/unraid-frontend/docker-compose.release.yml config --qui
 确认 `git status --porcelain` 输出为空。使用全新的输出目录。两个脚本的 `-RequireClean` 会检查提交和工作区状态。Worker 默认读取正式版清单，脚本通过 `py.exe -3.13` 构建桌面启动器，ZIP 内的 Python 由打包脚本单独准备。
 
 ```powershell
-.\deploy\windows-backend\build_release.ps1 -BuildFolder v329 -RequireClean
-.\deploy\unraid-frontend\build_image.ps1 -Image ghcr.io/jeron-lgy/moviemuse:v3.2.9 -ArchivePath dist\v329\moviemuse-v3.2.9-linux-amd64.tar -RequireClean
+.\deploy\windows-backend\build_release.ps1 -BuildFolder v3210 -RequireClean
+.\deploy\unraid-frontend\build_image.ps1 -Image ghcr.io/jeron-lgy/moviemuse:v3.2.10 -ArchivePath dist\v3210\moviemuse-v3.2.10-linux-amd64.tar -RequireClean
 ```
 
 - 在全新目录解压 Worker ZIP，检查 `BUILD-INFO.txt` 的版本、`source_commit` 和 `source_dirty=false`。确认正式渠道、端口、桌面启动器、Worker 页面、配对与受保护接口。
