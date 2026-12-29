@@ -28,7 +28,7 @@ from ..worker_results import (
     accepts_transcode_result, cancel_review_attempt, finish_task_stop, guarded_activation,
     postprocess_task_is_terminal, request_task_stop, same_execution_mode, transcode_attempt, worker_failure_code, worker_online, worker_snapshot,
 )
-from . import repairs, storage
+from . import history_review, repairs, storage
 from .queue import TaskQueue, effective_postprocess_worker_limit
 
 
@@ -78,6 +78,9 @@ class PostprocessAPI:
 
     def api_storage_action(self, payload: dict[str, Any]) -> dict[str, Any]:
         return storage.storage_action(self.services.postprocess(), self.compute, payload)
+
+    def api_history_review(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return history_review.request(self.services.postprocess(), self.compute, payload)
 
     def api_postprocess_tasks(self, status: str | None = None, limit: int = 200) -> dict[str, object]:
         statuses = [item.strip() for item in str(status or "").split(",") if item.strip()]
@@ -507,6 +510,7 @@ class PostprocessAPI:
     def register_routes(self, app: FastAPI) -> None:
         app.add_api_route("/api/postprocess/storage", self.api_storage_report, methods=["GET"])
         app.add_api_route("/api/postprocess/storage", self.api_storage_action, methods=["POST"])
+        app.add_api_route("/api/postprocess/storage/history", self.api_history_review, methods=["POST"])
         app.add_api_route("/api/postprocess/tasks", self.api_postprocess_tasks, methods=["GET"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/events", self.api_postprocess_task_events, methods=["GET"])
         app.add_api_route("/api/postprocess/tasks/{task_id}/run", self.run_manual, methods=["POST"])

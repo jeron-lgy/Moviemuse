@@ -4,6 +4,7 @@
     <NoticeBanner v-if="message">{{ message }}</NoticeBanner>
     <p v-if="!report && pending">正在读取存储状态…</p>
     <template v-if="report">
+      <PublicationReview v-if="report.history_review" :key="report.worker_id" :report="report" />
       <section v-if="report.standard_maintenance" class="storage">
         <h3>标准库工作副本</h3>
         <p>查看保留策略、待交接回执和可释放空间。做种源和播放目录始终保留。</p>
@@ -65,6 +66,7 @@ import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import { api, postJson } from '../lib/api'
 import { storageRequest, storageRows } from '../lib/storageActions.mjs'
 import TaskDialog from './TaskDialog.vue'
+import PublicationReview from './PublicationReview.vue'
 
 const emit = defineEmits(['close'])
 const MaintenanceReview = defineAsyncComponent(() => import('./MaintenanceReview.vue'))

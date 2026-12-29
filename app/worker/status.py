@@ -26,6 +26,7 @@ from ..shared.runtime import PROCESS_STARTED_AT, settings, worker_id
 from ..shared.subtitle_service import SubtitleJob, SubtitleService, load_compute_config
 from ..shared.transcode import transcode_inventory, transcode_jobs_payload
 from .pairing import worker_pairing_payload
+from .history_review import history_review
 from .runtime import (
     get_worker_gpu_runtime_service,
     get_worker_model_service,
@@ -109,7 +110,7 @@ def build_activity_items(subtitle_jobs: list[SubtitleJob], transcode_items_raw: 
             # Keep the protocol status unchanged for the controller.
             message = "转码曾完成，当前成品与原发布记录尚未核对"
             item.update(status="unconfirmed", status_label="成品待核对", stage=message,
-                        message=message, error="", retry_hint="待入库任务会在验收时核对。已入库影片请以控制端记录为准。")
+                        message=message, error="", retry_hint="待入库任务会在验收时核对。历史成品请在控制端的任务中心打开「文件与存储」批量核对。")
         if inspection and inspection["job_id"] == item["id"]:
             step = {"sample": "分段抽检", "full": "全片复核", "checksum": "核对摘要"}[inspection["mode"]]
             decoder = (inspection.get("decoder") or "").upper()
@@ -178,6 +179,7 @@ def worker_console_payload(service: SubtitleService) -> dict[str, Any]:
             "source": "controller",
         },
         "activities": activities,
+        "history_review": history_review.activity(),
         "counts": {
             "running": sum(1 for item in activities if item["status"] in {"running", "translating", "cancelling"}),
             "waiting": sum(1 for item in activities if item["status"] in waiting_states),
@@ -255,7 +257,7 @@ def build_node_status(service: SubtitleService) -> dict[str, object]:
     protocol = advertisement()
     if not runtime["compute_enabled"]:
         # Older controllers only check this capability before a handoff.
-        protocol["capabilities"].remove("library_handoff")
+        protocol["capabilities"] = [c for c in protocol["capabilities"] if c != "library_handoff"]
     return {
         "status": "ok",
         "online": True,

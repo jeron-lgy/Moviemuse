@@ -128,8 +128,11 @@ def transcode_storage_report() -> dict[str, Any]:
             item["artifact_id"] = Path(item["temporary_path"]).name
         artifacts = [item for item in artifacts if item["temporary"]["state"] != "missing"
                      or item["output"]["state"] != "missing"]
+        with transcode_jobs_lock:
+            pending = sum(job.get("publication_recheck") is True for job in transcode_jobs.values())
         return {
             "database": dict(store.health),
+            "publication_pending": pending,
             "volumes": [volume_status(store.path.parent, data=True), *(volume_status(root) for root in roots)],
             "artifacts": artifacts,
             "temporary_bytes": sum(item["temporary"].get("size", 0) for item in artifacts),
@@ -273,6 +276,47 @@ def accept_library_receipt(job_id: str, payload: dict[str, Any]) -> dict[str, An
             store.save(updated)
             transcode_jobs[job_id] = updated
         return dict(updated["library_receipt"])
+
+
+def historical_publications():
+    """Return detached candidates only. Startup never hashes historical outputs."""
+    with transcode_jobs_lock:
+        if (_storage_unavailable or not _store or _store.path.parent != settings()[2].absolute()
+                or not _store.health.get("history_complete") or _store.health.get("write_failed")):
+            raise HTTPException(409, "原转码回执库不完整，暂不更新历史回执")
+        return [transcode_job_snapshot(key) for key, job in transcode_jobs.items()
+                if job.get("publication_recheck") is True and job.get("status") == "failed"
+                and job.get("error_code") == "worker_output_unconfirmed" and not job.get("library_receipt")]
+
+
+def history_available(previous):
+    path = Path(previous["output_path"])
+    with transcode_jobs_lock:
+        return (transcode_jobs.get(previous["id"]) == previous
+                and not _artifact_busy(dict(previous, temporary_path=previous.get("temporary_path") or path))
+                and not any(other.get("id") != previous["id"] and other.get("publication")
+                            and Path(other.get("output_path") or "") == path for other in transcode_jobs.values()))
+
+
+def confirm_historical_publication(previous, stamp, digest):
+    """Record a content match. Never dispatch, publish, invoke the controller or grant decode approval."""
+    from .av1_validation import DecodeVerifier
+    path = Path(previous["output_path"])
+    with transcode_jobs_lock:
+        if (_storage_unavailable or not _store or _store.path.parent != settings()[2].absolute()
+                or not _store.health.get("history_complete") or _store.health.get("write_failed")
+                or not history_available(previous) or previous.get("publication_recheck") is not True
+                or previous.get("worker_id") != worker_id() or not digest or digest != previous.get("output_sha256")
+                or path.lstat().st_nlink != 1 or DecodeVerifier.stamp(path) != stamp):
+            raise ValueError("核对期间成品或回执变化")
+        current = file_identity(path)
+        if (tuple(current[key] for key in ("device", "inode", "size", "mtime_ns")) != stamp[:4]
+                or current["size"] != previous["publication"]["size"]
+                or current["mtime_ns"] != previous["publication"]["mtime_ns"]
+                or DecodeVerifier.stamp(path) != stamp):
+            raise ValueError("发布记录与成品不一致")
+        updated = _store.rebind_historical_publication(previous, current)
+        transcode_jobs[previous["id"]] = updated
 
 
 def reconfirm_publication(previous: dict[str, Any], stamp: tuple) -> bool:

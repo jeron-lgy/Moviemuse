@@ -10,9 +10,11 @@ from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 
+from ..shared.access import require_subtitle_token
 from ..shared.metrics import gpu_summary
 from ..shared.runtime import compute_node_only, settings
 from ..shared.subtitle_service import SubtitleService, load_compute_config, save_compute_config
+from .history_review import history_review
 from .pairing import (
     consume_worker_pairing_code,
     record_worker_pairing_failure,
@@ -32,6 +34,12 @@ from .worker_service import whisper_model_recommendation
 
 
 def register_worker_routes(app: FastAPI, get_subtitle_service: Callable[[], SubtitleService]) -> None:
+    @app.post("/api/transcode/history-review", dependencies=[Depends(require_subtitle_token)])
+    def api_history_review(payload: dict[str, Any]) -> dict[str, Any]:
+        if not compute_node_only():
+            raise HTTPException(404, "请通过原算力端核对")
+        return history_review.request(payload)
+
     @app.get("/api/worker/discovery")
     def api_worker_discovery() -> dict[str, Any]:
         if not compute_node_only():

@@ -13,6 +13,7 @@ const filters = {
 }
 const icons = { transcode: Film, whisper: AudioLines, translation: Languages }
 const type = ref('all')
+const review = computed(() => props.worker.status.history_review)
 const filter = computed(() => Object.hasOwn(filters, props.initialFilter) ? props.initialFilter : 'all')
 const jobs = computed(() => props.worker.jobs.filter(j => type.value === 'all' || j.type === type.value))
 const visible = computed(() => jobs.value.filter(j => filter.value === 'all' || j.group === filter.value))
@@ -32,6 +33,8 @@ const counts = computed(() => {
       </div>
       <BaseButton :disabled="worker.busy.diagnostics" @click="worker.diagnostics"><Copy/>复制诊断</BaseButton>
     </div>
+    <p v-if="review" aria-live="polite">历史成品核对中 · 已核对 {{ review.done }} / {{ review.total }} · 当前文件 {{ Math.floor(review.progress * 100) }}%</p>
+    <p v-else-if="counts.unconfirmed && ['all', 'unconfirmed'].includes(filter)">历史成品可在控制端的「任务中心 → 文件与存储」中批量核对。核对前会保留原回执和文件。</p>
     <div class="toolbar">
       <div class="filters">
         <a v-for="(label, key) in filters" :key="key" :href="'#/activity/' + key" :aria-current="filter === key ? 'true' : undefined">

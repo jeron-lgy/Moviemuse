@@ -154,6 +154,30 @@ class TranscodeStore:
                 else:
                     self._started.discard(job["id"])
 
+    def rebind_historical_publication(self, pending, identity):
+        """Only replace the file identity of the same durable success, with its audit in one transaction."""
+        key = pending["id"]
+        with closing(self.connect()) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT receipt FROM jobs WHERE id=?", (key,)).fetchone()
+                original = json.loads(row[0]) if row else {}
+                if (original.get("status") != "worker_done" or original.get("library_receipt")
+                        or pending.get("publication_recheck") is not True
+                        or _receipt(dict(original, status="failed", error_code="worker_output_unconfirmed"))
+                        != _receipt(pending)):
+                    raise ValueError("原始转码回执已变化")
+                updated = dict(original, publication=identity)
+                db.execute("CREATE TABLE IF NOT EXISTS publication_reviews "
+                           "(job_id TEXT NOT NULL, checked_at REAL NOT NULL, original TEXT NOT NULL, current TEXT NOT NULL)")
+                db.execute("INSERT INTO publication_reviews VALUES (?,?,?,?)",
+                           (key, time.time(), row[0], json.dumps(identity)))
+                db.execute("UPDATE jobs SET receipt=? WHERE id=?",
+                           (json.dumps(updated, ensure_ascii=False, allow_nan=False), key))
+            self._snapshot(db)
+        return updated
+
     def restore(self) -> dict[str, dict[str, Any]]:
         with closing(self.connect()) as db:
             rows = db.execute("SELECT id, receipt FROM jobs").fetchall()

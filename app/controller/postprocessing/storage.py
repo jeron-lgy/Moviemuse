@@ -45,6 +45,7 @@ def storage_report(post: PostprocessService, compute: ComputeGateway) -> dict[st
             require_version(report)
             if protocol and (report.get("worker_id") != node.get("worker_id") or not report.get("protocol_version")):
                 raise HTTPException(status_code=409, detail="接收端或协议已切换，请刷新后核对")
+            report["history_review"] = "history_review" in node.get("capabilities", [])
         else:
             report = {**transcode_storage_report(), "worker_id": worker_id()}
     except HTTPException as exc:
