@@ -46,8 +46,11 @@
             </span>
           </label>
         </div>
-        <p v-if="watch" class="hint">已追踪{{ label(watch.mode) }} · {{ watchText }}{{ watch.expires ? ' · 到期 ' + new Date(watch.expires*1000).toLocaleDateString() : '' }}</p>
-        <p v-else class="hint">持续追踪只定时查找资源，下载仍需确认。不会改变全局洗版策略。</p>
+        <p v-if="watch" class="hint">
+          已追踪{{ label(watch.mode) }} · {{ watchText }}{{ watch.expires ? ' · 到期 ' + new Date(watch.expires*1000).toLocaleDateString() : '' }}
+          <br>{{ schedule }}，下载仍需确认。<span v-if="watch.checked">上次检查 {{ new Date(watch.checked*1000).toLocaleString() }}</span>
+        </p>
+        <p v-else class="hint">持续追踪会{{ schedule }}，下载仍需确认。不会改变全局洗版策略。</p>
         <footer>
           <BaseButton v-if="watch" :disabled="saving" @click="track(false)">停止追踪</BaseButton>
           <BaseButton v-else-if="data && !data.blocked" :disabled="saving || loading" @click="track(true)">持续追踪</BaseButton>
@@ -74,6 +77,12 @@ const mode = ref('smart')
 const data = shallowRef(null)
 const selected = shallowRef(null)
 const watch = ref(null)
+const cron = ref('')
+const schedule = computed(() => {
+  const daily = cron.value.match(/^(\d{1,2}) (\d{1,2}) \* \* \*$/)
+  if (daily) return '每天 ' + daily[2].padStart(2, '0') + ':' + daily[1].padStart(2, '0') + ' 查找资源'
+  return cron.value ? '按计划查找资源（' + cron.value + '）' : '定时查找资源'
+})
 const starting = ref(true)
 const loading = ref(true)
 const saving = ref(false)
@@ -151,6 +160,7 @@ onMounted(async () => {
   try {
     const status = await call('status')
     watch.value = status.watch
+    cron.value = status.cron || ''
   } catch (err) {
     error.value = err.message
   }

@@ -2,6 +2,8 @@
 
 [下载 v3.2.9 正式版](https://github.com/jeron-lgy/Moviemuse/releases/tag/v3.2.9) · [本版更新与回退](docs/releases/v3.2.9.md) · [标准库迁移说明](docs/releases/v3.2.0.md)
 
+[v3.2.10 开发说明](docs/releases/v3.2.10.md)介绍手动洗版、厂牌与榜单缓存、暂停保护和历史成品核对。本地开发版尚未发布。
+
 `main` 是唯一维护主线。正式控制端和 Windows Worker 使用同一发布标签构建。控制端通过 `18188` 调度标准库，Worker 通过 `18181` 接单。
 
 MovieMuse 是一个面向 NAS / Unraid 媒体库的整理控制台，重点解决重复视频清理、洗版后处理、字幕生成和字幕翻译这些日常维护问题。
