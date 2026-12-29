@@ -247,6 +247,7 @@
           </section>
         </main>
         <footer>
+          <BaseButton v-if="data.resident && detail.cover.av" @click="washNumber=detail.cover.av">洗版</BaseButton>
           <BaseButton v-if="data.resident && detail.cover.av" @click="openMaintenance(detail.cover.av)">核对播放关联</BaseButton>
           <BaseButton v-if="(detailTask && !detailTask.editionOnly) || (detail.files.some(f=>f.subscribed) && detail.cover.av)" @click="navigate({path:'/subscriptions', query:{q:detailTask?.id || detail.cover.av}})">查看订阅</BaseButton>
           <BaseButton v-if="detail.duplicate" @click="showVersions(detail)">版本对比</BaseButton>
@@ -254,6 +255,8 @@
         </footer>
       </template>
     </dialog>
+    <WashDialog v-if="washNumber" :av="washNumber" @close="washNumber=''" @changed="refreshReview"
+      @tasks="id => navigate(taskLink({id}))" />
     <LibraryAction v-if="action" v-bind="action" @close="action=null" @changed="changed"/>
     <LibrarySettings v-if="settingsOpen" :data="data" @close="settingsOpen=false" @refresh="reloadSettings"/>
     <MaintenanceReview v-if="maintenance!==null" :initial-search="maintenance" :initial-tier="initialTier" @close="closeMaintenance" @refresh="refreshReview"/>
@@ -269,6 +272,7 @@ import { taskLink } from '../lib/taskLinks.mjs'
 import { Settings2, RefreshCw, ScanSearch, Archive, ChevronDown, ChevronLeft, ChevronRight, Search, X, WandSparkles, LayoutGrid, Columns2, Film, Layers3, Files, CircleAlert } from '@lucide/vue'
 import { BaseButton, PageHeader, NoticeBanner } from '../components/ui'
 import SubscriptionMovieCard from '../components/SubscriptionMovieCard.vue'
+import WashDialog from '../components/WashDialog.vue'
 import LibraryAction from '../components/LibraryAction.vue'
 import LibraryHistory from '../components/LibraryHistory.vue'
 import LibraryFolders from '../components/LibraryFolders.vue'
@@ -278,6 +282,7 @@ import { prefs,kinds,events,size,date,filename,features,editionName,seedLabel,re
 import { api,postJson } from '../lib/api'
 const MaintenanceReview=defineAsyncComponent(()=>import('../components/MaintenanceReview.vue'))
 const route=useRoute(), router=useRouter()
+const washNumber=ref('')
 const tabs={media:'影片管理',trash:'回收站',blocks:'不再下载',events:'操作记录'}
 const scopes={all:'全部影片',duplicates:'重复版本',attention:'待处理',selected:'已选择'}
 const filters={...kinds,pending:'播放版已移除',conflict:'关联待核对',empty:'空文件',local:'仅本地文件',remembered:'已保留多版',scan:'本地扫描',changed:'本次新增或变更',seeding:'做种路径',hardlink:'硬链接',history:'有转码记录',original:'已关联独立原片',standard:'标准库',watched:'已看',unseen:'未看',favorite:'收藏',nosub:'未识别字幕',busy:'任务占用'}

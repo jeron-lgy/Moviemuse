@@ -15,6 +15,8 @@ from app.controller.postprocess_service import PostprocessService
 from app.controller.playback_versions import PlaybackVersions
 from app.controller.subscriptions import trial, resident, upgrade_runner, release_policy, upgrades, standard_runner
 from app.controller.subscriptions.release import release_profile, archive_source
+from app.controller.subscriptions import manual_wash
+from fastapi import HTTPException
 from app.shared.transcode_output import file_identity, output_digest
 
 
@@ -138,6 +140,108 @@ class Acquisition(_Baseline):
     def test_new_private_seed_gets_new_task_and_never_rebinds_old_seed(self):
         self.assertEqual(self.submit(),"submitted")
         self.confirm()
+
+    def manual(self, **payload):
+        return manual_wash.request(self.services, self.client, self.search, dict(av=self.av, **payload))
+
+    def selection(self, mode="smart", *, detached=False):
+        result = self.manual(action="compare", mode=mode)
+        self.assertFalse(self.calls)
+        self.assertEqual(result["candidate_only"], detached)
+        item = result["results"][0]
+        self.assertTrue(item["allowed"], result)
+        return dict(action="submit", confirmed=True, mode=mode, binding=result["binding"],
+                    candidate_only=detached, expires=result["expires"],
+                    torrent_id=item["torrent_id"], identity=item["identity"])
+
+    def test_manual_no_cohort_no_profile_and_no_global_automation(self):
+        resident.set_auto(False)
+        self.parent.pop("watch_id")
+        resident.save(self.parent)
+        release_policy.save(dict(settings={"automatic":False},revision=release_policy.load()["revision"]))
+        self.row.update(mteam_torrent_id="1", mteam_torrent_title="DEMO-123 1080p")
+        with self.post._connect() as db:
+            db.execute("UPDATE media_versions SET metadata_json=json_remove(metadata_json,'$.release_profile')")
+        payload = self.selection()
+        self.assertEqual(self.manual(**payload)["status"], "submitted")
+        self.assertFalse(resident.automatic())
+        job, = resident.active()
+        self.assertFalse(job["automatic"])
+        self.assertFalse(job["watch_id"])
+        self.assertFalse(job["upgrade"]["manual"]["candidate_only"])
+        self.confirm_manual(job)
+        with self.assertRaises(HTTPException):
+            self.manual(**payload)
+        self.assertEqual(self.calls.count(("POST", "add")), 1)
+
+    def confirm_manual(self, job):
+        runner = upgrade_runner.UpgradeJob(self.services,self.client,Mock(),Mock(),job)
+        runner.tick()
+        self.assertEqual(job["phase"], "downloading")
+        self.assertEqual(self.post.get_qb_torrent(self.parent["hash"])["task_id"], self.parent["task"])
+        self.assertEqual(self.t.read_bytes(), b"old_av1")
+        return runner
+
+    def test_historical_independent_candidate_stops_before_staging(self):
+        self.parent["final_caption"] = {}
+        resident.save(self.parent)
+        payload = self.selection(detached=True)
+        with self.assertRaises(HTTPException):
+            self.manual(**dict(payload, candidate_only=False))
+        self.assertTrue(self.manual(**payload)["candidate_only"])
+        job, = resident.active()
+        runner = self.confirm_manual(job)
+        self.post.update_task(job["task"], status="downloading")
+        runner.step("stage","fixture",source="DEMO-123-LTX.mp4",size=8)
+        with patch.object(upgrade_runner, "seed_receipt") as seed, patch.object(upgrade_files,"plan") as stage:
+            runner.tick()
+            seed.assert_called_once()
+            stage.assert_not_called()
+        self.assertTrue(job["candidate_saved"])
+        self.assertEqual(job["phase"], "skipped")
+        self.assertEqual(self.post.get_task(job["task"])["status"], "archived")
+        self.assertEqual(self.post.active_version(self.av)["id"], self.old["id"])
+        self.assertEqual(self.row["qb_hash"], self.parent["hash"])
+        self.assertEqual(self.t.read_bytes(), b"old_av1")
+
+    def test_manual_selection_requires_same_release_and_explicit_confirmation(self):
+        payload = self.selection()
+        for change in (dict(confirmed=False), dict(binding="stale"), dict(expires=0),
+                       dict(torrent_id="13"), dict(identity="0"*64)):
+            with self.assertRaises(HTTPException):
+                self.manual(**dict(payload, **change))
+        self.search.return_value["results"][0]["title"] = "DEMO-123 4K LTX"
+        with self.assertRaises(HTTPException):
+            self.manual(**payload)
+        self.assertEqual(resident.active(), [])
+        self.assertFalse(self.calls)
+
+    def test_explicit_4k_and_chinese_modes_and_boundaries(self):
+        self.search.return_value["results"] = [
+            dict(title="DEMO-123 4K", id="2", seeders=2),
+            dict(title="DEMO-123 1080p 中字", id="3", seeders=3),
+            dict(title="DEMO-123X 4K 中字", id="4", seeders=4),
+            dict(title="DEMO-123 4K 无中字", id="5", seeders=0),
+        ]
+        for mode, expected in [("chinese", "3"), ("4k", "2")]:
+            choices = self.manual(action="compare", mode=mode)["results"]
+            self.assertEqual([r["torrent_id"] for r in choices if r["allowed"]], [expected])
+        self.assertFalse(self.calls)
+
+    def test_tracking_honors_pause_protection_and_never_pushes(self):
+        self.services.subscriptions().download_blocked.return_value = False
+        self.services.subscriptions().get_settings.return_value = {}
+        self.manual(action="follow", mode="smart")
+        for _ in range(2):
+            manual_wash.scan_watches(self.services, self.search, "2026-01-01 22:00")
+        self.assertEqual(self.search.call_count, 1)
+        self.assertEqual(manual_wash.watches()[self.av]["status"], "found")
+        self.services.subscriptions().download_blocked.return_value = True
+        manual_wash.scan_watches(self.services, self.search, "2026-01-02 22:00")
+        self.assertEqual(manual_wash.watches()[self.av]["status"], "paused")
+        self.manual(action="stop")
+        self.assertFalse(manual_wash.watches())
+        self.assertFalse(self.calls)
 
     def test_lost_post_ack_only_rechecks_hash(self):
         self.error=True
@@ -271,6 +375,25 @@ class Upgrade(_Baseline):
         self.assertFalse(result.problem, result.problem)
         self.assertEqual(result.current.job["task"], self.id)
         self.assertEqual([v.version["id"] for v in result.previous], [self.old["id"]])
+
+    def test_manual_upgrade_reuses_verified_switch_without_enrollment(self):
+        self.parent.pop("watch_id")
+        resident.save(self.parent)
+        resident.set_auto(False)
+        self.job["watch_id"] = None
+        self.job["automatic"] = False
+        with self.post._connect() as db:
+            db.execute("UPDATE media_versions SET metadata_json=json_remove(metadata_json,'$.release_profile') WHERE id=?",
+                       (self.old["id"],))
+        self.job["upgrade"]["manual"] = dict(av=self.av, parent=self.parent["run"],
+            parent_revision=self.parent["revision"], mode="smart", revision=release_policy.load()["revision"],
+            previous=self.old["metadata"]["release_profile"], selected="2", candidate_only=False)
+        self.post.update_task(self.id, data={"upgrade": self.job["upgrade"]})
+        resident.save(self.job)
+        self.test_run_wait_for_idle_and_confirm_same_path_and_two_unchanged_seeds()
+        self.assertEqual(self.post.get_version(self.old["id"])["metadata"]["release_profile"]["torrent_hash"],
+                         self.parent["hash"])
+        self.assertFalse(release_policy.describe()["following"])
 
     def test_upgrade_with_late_artwork_keeps_both_seeds_and_rejects_wrong_number(self):
         self.t.with_name("fanart.jpg").unlink()

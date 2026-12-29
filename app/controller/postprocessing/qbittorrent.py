@@ -168,6 +168,9 @@ class TorrentClient:
                     if state.get("upgrade"):
                         from ..subscriptions.upgrades import policy_for
                         policy_for(state)
+                        if manual := state["upgrade"].get("manual"):
+                            from ..subscriptions.manual_wash import verify_anchor
+                            verify_anchor(self.services, manual)
                     if os.path.lexists(config["save_path"]):
                         raise ValueError("待下载目录已存在")
             trial.update(state, "adding", task=task_id, hash=digest, started=time.time(), message="正在添加新种子")

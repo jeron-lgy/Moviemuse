@@ -84,7 +84,13 @@
               <span v-if="item.presentation.scope === 'history'">历史{{ item.presentation.tier ? ' · ' + item.presentation.tier : '' }}</span>
               <span v-else-if="item.standard_progress?.upgrade">旧版可播</span>
               <strong v-if="item.presentation.percent != null">{{ item.presentation.percent }}%</strong>
+              <BaseButton v-if="trial?.resident && !item.standard_phase && (inLibrary(item) || item.wash_watch)"
+                class="wash-entry" size="sm" type="button" @click.stop="manualWash = item.id">
+                {{ item.wash_watch?.status === 'found' ? '洗版 · 有候选' : item.wash_watch ? '洗版 · 追踪中' : '洗版' }}
+              </BaseButton>
               <small>{{ item.standard_phase === 'held' ? item.download_message : item.presentation.note }}</small>
+              <button v-if="item.wash_candidate_task" class="candidate-link" type="button"
+                @click.stop="navigate(taskLink({id:item.id,standard_task_id:item.wash_candidate_task}))">查看已下载候选</button>
             </div>
           </template>
           <template #menu>
@@ -211,6 +217,8 @@
       </BaseCard>
     </div>
 
+    <WashDialog v-if="manualWash" :av="manualWash" @close="manualWash=''" @changed="refetchAll"
+      @tasks="id => navigate(taskLink({id}))" />
     <MovieDetailDialog
       v-if="detailItem"
       :item="detailItem"
@@ -228,6 +236,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import MovieDetailDialog from '../components/MovieDetailDialog.vue'
+import WashDialog from '../components/WashDialog.vue'
 import CoverActions from '../components/CoverActions.vue'
 import { subscriptionTabs, matchesTab, inLibrary, filmLink, reviewLink } from '../lib/filmNavigation.mjs'
 import { taskLink, resumeUrl } from '../lib/taskLinks.mjs'
@@ -268,6 +277,7 @@ const detailItem = ref(null)
 const actionMenuId = ref('')
 const actressMenuId = ref('')
 const washTarget = ref(null)
+const manualWash = ref('')
 const subscribeLatestTarget = ref(null)
 const actressProfiles = ref({})
 const actressForm = reactive({ since_date: '', poll_enabled: true, include_vr: false })
@@ -335,7 +345,8 @@ const filterKey = computed(() => searchKey(filterText.value))
 const scopedAvs = computed(() => avItems.value.filter((item) => {
   if (trial.value?.resident && scope.value !== 'all') {
     const view = item.presentation || {}
-    if (view.scope !== scope.value && view.key !== scope.value) return false
+    if (view.scope !== scope.value && view.key !== scope.value &&
+        !(scope.value === 'washing' && item.wash_watch)) return false
   }
   if (!filterText.value) return true
   return [item.id, item.title, ...actresses(item).map(actor => actor.name)]
@@ -808,6 +819,8 @@ function removeActress(item) {
   color: var(--mm-muted); font-size: var(--mm-font-size-sm);
 }
 .state-line strong { margin-left: auto; color: var(--mm-text); }
+.state-line .wash-entry { margin-left:auto; color:var(--mm-primary); min-height:32px; padding:4px 13px; }
+.candidate-link { color:var(--mm-primary); cursor:pointer; }
 .state-line small { width: 100%; font-size: inherit; line-height: 1.45; overflow-wrap: anywhere; }
 .card-grid {
   display: grid;

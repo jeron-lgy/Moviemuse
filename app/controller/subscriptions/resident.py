@@ -158,10 +158,13 @@ def resume_subtitle_repair(previous, updated):
 
 def view(services, records, state):
     from . import stages
+    from .manual_wash import watches
     from ..subscription_status import present_subscription
     from .maintenance import current_finding
     history = jobs()
     latest = {j["av"]: j for j in history if j.get("phase") == "done"}
+    tracked = watches()
+    candidates = {j["av"]: j for j in history if j.get("candidate_saved")}
     current = [j for j in history if j["phase"] not in TERMINAL]
     ids = [j["task"] for j in current if j.get("task") and j.get("hash")]
     tasks = services.postprocess().tasks_by_id(ids) if ids else {}
@@ -175,6 +178,12 @@ def view(services, records, state):
     audits = services.postprocess().history_audits() if production() else {}
     for row in records:
         job = by_av.get(row["id"])
+        watch = tracked.get(row["id"])
+        if watch and watch.get("subscribed") == row.get("subscribed_at"):
+            row["wash_watch"] = watch
+        candidate = candidates.get(row["id"])
+        if candidate and candidate["upgrade"]["item"] == row.get("jellyfin_item_id"):
+            row["wash_candidate_task"] = candidate["task"]
         row["standard_available"] = not job and trial.existing_allowed(row, state, eligible)
         row["standard_auto"] = auto and row["standard_available"] and row["id"] in eligible
         if job:
@@ -216,7 +225,7 @@ def enrolled(history=None):
     opted_out = root() / "manual-only"
     manual = set(json.loads(opted_out.read_bytes())) if opted_out.exists() else set()
     return (trial.eligible_ids() | {j["av"] for j in (jobs() if history is None else history)
-                                   if not j.get("automatic")}) - manual
+                                   if not j.get("automatic") and not j.get("upgrade")}) - manual
 
 
 def set_enrollment(av, enabled_for_title):

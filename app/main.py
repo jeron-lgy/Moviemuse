@@ -469,6 +469,7 @@ postprocess_api = PostprocessAPI(
 
 subscription_api = SubscriptionAPI(
     services=controller_services,
+    torrent_client=torrent_client,
     actor_identities=actor_identities,
     cached_actress_profile=catalog_search.cached_actress_profile,
     cached_subscription_search=catalog_search.cached_subscription_search,

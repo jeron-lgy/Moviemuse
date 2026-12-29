@@ -34,6 +34,7 @@ class StandardQueue:
         self.working = set()
         self.turns = {}
         self.next_scan = 0
+        self.watch_minute = ""
         self.check_deletions = None
         self.started = time.time()
         self.last_error = ""
@@ -219,6 +220,16 @@ class StandardQueue:
     def tick(self):
         now = time.time()
         accepting = resident.production() and os.getenv("MOVIEMUSE_ACCEPTANCE") == "1"
+        if (not accepting and not self.reload_pending and self.search
+                and (resident.root() / "wash-watches.json").exists()):
+            from .manual_wash import scan_watches
+            when = local_now()
+            minute = when.strftime("%Y-%m-%d %H:%M")
+            if self.watch_minute != minute:
+                cron = self.services.subscriptions().get_settings().get("wash_cron") or "0 22 * * *"
+                if not self.schedule.cron_matches(cron, when) or self.run(
+                        "wash_watch", scan_watches, self.services, self.search, minute):
+                    self.watch_minute = minute
         if not accepting and not self.reload_pending and resident.automatic() and now >= self.next_scan:
             self.next_scan = now + 20
             self.run("subscriptions", self.scan)

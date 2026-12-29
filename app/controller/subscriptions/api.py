@@ -40,6 +40,7 @@ class SubscriptionAPI:
     subscription_schedule: SubscriptionSchedule
     subscription_selection: SubscriptionSelection
     wash_requests: WashRequests
+    torrent_client: Any = None
 
     def _saved_search(self, query: str, search_type: str) -> list[dict[str, Any]]:
         # Keep local matches out of the external cache and scheduled acquisition.
@@ -162,6 +163,10 @@ class SubscriptionAPI:
 
     def api_standard_simulate(self, payload: dict[str, Any]) -> dict[str, object]:
         return release_policy.simulate(self.services,self.search_mteam,payload)
+
+    def api_standard_wash(self, payload: dict[str, Any]) -> dict[str, object]:
+        from . import manual_wash
+        return manual_wash.request(self.services, self.torrent_client, self.search_mteam, payload)
 
     def api_standard_policy(self, payload: dict[str, Any]) -> dict[str, object]:
         return release_policy.save(payload)
@@ -425,6 +430,7 @@ class SubscriptionAPI:
                 app.add_api_route("/api/subscriptions/standard/policy", release_policy.describe, methods=["GET"])
                 app.add_api_route("/api/subscriptions/standard/policy", self.api_standard_policy, methods=["POST"])
                 app.add_api_route("/api/subscriptions/standard/simulate", self.api_standard_simulate, methods=["POST"])
+                app.add_api_route("/api/subscriptions/standard/wash", self.api_standard_wash, methods=["POST"])
                 app.add_api_route("/api/subscriptions/standard/automatic", self.api_standard_automatic, methods=["POST"])
                 app.add_api_route("/api/subscriptions/av/{av_id}/standard-resume", self.api_standard_resume, methods=["POST"])
             app.add_api_route("/api/subscriptions/av/{av_id}/standard-download", self.api_standard_download, methods=["POST"])

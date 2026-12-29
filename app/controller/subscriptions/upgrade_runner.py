@@ -16,7 +16,8 @@ class UpgradeJob(LibraryJob):
         base = self.job["upgrade"]
         parent = resident.read(base["run"])
         require(parent["phase"] == "done" and parent["av"] == self.av and parent["run"] != self.job["run"]
-                and parent.get("watch_id") and parent["watch_id"] == self.job.get("watch_id")
+                and (parent.get("watch_id") or base.get("manual"))
+                and parent.get("watch_id") == self.job.get("watch_id")
                 and parent["hash"] == base["hash"] != self.digest and parent["record"]["item"] == base["item"],
                 "旧版托管任务不匹配")
         return parent
@@ -33,7 +34,7 @@ class UpgradeJob(LibraryJob):
                 and qb.get("task_id") == self.task and qb["av_id"] == self.av
                 and qb["category"] == "moviemuse-new" and trial.standard_tags_match(qb.get("tags"), self.job)
                 and row.get("jellyfin_item_id") == base["item"]
-                and (row.get("qb_hash") == base["hash"]
+                and (row.get("qb_hash", "") == base["hash"]
                      or (self.job["phase"] == "confirmed" and row.get("qb_hash") == self.digest)),
                 "任务与订阅或 qB 绑定不符")
         return task
@@ -46,10 +47,13 @@ class UpgradeJob(LibraryJob):
             return
         task = self.post.get_task(self.task)
         binding = self.post.get_qb_torrent(self.digest)
+        base = self.job["upgrade"]
+        detached = (base.get("manual") or {}).get("candidate_only")
+        original = base["hash"] if detached else self.parent()["hash"]
         require(task and task["task_type"] == "standard_upgrade" and task["av_id"] == self.av
                 and task["status"] in ("mteam_searching","torrent_pushed") and task["torrent_hash"] in ("",self.digest)
                 and task["data"]["release_profile"]["torrent_hash"] == self.digest
-                and task["data"]["upgrade"] == self.job["upgrade"] and self.parent()["hash"] == self.row().get("qb_hash")
+                and task["data"]["upgrade"] == base and original == self.row().get("qb_hash", "")
                 and (not binding or binding["task_id"] == self.task), "拒绝重绑旧任务")
         if not binding or not task["torrent_hash"]:
             self.post.bind_qb_torrent(task_id=self.task,av_id=self.av,torrent_hash=self.digest,
@@ -59,11 +63,18 @@ class UpgradeJob(LibraryJob):
     def compare(self, task, record):
         values = upgrades.policy_for(self.job)
         parent = self.parent()
-        version = upgrades.parent_binding(self.post,self.row(),parent)
+        manual = self.job["upgrade"].get("manual")
+        version = upgrades.parent_binding(self.post, self.row(), parent, manual=manual)
         require(version["id"] == self.job["upgrade"]["version"], "活动版本归属异常")
         previous = version["metadata"]["release_profile"]
         candidate = archive_source(task["data"]["release_profile"],record,self.job["source"],self.job["size"])
-        ok, reason = release_policy.verdict(previous,candidate,values)
+        if manual:
+            from .manual_wash import check_offer
+            require(not manual["candidate_only"] and candidate["torrent_id"] == manual["selected"],
+                    "本次候选未获替换授权")
+            ok, reason = check_offer(previous, candidate, values, manual["mode"], False)
+        else:
+            ok, reason = release_policy.verdict(previous,candidate,values)
         require(ok,"当前策略不允许替换")
         return release_policy.classify(candidate,values), reason
 
@@ -77,6 +88,17 @@ class UpgradeJob(LibraryJob):
             require(task["status"] in ("torrent_pushed","downloading"), "下载任务状态变化")
             return trial.poll(job,self.services,task,self.torrent_client,self.config)
         slot,product = standard.paths(job)
+        if (job["upgrade"].get("manual") or {}).get("candidate_only"):
+            # A historical, unowned movie never enters staging, encoding or playback replacement.
+            require(phase == "stage" and task["status"] in {"downloading", "archived"}, "独立候选状态异常")
+            seed_receipt(self.torrent_client, self.config, job, slot)
+            self.post.update_qb_torrent(self.digest, status="downloaded", completed_at=time.time())
+            if task["status"] != "archived":
+                require(self.post.update_task(self.task, expected_status="downloading", status="archived",
+                        data={"candidate_only": True, "candidate_file": job["source"]}), "任务变化，未登记候选")
+                self.event("candidate_saved", "候选已独立下载，未替换或改动原影片")
+            self.step("skipped", "候选已独立下载，原版和做种保持不变", candidate_saved=True)
+            return
         if phase == "processing":
             if task["status"] != "completed":
                 return self.worker(slot,product,task)

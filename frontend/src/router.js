@@ -28,7 +28,7 @@ export const routes = [
   { path: '/rankings', name: 'rankings', component: DmmRankingsView, meta: { title: 'DMM/FANZA 榜单', module: '订阅管理' } },
   { path: '/subscription-tasks', redirect: '/automation' },
   { path: '/subscription-settings', redirect: '/system' },
-  { path: '/subscription-wash', redirect: '/system' },
+  { path: '/subscription-wash', redirect: to => ({ path: '/system', query: { ...to.query, tab: 'strategy' } }) },
   { path: '/notifications', redirect: '/system' },
   { path: '/system', name: 'system', component: SubscriptionSettingsView, meta: { title: '系统' } },
   { path: '/library', name: 'library', component: MediaLibraryView, meta: { title: '媒体库' } },

@@ -1162,6 +1162,15 @@ class PostprocessService:
                     or new["path"] != task["output_path"]):
                 return False
             prior.update(retained_subtitle=retained["caption"], successor=version_id)
+            manual = (data.get("upgrade") or {}).get("manual") or {}
+            if manual:
+                original = manual.get("previous") or {}
+                if (manual.get("candidate_only") or manual.get("av") != old["av_id"]
+                        or original.get("torrent_hash") != data["upgrade"].get("hash")):
+                    return False
+                # Only persist the reconstructed profile together with the verified switch.
+                if not prior.get("release_profile"):
+                    prior["release_profile"] = original
             future.update(metadata,previous_id=previous_id,activated_by="standard_upgrade")
             conn.execute("UPDATE media_versions SET status='superseded',path=?,metadata_json=? WHERE id=?",
                          (retained["video"],json.dumps(prior,ensure_ascii=False),previous_id))
